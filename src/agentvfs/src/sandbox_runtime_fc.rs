@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::commit::{RuntimeCompat, COMMIT_TAG};
@@ -407,6 +408,101 @@ pub fn canonical_vmstate_path(config: &RuntimeConfigV1, manifest: &Hash) -> Path
         .sandbox_dir
         .join(format!("vmstate-{}.bin", hash_to_hex(manifest)))
 }
+
+const QUIESCE_SIDECAR_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestQuiesce {
+    ParkedGo { seq: u64 },
+    Drain { seq: u64 },
+}
+
+impl GuestQuiesce {
+    fn kind(self) -> &'static str {
+        match self {
+            GuestQuiesce::ParkedGo { .. } => "parked_go",
+            GuestQuiesce::Drain { .. } => "drain",
+        }
+    }
+
+    fn seq(self) -> u64 {
+        match self {
+            GuestQuiesce::ParkedGo { seq } | GuestQuiesce::Drain { seq } => seq,
+        }
+    }
+
+    fn from_kind(kind: &str, seq: u64) -> Result<Self, RuntimeError> {
+        match kind {
+            "drain" => Ok(GuestQuiesce::Drain { seq }),
+            "parked_go" => Ok(GuestQuiesce::ParkedGo { seq }),
+            other => Err(invalid(format!(
+                "quiesce sidecar has unknown kind {other:?}"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuiesceSidecar {
+    version: u32,
+    kind: String,
+    seq: u64,
+}
+
+fn quiesce_sidecar_path(config: &RuntimeConfigV1, manifest: &Hash) -> PathBuf {
+    config
+        .sandbox_dir
+        .join(format!("vmstate-{}.quiesce.json", hash_to_hex(manifest)))
+}
+
+fn write_quiesce_sidecar(
+    config: &RuntimeConfigV1,
+    manifest: &Hash,
+    quiesce: GuestQuiesce,
+) -> Result<PathBuf, RuntimeError> {
+    let path = quiesce_sidecar_path(config, manifest);
+    let sidecar = QuiesceSidecar {
+        version: QUIESCE_SIDECAR_VERSION,
+        kind: quiesce.kind().to_string(),
+        seq: quiesce.seq(),
+    };
+    let mut bytes = serde_json::to_vec(&sidecar)
+        .map_err(|error| invalid(format!("serialize quiesce sidecar: {error}")))?;
+    bytes.push(b'\n');
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, &bytes).map_err(|error| state_io(&tmp, "write quiesce sidecar", error))?;
+    fs::rename(&tmp, &path).map_err(|error| state_io(&path, "rename quiesce sidecar", error))?;
+    Ok(path)
+}
+
+fn read_quiesce_sidecar(
+    config: &RuntimeConfigV1,
+    manifest: &Hash,
+) -> Result<Option<GuestQuiesce>, RuntimeError> {
+    let path = quiesce_sidecar_path(config, manifest);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(state_io(&path, "read quiesce sidecar", error)),
+    };
+    let sidecar: QuiesceSidecar = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid(format!(
+            "quiesce sidecar {} is malformed: {error}",
+            path.display()
+        ))
+    })?;
+    if sidecar.version != QUIESCE_SIDECAR_VERSION {
+        return Err(invalid(format!(
+            "quiesce sidecar {} has unsupported version {}",
+            path.display(),
+            sidecar.version
+        )));
+    }
+    GuestQuiesce::from_kind(&sidecar.kind, sidecar.seq).map(Some)
+}
+
+const CHECKPOINT_QUIESCE_SEQ: u64 = 700_000_001;
 
 fn capture_stderr_log_path(config: &RuntimeConfigV1, op_id: &str, seq: u64) -> PathBuf {
     let digest = blake3::hash(op_id.as_bytes()).to_hex();
@@ -1130,27 +1226,54 @@ fn read_cas_current(
 /// intended: tree, manifest (`runtime_snapshot_ref`), RuntimeCompat and
 /// single parent equal to the prepared `expected_old`. Used after a lost or
 /// ambiguous `runtime_publish` response; never fabricates a commit.
+fn commit_matches_publication(
+    commit: &crate::commit::Commit,
+    prepared: &PreparedRuntimeFs,
+    manifest: &Hash,
+    compat: &RuntimeCompat,
+) -> bool {
+    let expected_parent_ok = match prepared.expected_old {
+        Some(old) => commit.parents.as_slice() == [old],
+        None => commit.parents.is_empty(),
+    };
+    commit.tree == prepared.tree
+        && commit.runtime_snapshot_ref == Some(*manifest)
+        && commit.runtime_compat.as_ref() == Some(compat)
+        && expected_parent_ok
+}
+
+fn reconcile_published_commit_exact(
+    config: &RuntimeConfigV1,
+    prepared: &PreparedRuntimeFs,
+    manifest: &Hash,
+    compat: &RuntimeCompat,
+    require_commit: Option<Hash>,
+) -> Result<Option<Hash>, RuntimeError> {
+    let Some((target, commit)) = read_cas_current(&config.store, &config.branch)? else {
+        return Ok(None);
+    };
+    if !commit_matches_publication(&commit, prepared, manifest, compat) {
+        return Ok(None);
+    }
+    if let Some(expected) = require_commit {
+        if target != expected {
+            return Ok(None);
+        }
+    }
+    Ok(Some(target))
+}
+
+/// Verify the current CAS head is exactly the publication this transaction
+/// intended: tree, manifest (`runtime_snapshot_ref`), RuntimeCompat and
+/// single parent equal to the prepared `expected_old`. Used after a lost or
+/// ambiguous `runtime_publish` response; never fabricates a commit.
 fn reconcile_published_commit(
     config: &RuntimeConfigV1,
     prepared: &PreparedRuntimeFs,
     manifest: &Hash,
     compat: &RuntimeCompat,
 ) -> Result<Option<Hash>, RuntimeError> {
-    let Some((target, commit)) = read_cas_current(&config.store, &config.branch)? else {
-        return Ok(None);
-    };
-    let expected_parent_ok = match prepared.expected_old {
-        Some(old) => commit.parents.as_slice() == [old],
-        None => commit.parents.is_empty(),
-    };
-    if commit.tree == prepared.tree
-        && commit.runtime_snapshot_ref == Some(*manifest)
-        && commit.runtime_compat.as_ref() == Some(compat)
-        && expected_parent_ok
-    {
-        return Ok(Some(target));
-    }
-    Ok(None)
+    reconcile_published_commit_exact(config, prepared, manifest, compat, None)
 }
 
 fn publish_runtime_checkpoint(
@@ -1200,24 +1323,43 @@ fn publish_runtime_checkpoint(
         }
     };
     if response.status == 200 {
-        if let Ok(value) = serde_json::from_str::<Value>(&response.body) {
-            let commit_hex = value.get("commit").and_then(Value::as_str);
-            let root_hex = value.get("root").and_then(Value::as_str);
-            if let (Some(commit_hex), Some(root_hex)) = (commit_hex, root_hex) {
-                if let (Ok(commit), Ok(root)) = (
-                    parse_hash_hex(commit_hex, "runtime publish commit"),
-                    parse_hash_hex(root_hex, "runtime publish root"),
-                ) {
-                    if root == prepared.tree {
-                        return Ok(PublishedCheckpointHash {
-                            commit,
-                            tree: root,
-                        });
-                    }
+        let parsed = serde_json::from_str::<Value>(&response.body)
+            .ok()
+            .and_then(|value| {
+                let commit_hex = value.get("commit")?.as_str()?;
+                let root_hex = value.get("root")?.as_str()?;
+                let commit = parse_hash_hex(commit_hex, "runtime publish commit").ok()?;
+                let root = parse_hash_hex(root_hex, "runtime publish root").ok()?;
+                Some((commit, root))
+            });
+        if let Some((commit, root)) = parsed {
+            if root != prepared.tree {
+                return Err(invalid(format!(
+                    "runtime publish 200 root {} != prepared tree {}",
+                    hash_to_hex(&root),
+                    hash_to_hex(&prepared.tree)
+                )));
+            }
+            match reconcile_published_commit_exact(
+                config,
+                prepared,
+                manifest,
+                compat,
+                Some(commit),
+            )? {
+                Some(commit) => {
+                    return Ok(PublishedCheckpointHash { commit, tree: root });
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "runtime publish 200 commit {} root {} does not match exact CAS truth (tree/manifest/compat/parent/head)",
+                        hash_to_hex(&commit),
+                        hash_to_hex(&root)
+                    )));
                 }
             }
         }
-        // A 200 whose body was lost/malformed/mismatched is an ambiguous
+        // A 200 whose body was lost/malformed/invalid is an ambiguous
         // success: accept only exact reconciled CAS truth, never a
         // fabricated commit.
         if let Some(commit) = reconcile_published_commit(config, prepared, manifest, compat)? {
@@ -1227,7 +1369,7 @@ fn publish_runtime_checkpoint(
             });
         }
         return Err(invalid(format!(
-            "runtime publish returned malformed or mismatched 200 body: {:?}",
+            "runtime publish returned malformed 200 body: {:?}",
             response.body.chars().take(512).collect::<String>()
         )));
     }
@@ -1387,24 +1529,6 @@ fn resolve_memsnap_binary(config: &RuntimeConfigV1) -> Result<PathBuf, RuntimeEr
     )))
 }
 
-/// Reserve parent-process fd numbers 10..=13 (the deterministic child
-/// targets the capture/prefault brokers inherit) so a brokered source fd
-/// can never collide with another pair's target in ProcessSpec validation.
-fn reserve_child_fd_targets() -> Result<Vec<File>, RuntimeError> {
-    let mut held = Vec::new();
-    loop {
-        let file = OpenOptions::new()
-            .read(true)
-            .open("/dev/null")
-            .map_err(|error| invalid(format!("open /dev/null for fd reservation: {error}")))?;
-        let fd = file.as_raw_fd();
-        held.push(file);
-        if fd > 13 {
-            return Ok(held);
-        }
-    }
-}
-
 fn parse_hash_hex(hex: &str, label: &str) -> Result<Hash, RuntimeError> {
     let hash = hex_to_hash_strict(hex)
         .ok_or_else(|| invalid(format!("{label} is not a 64-char hash: {hex:?}")))?;
@@ -1482,6 +1606,31 @@ fn line_matches_marker_seq(line: &str, marker: &str, seq: u64) -> bool {
     }
     let want = format!("seq={seq}");
     tokens.any(|token| token == want)
+}
+
+fn parse_atverb_checkpoint_line(line: &str) -> Option<u64> {
+    let mut tokens = line.split_whitespace();
+    if tokens.next() != Some("ATVERB") {
+        return None;
+    }
+    let seq = tokens.next()?.parse::<u64>().ok()?;
+    if tokens.next() != Some("checkpoint") {
+        return None;
+    }
+    Some(seq)
+}
+
+/// Detect the replay-driver's parked checkpoint boundary: the driver prints
+/// `ATVERB <seq> checkpoint {...}` and blocks for `GO`, so the guest is
+/// already quiescent and must not be drained or released by Runtime.
+fn detect_parked_checkpoint(guest_log: &Path) -> Option<u64> {
+    let tail = read_log_tail(guest_log, 16_384);
+    let line = tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    parse_atverb_checkpoint_line(line)
 }
 
 fn file_contains_bytes(path: &Path, needle: &[u8]) -> bool {
@@ -1703,11 +1852,8 @@ impl SandboxRuntime {
         }
     }
 
-    fn go_guest(&mut self, seq: u64, timeout_ms: u64) -> Result<(), RuntimeError> {
-        self.write_guest_line(
-            &format!("GO {seq} - lin:inplace{seq}"),
-            timeout_ms.min(5_000),
-        )?;
+    fn release_guest_go(&mut self, seq: u64, line: &str, timeout_ms: u64) -> Result<(), RuntimeError> {
+        self.write_guest_line(line, timeout_ms.min(5_000))?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
         loop {
             self.ensure_firecracker_alive()?;
@@ -1737,6 +1883,10 @@ impl SandboxRuntime {
             }
             std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
         }
+    }
+
+    fn go_guest(&mut self, seq: u64, timeout_ms: u64) -> Result<(), RuntimeError> {
+        self.release_guest_go(seq, &format!("GO {seq} - lin:inplace{seq}"), timeout_ms)
     }
 
     fn process_records(
@@ -2543,6 +2693,10 @@ struct LiveTxProgress {
     capture: Option<RetainedLiveCapture>,
     vm_resumed: bool,
     temp_vmstate: Option<PathBuf>,
+    canonical: Option<(PathBuf, PathBuf)>,
+    quiesce: Option<GuestQuiesce>,
+    pause_attempted: bool,
+    paused: bool,
 }
 
 impl LiveTxProgress {
@@ -2553,6 +2707,10 @@ impl LiveTxProgress {
             capture: None,
             vm_resumed: false,
             temp_vmstate: None,
+            canonical: None,
+            quiesce: None,
+            pause_attempted: false,
+            paused: false,
         }
     }
 }
@@ -2576,31 +2734,99 @@ fn fc_identity_of(handle: &ProcessHandle) -> FcProcessIdentity {
     }
 }
 
+fn quiesce_guest_before_checkpoint(
+    runtime: &mut SandboxRuntime,
+    config: &RuntimeConfigV1,
+    media: &SandboxMediaPaths,
+) -> Result<GuestQuiesce, RuntimeError> {
+    runtime.ensure_firecracker_alive()?;
+    if let Some(seq) = detect_parked_checkpoint(&media.guest_log) {
+        return Ok(GuestQuiesce::ParkedGo { seq });
+    }
+    let timeout_ms = config.timeouts.quiesce_ms;
+    let seq = CHECKPOINT_QUIESCE_SEQ;
+    runtime.write_guest_line(&format!("DRAIN {seq}"), timeout_ms.min(5_000))?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    loop {
+        runtime.ensure_firecracker_alive()?;
+        let lines = runtime.guest_reader.poll_lines()?;
+        for line in lines {
+            if line.contains(RBDRAIN_WATCHDOG_MARKER) {
+                return Err(RuntimeError::GuestQuiesceFailed {
+                    detail: format!(
+                        "guest drain watchdog fired before checkpoint quiesce ack: {line}"
+                    ),
+                });
+            }
+            if let Some(atverb_seq) = parse_atverb_checkpoint_line(&line) {
+                return Ok(GuestQuiesce::ParkedGo { seq: atverb_seq });
+            }
+            if line_matches_marker_seq(&line, GUEST_GO_BAD_MARKER, seq) {
+                return Err(RuntimeError::GuestQuiesceFailed {
+                    detail: format!("guest rejected GO before checkpoint quiesce ack: {line}"),
+                });
+            }
+            if line_matches_marker_seq(&line, RBDRAIN_SYNCED_MARKER, seq) {
+                return Ok(GuestQuiesce::Drain { seq });
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RuntimeError::GuestQuiesceFailed {
+                detail: format!(
+                    "guest did not acknowledge RBDRAIN_SYNCED seq={seq} before checkpoint within {timeout_ms}ms"
+                ),
+            });
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+    }
+}
+
+fn release_guest_after_resume(
+    runtime: &mut SandboxRuntime,
+    config: &RuntimeConfigV1,
+    quiesce: Option<GuestQuiesce>,
+    lineage: &str,
+) -> Result<(), RuntimeError> {
+    if let Some(GuestQuiesce::Drain { seq }) = quiesce {
+        let token = format!("GO {seq} - lin:{lineage}");
+        runtime.release_guest_go(seq, &token, config.timeouts.quiesce_ms)?;
+    }
+    Ok(())
+}
+
 fn apply_resume_fence(
     runtime: &mut SandboxRuntime,
     config: &RuntimeConfigV1,
     paths: &SandboxPaths,
+    media: &SandboxMediaPaths,
     observer: &mut dyn LiveTransactionObserver,
+    quiesce: Option<GuestQuiesce>,
 ) -> bool {
-    if !runtime.vm_paused {
-        observer.resume_fence(true);
-        return true;
-    }
-    match fc_call_empty(
+    let resume_timeout = config.timeouts.quiesce_ms.clamp(100, 5_000);
+    let resumed = fc_call_empty(
         &paths.firecracker_api_socket,
         "PATCH",
         "/vm",
         Some(&json!({"state": "Resumed"})),
-        config.timeouts.operation_ms,
+        resume_timeout,
         "firecracker-resume-fence",
-    ) {
+    );
+    match resumed {
         Ok(()) => {
             runtime.vm_paused = false;
+            let lineage = format!("inplace{}", quiesce.map(GuestQuiesce::seq).unwrap_or(0));
+            if release_guest_after_resume(runtime, config, quiesce, &lineage).is_err() {
+                observer.resume_fence(false);
+                abort_live_generation(runtime, config, paths, media);
+                return false;
+            }
             observer.resume_fence(true);
             true
         }
         Err(_) => {
             observer.resume_fence(false);
+            abort_live_generation(runtime, config, paths, media);
             false
         }
     }
@@ -2683,8 +2909,22 @@ fn handle_live_checkpoint_error(
     if let Some(temp) = progress.temp_vmstate.take() {
         let _ = fs::remove_file(temp);
     }
-    // No pending artifact survived. A pre-fetch failure while paused gets a
-    // best-effort resume fence; once the dirty fetch-and-clear was issued,
+    if let Some((vmstate, sidecar)) = progress.canonical.take() {
+        let _ = fs::remove_file(vmstate);
+        let _ = fs::remove_file(sidecar);
+    }
+    let quiesce = progress.quiesce;
+    if progress.pause_attempted && !progress.paused {
+        // The pause request itself failed (including an accepted Pause whose
+        // response was lost). The VM may be paused: attempt a bounded resume
+        // and, for a drained guest, require the GO ack before reporting the
+        // original error; otherwise tear the generation down.
+        let _ = apply_resume_fence(runtime, config, paths, media, observer, quiesce);
+        return Err(error);
+    }
+    // No pending artifact survived. A pre-fetch failure after a successful
+    // pause gets a best-effort resume fence (including the guest GO release
+    // for drained guests); once the dirty fetch-and-clear was issued,
     // resuming for continuation is forbidden, so the paused generation is
     // stopped cleanly (stop/restore or new swap-safe root required).
     if progress.dirty_fetch == FetchState::NotIssued {
@@ -2700,10 +2940,21 @@ fn handle_live_checkpoint_error(
                 | CleanupPolicy::BestEffortResumeFence
                 | CleanupPolicy::DiscardRootCaptureResumeFence
         ) {
-            let _ = apply_resume_fence(runtime, config, paths, observer);
+            if progress.pause_attempted {
+                let _ = apply_resume_fence(runtime, config, paths, media, observer, quiesce);
+            } else {
+                let _ = release_guest_after_resume(
+                    runtime,
+                    config,
+                    quiesce,
+                    &format!("inplace{}", quiesce.map(GuestQuiesce::seq).unwrap_or(0)),
+                );
+                observer.resume_fence(true);
+            }
             return Err(error);
         }
     }
+    observer.resume_fence(false);
     abort_live_generation(runtime, config, paths, media);
     Err(error)
 }
@@ -2748,22 +2999,35 @@ fn run_live_checkpoint(
     let total_started = Instant::now();
     let mut progress = LiveTxProgress::new();
 
+    let quiesce_started = Instant::now();
+    let quiesce = match quiesce_guest_before_checkpoint(runtime, config, &media) {
+        Ok(quiesce) => quiesce,
+        Err(error) => {
+            abort_live_generation(runtime, config, paths, &media);
+            observer.resume_fence(false);
+            return Err(error);
+        }
+    };
+    timings.quiesce_us = elapsed_us(quiesce_started).max(1);
+    progress.quiesce = Some(quiesce);
     let pause_seq = runtime.capture_seq.wrapping_add(1).max(1);
-    let pause_started = Instant::now();
-    fc_call_empty(
-        &fc_api,
-        "PATCH",
-        "/vm",
-        Some(&json!({"state": "Paused"})),
-        operation_timeout,
-        "firecracker-pause",
-    )?;
-    let paused_at_ns = monotonic_now_ns();
-    runtime.vm_paused = true;
-    runtime.capture_seq = pause_seq;
-    timings.pause_us = elapsed_us(pause_started);
 
     let result = (|| -> Result<BackendLiveCheckpointOutcome, RuntimeError> {
+        let pause_started = Instant::now();
+        progress.pause_attempted = true;
+        runtime.vm_paused = true;
+        fc_call_empty(
+            &fc_api,
+            "PATCH",
+            "/vm",
+            Some(&json!({"state": "Paused"})),
+            operation_timeout,
+            "firecracker-pause",
+        )?;
+        let paused_at_ns = monotonic_now_ns();
+        progress.paused = true;
+        runtime.capture_seq = pause_seq;
+        timings.pause_us = elapsed_us(pause_started);
         let temp_vmstate = config.sandbox_dir.join(format!("snap-{pause_seq}.vmstate"));
         let _ = fs::remove_file(&temp_vmstate);
         progress.temp_vmstate = Some(temp_vmstate.clone());
@@ -2785,7 +3049,6 @@ fn run_live_checkpoint(
         if is_root {
             let mode = dirty_mode;
             let capture_started = Instant::now();
-            let _reserved_fds = reserve_child_fd_targets()?;
             let verified = match capture_root_live(&crate::sandbox_runtime_capture::RootCaptureRequest {
                 operation_id: call.op_id.clone(),
                 identity: fc_identity,
@@ -2816,6 +3079,11 @@ fn run_live_checkpoint(
             fs::rename(&temp_vmstate, &canonical)
                 .map_err(|error| state_io(&canonical, "rename root vmstate", error))?;
             progress.temp_vmstate = None;
+            progress.canonical = Some((
+                canonical.clone(),
+                quiesce_sidecar_path(config, &manifest),
+            ));
+            let _sidecar = write_quiesce_sidecar(config, &manifest, quiesce)?;
             let meta = verified.meta().clone();
             let record = pending_record_from_meta(
                 call.op_id,
@@ -2855,7 +3123,10 @@ fn run_live_checkpoint(
                         if let Some(mut capture) = progress.capture.take() {
                             capture.discard_before_land(Some(capture_timeouts.abort_ms));
                         }
-                        let _ = fs::remove_file(&progress.pending.as_ref().expect("pending set").vmstate);
+                        if let Some((vmstate, sidecar)) = progress.canonical.take() {
+                            let _ = fs::remove_file(&vmstate);
+                            let _ = fs::remove_file(&sidecar);
+                        }
                         progress.pending = None;
                         progress.dirty_fetch = FetchState::NotIssued;
                         observer.dirty_fetch_updated(FetchState::NotIssued);
@@ -2898,6 +3169,11 @@ fn run_live_checkpoint(
                             updated.resumed_at_ns = Some(resumed_at);
                             persist_pending_record(observer, &mut progress, &updated)?;
                             progress.vm_resumed = true;
+                            let lineage = format!(
+                                "inplace{}",
+                                quiesce.seq()
+                            );
+                            release_guest_after_resume(runtime, config, Some(quiesce), &lineage)?;
                         }
                         return Err(mapped);
                     }
@@ -2942,7 +3218,6 @@ fn run_live_checkpoint(
             }
             if config.mem.prefault == Some(PrefaultMode::Required) {
                 let pf_started = Instant::now();
-                let _prefault_fds = reserve_child_fd_targets()?;
                 let outcome = run_prefault_plan(&PrefaultRequest {
                     operation_id: call.op_id.clone(),
                     identity: fc_identity,
@@ -2979,7 +3254,6 @@ fn run_live_checkpoint(
                 DiffManifestShape::Sparse
             };
             let capture_started = Instant::now();
-            let _capture_fds = reserve_child_fd_targets()?;
             let capture = capture_diff_live(&DiffCaptureRequest {
                 operation_id: call.op_id.clone(),
                 identity: fc_identity,
@@ -3009,6 +3283,11 @@ fn run_live_checkpoint(
             fs::rename(&temp_vmstate, &canonical)
                 .map_err(|error| state_io(&canonical, "rename diff vmstate", error))?;
             progress.temp_vmstate = None;
+            progress.canonical = Some((
+                canonical.clone(),
+                quiesce_sidecar_path(config, &manifest),
+            ));
+            let _sidecar = write_quiesce_sidecar(config, &manifest, quiesce)?;
             let meta = capture.meta().clone();
             let dirty_fetch = if dirty_mode == DirtyMode::Union {
                 FetchState::Issued
@@ -3059,6 +3338,8 @@ fn run_live_checkpoint(
         record.vm_paused = false;
         record.resumed_at_ns = Some(resumed_at);
         persist_pending_record(observer, &mut progress, &record)?;
+        let lineage = format!("inplace{}", quiesce.seq());
+        release_guest_after_resume(runtime, config, Some(quiesce), &lineage)?;
         timings.resume_us = elapsed_us(resume_started);
         progress.vm_resumed = true;
 
@@ -3302,6 +3583,9 @@ fn run_land_pending(
             let _ = persist_pending_record(observer, &mut progress, &record);
             return Err(error.to_runtime_error());
         }
+        record.capture_retained = false;
+        record.vm_paused = false;
+        persist_pending_record(observer, &mut progress, &record)?;
     } else {
         return Err(RuntimeError::InvalidRequest {
             reason: "pending capture artifact is invalidated, lost, or missing; stop and restore the last published checkpoint or start a new swap-safe root".into(),
@@ -3352,6 +3636,227 @@ fn run_land_pending(
         manifest: record.manifest,
         depth: record.manifest_depth,
     });
+    Ok(BackendLiveCheckpointOutcome {
+        commit: published.commit,
+        tree_root: published.tree,
+        manifest: record.manifest,
+        manifest_depth: record.manifest_depth,
+        runtime_compat: compat,
+        timings,
+        lineage_advanced,
+        processes,
+    })
+}
+
+/// Runtime-less same-artifact land/publish retry after a real daemon
+/// restart: there is no in-memory FC/nydusd runtime to publish through, so
+/// validate the captured manifest already landed in the store, reconstruct a
+/// temporary sole-writer nydusd just for `runtime/publish`, kill it with
+/// SIGKILL (no SIGTERM checkpoint side effect), and return stopped process
+/// records. Never fabricates a manifest or commit.
+fn run_land_pending_runtime_less(
+    call: &BackendCall<'_>,
+    pending: &PendingCheckpointRecord,
+    force: bool,
+    observer: &mut dyn LiveTransactionObserver,
+) -> Result<BackendLiveCheckpointOutcome, RuntimeError> {
+    let _ = force;
+    let config = call.config;
+    let paths = call.paths;
+    pending.validate()?;
+    if pending.operation_id != *call.op_id {
+        return Err(RuntimeError::OperationIdMismatch {
+            expected: pending.operation_id.clone(),
+            actual: call.op_id.clone(),
+        });
+    }
+    let expectation = pending_expectation(pending);
+    let mut record = pending.clone();
+    let mut progress = LiveTxProgress::new();
+    progress.dirty_fetch = pending.dirty_fetch;
+    progress.pending = Some(pending.clone());
+    let mut timings = CheckpointTimings::default();
+    let total_started = Instant::now();
+    match record.state {
+        PendingState::Captured | PendingState::Uncertain => {
+            match validate_landed_manifest(&record.store, &expectation) {
+                Ok(_) => {
+                    record.state = PendingState::Landed;
+                    record.capture_retained = false;
+                    record.vm_paused = false;
+                    record.detail = None;
+                    persist_pending_record(observer, &mut progress, &record)?;
+                }
+                Err(_) => {
+                    record.state = PendingState::Lost;
+                    record.capture_retained = false;
+                    record.vm_paused = false;
+                    record.detail = Some(
+                        "pending capture artifact is not landed in the store and no retained capture exists"
+                            .into(),
+                    );
+                    let _ = persist_pending_record(observer, &mut progress, &record);
+                    return Err(RuntimeError::LandFailed {
+                        store_consistent: StoreConsistent,
+                    });
+                }
+            }
+        }
+        PendingState::Landed => {
+            if validate_landed_manifest(&record.store, &expectation).is_err() {
+                record.state = PendingState::Lost;
+                record.capture_retained = false;
+                record.vm_paused = false;
+                record.detail = Some(
+                    "landed pending manifest failed validation after restart".into(),
+                );
+                let _ = persist_pending_record(observer, &mut progress, &record);
+                return Err(RuntimeError::LandFailed {
+                    store_consistent: StoreConsistent,
+                });
+            }
+            record.capture_retained = false;
+            record.vm_paused = false;
+            persist_pending_record(observer, &mut progress, &record)?;
+        }
+        PendingState::Invalidated | PendingState::Lost => {
+            return Err(RuntimeError::InvalidRequest {
+                reason: "pending capture artifact is invalidated, lost, or missing; stop and restore the last published checkpoint or start a new swap-safe root".into(),
+            });
+        }
+    }
+
+    validate_backend_config(config)?;
+    let media = sandbox_media_paths(config);
+    let sources = resolve_nydusd_sources(config)?;
+    require_executable(&config.nydusd.binary, "nydusd binary")?;
+    require_file(&sources.bootstrap, "nydusd bootstrap")?;
+    require_dir(&sources.blobs_dir, "nydusd blobs_dir")?;
+    probe_store_writer_lock(&config.store)?;
+    cleanup_stale_sockets_for_create(paths)?;
+    fs::create_dir_all(&config.sandbox_dir)
+        .map_err(|error| state_io(&config.sandbox_dir, "create sandbox_dir", error))?;
+    fs::create_dir_all(&config.socket_dir)
+        .map_err(|error| state_io(&config.socket_dir, "create socket_dir", error))?;
+    fs::create_dir_all(&sources.cache_dir)
+        .map_err(|error| state_io(&sources.cache_dir, "create cache_dir", error))?;
+    write_nydusd_config(config, &media.nydusd_config)?;
+    let spec = nydusd_process_spec(config, paths)?;
+    let mut runtime = SandboxRuntime::new(media.guest_log.clone());
+    let nydusd_handle = runtime
+        .supervisor
+        .spawn(&spec)
+        .map_err(RuntimeError::from)?;
+    runtime.nydusd = Some(nydusd_handle);
+    let temp_identity = nydusd_handle.identity;
+    let cleanup_temp = |runtime: &mut SandboxRuntime| {
+        if let Some(handle) = runtime.nydusd.take() {
+            let _ = runtime
+                .supervisor
+                .kill(handle, config.kill_escalation.kill_grace_ms);
+        }
+        runtime.fifo.take();
+        let _ = cleanup_sandbox_files(paths, &media);
+        let _ = wait_writer_lock_free(
+            &config.store,
+            Duration::from_millis(config.kill_escalation.kill_grace_ms.clamp(100, 5_000)),
+        );
+    };
+    let ready_timeout = config.timeouts.ready_ms;
+    let probe_timeout = ready_timeout.clamp(50, 500);
+    let policy = ReadyPolicy::new(ready_timeout, "nydusd-land-ready").with_poll_interval_ms(20);
+    let vhost = paths.vhost_socket.clone();
+    let api = paths.nydusd_api_socket.clone();
+    let branch = config.branch.clone();
+    let ready = runtime.supervisor.wait_ready_with(nydusd_handle, &policy, |_| {
+        if !is_socket_file(&vhost) || !is_socket_file(&api) {
+            return false;
+        }
+        match unix_http_checked_json(
+            &api,
+            "GET",
+            "/api/v2/agentvfs/status",
+            None,
+            probe_timeout,
+        ) {
+            Ok(value) => value.get("branch").and_then(Value::as_str) == Some(branch.as_str()),
+            Err(_) => false,
+        }
+    });
+    if let Err(error) = ready {
+        let stderr_tail = read_log_tail(&media.nydusd_stderr_log, 4096);
+        let log_tail = read_log_tail(&media.nydusd_log, 4096);
+        let detail = format!("{stderr_tail}\n{log_tail}");
+        cleanup_temp(&mut runtime);
+        if detail.contains("already has a live writer") {
+            return Err(RuntimeError::WriterLeaseHeld {
+                detail: format!("nydusd refused store writer.lock during land: {detail}"),
+            });
+        }
+        return Err(RuntimeError::from(error));
+    }
+    let status = match fetch_nydusd_status(&paths.nydusd_api_socket, ready_timeout, "nydusd-land-status") {
+        Ok(status) => status,
+        Err(error) => {
+            cleanup_temp(&mut runtime);
+            return Err(error);
+        }
+    };
+    if status.branch != config.branch {
+        cleanup_temp(&mut runtime);
+        return Err(invalid(format!(
+            "nydusd mounted branch {:?}, expected {:?}",
+            status.branch, config.branch
+        )));
+    }
+    let compat = match runtime_compat_for_config(config) {
+        Ok(compat) => compat,
+        Err(error) => {
+            cleanup_temp(&mut runtime);
+            return Err(error);
+        }
+    };
+    let publish_started = Instant::now();
+    let prepared = PreparedRuntimeFs {
+        tree: record.tree,
+        expected_old: record.expected_old,
+    };
+    let published = match publish_runtime_checkpoint(
+        config,
+        &paths.nydusd_api_socket,
+        &prepared,
+        &record.manifest,
+        &compat,
+        config.timeouts.operation_ms,
+    ) {
+        Ok(published) => published,
+        Err(error) => {
+            record.state = PendingState::Landed;
+            record.capture_retained = false;
+            record.detail = Some(error.to_string());
+            let _ = persist_pending_record(observer, &mut progress, &record);
+            cleanup_temp(&mut runtime);
+            return Err(error);
+        }
+    };
+    timings.land_us = elapsed_us(total_started).max(1);
+    timings.publish_us = elapsed_us(publish_started);
+    timings.total_us = elapsed_us(total_started);
+    cleanup_temp(&mut runtime);
+    let persisted = read_persisted_processes(paths);
+    let mut processes: Vec<ProcessRecord> = persisted.iter().map(stopped_from_record).collect();
+    processes.push(
+        ProcessRecord::new("nydusd", "nydusd", ProcessStateStatus::Stopped)
+            .with_identity(temp_identity)
+            .with_socket(paths.vhost_socket.clone()),
+    );
+    let lineage_advanced = !call
+        .committed_checkpoints
+        .iter()
+        .any(|checkpoint| {
+            checkpoint.commit == published.commit
+                && checkpoint.manifest == Some(record.manifest)
+        });
     Ok(BackendLiveCheckpointOutcome {
         commit: published.commit,
         tree_root: published.tree,
@@ -3545,6 +4050,7 @@ impl FirecrackerBackend {
         };
         let vmstate = canonical_vmstate_path(config, &manifest);
         verify_vmstate_tail(&vmstate, &tail_hash, MAX_VMSTATE_BYTES)?;
+        let quiesce = read_quiesce_sidecar(config, &manifest)?;
 
         let stop_started = Instant::now();
         self.stop_generation_for_restore(call, config, paths, &media)?;
@@ -3873,12 +4379,22 @@ impl FirecrackerBackend {
 
             // DEVICE_STATE LOAD restores the state blob's pre-publish commit
             // ref; re-pin the exact published target commit while the VM is
-            // still paused (same tree, runtime snapshot/compat preserved).
+            // still paused. The target tree equals the restored device-state
+            // tree, so use the checked delta rollback: an identical-tree
+            // delta has an empty changed set (no mass inode generation bump
+            // under the guest's restored inode cache) while still advancing
+            // the branch ref to the exact target commit.
+            let repin_body = json!({
+                "root": commit_hex,
+                "include_delta": true,
+                "include_rb_pack": false,
+            })
+            .to_string();
             let repin_value = unix_http_checked_json(
                 &paths.nydusd_api_socket,
                 "POST",
                 "/api/v2/agentvfs/rollback",
-                Some(&rollback_body),
+                Some(&repin_body),
                 operation_timeout,
             )
             .map_err(|error| http_error_to_runtime(error, "restore-repin"))?;
@@ -3886,10 +4402,38 @@ impl FirecrackerBackend {
                 .get("head")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid("restore re-pin response missing head"))?;
-            if repin_head != commit_hex {
+            let repin_branch = repin_value
+                .get("branch")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("restore re-pin response missing branch"))?;
+            if repin_head != commit_hex || repin_branch != config.branch {
                 return Err(invalid(format!(
-                    "restore re-pin head {repin_head} != target commit {commit_hex}"
+                    "restore re-pin response mismatch: branch={repin_branch:?} head={repin_head:?}, expected branch={:?} head={commit_hex}",
+                    config.branch
                 )));
+            }
+            let delta = repin_value
+                .get("delta")
+                .and_then(Value::as_object)
+                .ok_or_else(|| invalid("restore re-pin response missing delta object"))?;
+            if delta.get("pack_manifest").and_then(Value::as_bool) != Some(false) {
+                return Err(invalid(format!(
+                    "restore re-pin delta pack_manifest must be false: {repin_value}"
+                )));
+            }
+            match delta.get("ops").and_then(Value::as_array) {
+                Some(ops) if ops.is_empty() => {}
+                Some(ops) => {
+                    return Err(invalid(format!(
+                        "restore re-pin delta for identical tree is not empty ({} ops)",
+                        ops.len()
+                    )))
+                }
+                None => {
+                    return Err(invalid(
+                        "restore re-pin delta missing ops array",
+                    ))
+                }
             }
             let after_load = fetch_nydusd_status(
                 &paths.nydusd_api_socket,
@@ -3912,6 +4456,8 @@ impl FirecrackerBackend {
                     ),
                 });
             }
+            runtime.guest_reader = GuestLogReader::new(media.guest_log.clone());
+            runtime.guest_reader.skip_to_end();
             let resume_started = Instant::now();
             fc_call_empty(
                 &paths.firecracker_api_socket,
@@ -3931,6 +4477,14 @@ impl FirecrackerBackend {
                     status: exit.status_code(),
                 });
             }
+            if let Some(GuestQuiesce::Drain { seq }) = quiesce {
+                let lineage = format!("restore{}", call.handle.generation);
+                runtime.release_guest_go(
+                    seq,
+                    &format!("GO {seq} - lin:{lineage}"),
+                    config.timeouts.quiesce_ms,
+                )?;
+            }
             inner_timings.resume_us = elapsed_us(resume_started);
             runtime.started = true;
             runtime.vm_paused = false;
@@ -3939,8 +4493,6 @@ impl FirecrackerBackend {
                 manifest,
                 depth: manifest_depth,
             });
-            runtime.guest_reader = GuestLogReader::new(media.guest_log.clone());
-            runtime.guest_reader.skip_to_end();
             Ok((inner_timings, manifest_depth))
         })();
 
@@ -5054,11 +5606,12 @@ impl SandboxBackend for FirecrackerBackend {
                 feature: "memory land in fs_only v1 mode (live_deferred only)".into(),
             });
         }
-        let runtime_arc = self
-            .runtime(call.handle)
-            .ok_or_else(|| invalid("sandbox runtime state missing; cannot resolve pending capture"))?;
-        let mut runtime = lock_unpoisoned(&runtime_arc);
-        run_land_pending(&mut runtime, call, pending, force, observer)
+        if let Some(runtime_arc) = self.runtime(call.handle) {
+            let mut runtime = lock_unpoisoned(&runtime_arc);
+            run_land_pending(&mut runtime, call, pending, force, observer)
+        } else {
+            run_land_pending_runtime_less(call, pending, force, observer)
+        }
     }
 
     fn restore(
@@ -5073,3 +5626,414 @@ impl SandboxBackend for FirecrackerBackend {
 /// Maximum Unix socket path bytes accepted by this backend (re-exported for
 /// tests asserting derived-socket bounds).
 pub const FC_MAX_UNIX_SOCKET_BYTES: usize = MAX_UNIX_SOCKET_PATH_BYTES;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commit::Commit;
+    use std::io::Read;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct PubCase {
+        dir: PathBuf,
+        config: RuntimeConfigV1,
+        old: Hash,
+        prepared: PreparedRuntimeFs,
+        manifest: Hash,
+        compat: RuntimeCompat,
+    }
+
+    impl Drop for PubCase {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn hash(byte: u8) -> Hash {
+        Hash([byte; 32])
+    }
+
+    fn pub_case(name: &str) -> PubCase {
+        let counter = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "avfc-{name}-{}-{counter}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store_dir = dir.join("store");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let old_commit = Commit::new(hash(0x01), Vec::new(), 1);
+        let old = {
+            let writer = ObjectStore::new_pack(&store_dir);
+            writer.init_layout().expect("init layout");
+            let old = writer.write_commit(&old_commit).expect("write old commit");
+            writer.write_ref("main", &old).expect("write old ref");
+            old
+        };
+        let config = crate::sandbox_runtime::parse_v1_config_value(json!({
+            "sandbox_dir": dir.join("sb"),
+            "store": store_dir,
+            "branch": "main",
+            "bootstrap": dir.join("boot.rafs"),
+            "nydusd": {"binary": "/bin/sh"},
+            "vmm": "firecracker",
+            "mem": {
+                "capture": "live_deferred",
+                "land": "deferred",
+                "dirty": "union",
+                "prefault": "required",
+                "root_guard": "swap_clean",
+                "sparse": true,
+                "flatten_every": 16
+            },
+            "socket_dir": dir.join("s"),
+            "timeouts": {
+                "ready_ms": 1000,
+                "quiesce_ms": 1000,
+                "land_ms": 1000,
+                "operation_ms": 1000
+            }
+        }))
+        .expect("valid config");
+        fs::create_dir_all(&dir).expect("create test dir");
+        PubCase {
+            dir,
+            config,
+            old,
+            prepared: PreparedRuntimeFs {
+                tree: hash(0x11),
+                expected_old: Some(old),
+            },
+            manifest: hash(0x22),
+            compat: RuntimeCompat::new(
+                "firecracker",
+                "Firecracker v1.17.0-test",
+                512 * 1024 * 1024,
+                1,
+                "{\"arch\":\"x86_64\",\"config\":{\"mem_size_mib\":512,\"vcpu_count\":1}}",
+            ),
+        }
+    }
+
+    impl PubCase {
+        fn socket(&self) -> PathBuf {
+            self.dir.join("api.sock")
+        }
+
+        fn base_commit(&self) -> Commit {
+            let mut commit = Commit::new(self.prepared.tree, vec![self.old], 77);
+            commit.runtime_snapshot_ref = Some(self.manifest);
+            commit.runtime_compat = Some(self.compat.clone());
+            commit
+        }
+
+        fn advance_cas(&self, mutate: impl FnOnce(&mut Commit)) -> Hash {
+            let mut commit = self.base_commit();
+            mutate(&mut commit);
+            let writer = ObjectStore::new_pack(&self.config.store);
+            writer.init_layout().expect("init layout");
+            let hash = writer.write_commit(&commit).expect("write commit");
+            writer.write_ref("main", &hash).expect("write ref");
+            hash
+        }
+    }
+
+    enum Reply {
+        Close,
+        Response { status: u16, body: String },
+    }
+
+    fn read_http_request(stream: &mut UnixStream) -> String {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return String::new(),
+                Ok(read) => {
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break position;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return String::new(),
+            }
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut content_length = 0usize;
+        for line in header_text.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let body_start = header_end + 4;
+        while raw.len() < body_start + content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    fn spawn_publish_server(
+        socket: PathBuf,
+        reply: Reply,
+    ) -> thread::JoinHandle<String> {
+        let listener = UnixListener::bind(&socket).expect("bind publish socket");
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept publish");
+            let request = read_http_request(&mut stream);
+            if let Reply::Response { status, body } = reply {
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            request
+        })
+    }
+
+    fn call_publish(case: &PubCase, reply: Reply) -> (Result<PublishedCheckpointHash, RuntimeError>, String) {
+        let socket = case.socket();
+        let _ = fs::remove_file(&socket);
+        let server = spawn_publish_server(socket.clone(), reply);
+        let result = publish_runtime_checkpoint(
+            &case.config,
+            &socket,
+            &case.prepared,
+            &case.manifest,
+            &case.compat,
+            2_000,
+        );
+        let request = server.join().expect("server joins");
+        (result, request)
+    }
+
+    #[test]
+    fn publish_reconciles_exact_cas_on_lost_malformed_and_non_200_responses() {
+        for (name, reply_kind) in [
+            ("lost", 0u8),
+            ("malformed", 1u8),
+            ("malformed-hex", 2u8),
+            ("status400", 3u8),
+            ("valid200", 4u8),
+        ] {
+            let case = pub_case(&format!("ok-{name}"));
+            let commit = case.advance_cas(|_| {});
+            let reply = match reply_kind {
+                0 => Reply::Close,
+                1 => Reply::Response {
+                    status: 200,
+                    body: "{\"root\":".into(),
+                },
+                2 => Reply::Response {
+                    status: 200,
+                    body: "{\"commit\":\"not-a-hash\",\"root\":\"also-not\"}".into(),
+                },
+                3 => Reply::Response {
+                    status: 400,
+                    body: "{\"error\":\"conflict\"}".into(),
+                },
+                _ => Reply::Response {
+                    status: 200,
+                    body: json!({
+                        "commit": hash_to_hex(&commit),
+                        "root": hash_to_hex(&case.prepared.tree),
+                    })
+                    .to_string(),
+                },
+            };
+            let (result, request) = call_publish(&case, reply);
+            let published = result.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(published.commit, commit, "{name}");
+            assert_eq!(published.tree, case.prepared.tree, "{name}");
+            assert!(request.starts_with("POST /api/v2/agentvfs/runtime/publish "), "{request}");
+            let body = request
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body)
+                .expect("request body");
+            let parsed: Value = serde_json::from_str(body).expect("request body json");
+            assert_eq!(parsed["tree"], json!(hash_to_hex(&case.prepared.tree)));
+            assert_eq!(parsed["expected_old"], json!(hash_to_hex(&case.old)));
+            assert_eq!(parsed["manifest"], json!(hash_to_hex(&case.manifest)));
+            assert_eq!(parsed["vmm"], json!("firecracker"));
+            assert_eq!(parsed["vmm_version"], json!(case.compat.vmm_version));
+            assert_eq!(parsed["mem_bytes"], json!(case.compat.mem_bytes));
+            assert_eq!(parsed["vcpus"], json!(case.compat.vcpus));
+            assert_eq!(parsed["machine"], json!(case.compat.machine));
+        }
+    }
+
+    #[test]
+    fn publish_rejects_valid_200_commit_or_root_disagreeing_with_cas() {
+        // Valid 200 whose commit differs from the exact CAS head.
+        let case = pub_case("head-mismatch");
+        let commit = case.advance_cas(|_| {});
+        let other = hash(0xab);
+        assert_ne!(other, commit);
+        let (result, _) = call_publish(
+            &case,
+            Reply::Response {
+                status: 200,
+                body: json!({
+                    "commit": hash_to_hex(&other),
+                    "root": hash_to_hex(&case.prepared.tree),
+                })
+                .to_string(),
+            },
+        );
+        assert!(result.is_err(), "commit/CAS head mismatch must fail: {result:?}");
+
+        // Valid 200 whose root differs from the prepared tree, even with
+        // exact CAS truth present.
+        let case = pub_case("root-mismatch");
+        let _commit = case.advance_cas(|_| {});
+        let (result, _) = call_publish(
+            &case,
+            Reply::Response {
+                status: 200,
+                body: json!({
+                    "commit": hash_to_hex(&hash(0xcd)),
+                    "root": hash_to_hex(&hash(0x33)),
+                })
+                .to_string(),
+            },
+        );
+        assert!(result.is_err(), "root/tree mismatch must fail: {result:?}");
+    }
+
+    #[test]
+    fn publish_never_accepts_no_cas_or_wrong_parent_tree_manifest_compat() {
+        enum Mismatch {
+            NoCas,
+            Parent,
+            Tree,
+            Manifest,
+            Compat,
+        }
+        let variants = [
+            ("no-cas", Mismatch::NoCas),
+            ("parent", Mismatch::Parent),
+            ("tree", Mismatch::Tree),
+            ("manifest", Mismatch::Manifest),
+            ("compat", Mismatch::Compat),
+        ];
+        for (label, mismatch) in variants {
+            let replies_for = |commit_hex: &str, tree_hex: &str| -> Vec<(String, Reply)> {
+                vec![
+                    ("lost".into(), Reply::Close),
+                    (
+                        "malformed".into(),
+                        Reply::Response {
+                            status: 200,
+                            body: "{\"root\":".into(),
+                        },
+                    ),
+                    (
+                        "status400".into(),
+                        Reply::Response {
+                            status: 400,
+                            body: "{\"error\":\"conflict\"}".into(),
+                        },
+                    ),
+                    (
+                        "valid200".into(),
+                        Reply::Response {
+                            status: 200,
+                            body: json!({"commit": commit_hex, "root": tree_hex}).to_string(),
+                        },
+                    ),
+                ]
+            };
+            match mismatch {
+                Mismatch::NoCas => {
+                    let case = pub_case(&format!("m-{label}"));
+                    let replies = replies_for(&hash_to_hex(&hash(0xab)), &hash_to_hex(&case.prepared.tree));
+                    for (reply_label, reply) in replies {
+                        let (result, _) = call_publish(&case, reply);
+                        assert!(
+                            result.is_err(),
+                            "{label}/{reply_label} with no CAS must fail: {result:?}"
+                        );
+                    }
+                    continue;
+                }
+                Mismatch::Parent => {
+                    let case = pub_case(&format!("m-{label}"));
+                    let commit = case.advance_cas(|commit| {
+                        commit.parents = vec![hash(0x99)];
+                    });
+                    let replies = replies_for(&hash_to_hex(&commit), &hash_to_hex(&case.prepared.tree));
+                    for (reply_label, reply) in replies {
+                        let (result, _) = call_publish(&case, reply);
+                        assert!(
+                            result.is_err(),
+                            "parent mismatch ({reply_label}) must never be accepted: {result:?}"
+                        );
+                    }
+                    continue;
+                }
+                Mismatch::Tree => {
+                    let case = pub_case(&format!("m-{label}"));
+                    let commit = case.advance_cas(|commit| commit.tree = hash(0x44));
+                    let replies = replies_for(&hash_to_hex(&commit), &hash_to_hex(&case.prepared.tree));
+                    for (reply_label, reply) in replies {
+                        let (result, _) = call_publish(&case, reply);
+                        assert!(
+                            result.is_err(),
+                            "tree mismatch ({reply_label}) must fail: {result:?}"
+                        );
+                    }
+                    continue;
+                }
+                Mismatch::Manifest => {
+                    let case = pub_case(&format!("m-{label}"));
+                    let commit = case.advance_cas(|commit| {
+                        commit.runtime_snapshot_ref = Some(hash(0x55));
+                    });
+                    let replies = replies_for(&hash_to_hex(&commit), &hash_to_hex(&case.prepared.tree));
+                    for (reply_label, reply) in replies {
+                        let (result, _) = call_publish(&case, reply);
+                        assert!(
+                            result.is_err(),
+                            "manifest mismatch ({reply_label}) must fail: {result:?}"
+                        );
+                    }
+                    continue;
+                }
+                Mismatch::Compat => {
+                    let case = pub_case(&format!("m-{label}"));
+                    let commit = case.advance_cas(|commit| {
+                        commit.runtime_compat = Some(RuntimeCompat::new(
+                            "firecracker",
+                            "Firecracker v0.0.0-other",
+                            512 * 1024 * 1024,
+                            1,
+                            "{\"arch\":\"x86_64\",\"config\":{\"mem_size_mib\":512,\"vcpu_count\":1}}",
+                        ));
+                    });
+                    let replies = replies_for(&hash_to_hex(&commit), &hash_to_hex(&case.prepared.tree));
+                    for (reply_label, reply) in replies {
+                        let (result, _) = call_publish(&case, reply);
+                        assert!(
+                            result.is_err(),
+                            "compat mismatch ({reply_label}) must fail: {result:?}"
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
+    }
+}

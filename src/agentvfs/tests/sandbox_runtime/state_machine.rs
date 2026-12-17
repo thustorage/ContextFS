@@ -1501,3 +1501,44 @@ fn force_land_planning_and_pending_record_validation() {
     bad.manifest_depth = 1;
     assert!(bad.validate().is_err());
 }
+
+#[test]
+fn land_from_stopped_with_retryable_pending_keeps_stopped() {
+    let pending = pending_capture(PendingState::Uncertain, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::Stopped,
+        CaptureMode::LiveDeferred,
+        Some(&pending),
+        &[],
+    );
+    let transition = apply_ok(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert_eq!(transition.from, SandboxState::Stopped);
+    assert_eq!(transition.to, SandboxState::Stopped);
+    assert!(transition.mutates);
+
+    let lost = pending_capture(PendingState::Lost, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::Stopped,
+        CaptureMode::LiveDeferred,
+        Some(&lost),
+        &[],
+    );
+    let error = expect_error_result(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert!(matches!(error, RuntimeError::InvalidState { .. }));
+}

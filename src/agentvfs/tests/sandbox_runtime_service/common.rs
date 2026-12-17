@@ -393,6 +393,7 @@ struct TestBackendState {
     live_injection: Option<LiveInjection>,
     land_injection: Option<LandInjection>,
     restore_failure: Option<RuntimeError>,
+    live_after_observer_gate: Option<BlockGate>,
 }
 
 pub struct TestBackend {
@@ -422,6 +423,7 @@ impl TestBackend {
                 live_injection: None,
                 land_injection: None,
                 restore_failure: None,
+                live_after_observer_gate: None,
             }),
         }
     }
@@ -492,6 +494,12 @@ impl TestBackend {
 
     pub fn set_restore_failure(&self, error: Option<RuntimeError>) {
         lock(&self.state).restore_failure = error;
+    }
+
+    pub fn block_live_after_observer(&self) -> BlockGate {
+        let gate = BlockGate::default();
+        lock(&self.state).live_after_observer_gate = Some(gate.clone());
+        gate
     }
 
     fn key(call: &BackendCall<'_>) -> (String, u64) {
@@ -820,6 +828,9 @@ impl SandboxBackend for TestBackend {
         observer.pending_updated(&resumed)?;
         let landed = make_record(PendingState::Landed, false, dirty_fetch, false, false);
         observer.pending_updated(&landed)?;
+        if let Some(gate) = lock(&self.state).live_after_observer_gate.take() {
+            gate.enter_and_wait();
+        }
         let compat = test_live_compat(bc.config);
         let commit = object_hash(b"test-live-commit", seed.as_bytes());
         let published = PublishedCheckpoint {
@@ -969,9 +980,9 @@ impl SandboxBackend for TestBackend {
             return Err(error);
         }
         let key = Self::key(call);
-        let depth = {
-            let state = lock(&self.state);
-            state
+        let (depth, processes) = {
+            let mut state = lock(&self.state);
+            let depth = state
                 .checkpoints
                 .get(&key)
                 .and_then(|list| {
@@ -979,9 +990,10 @@ impl SandboxBackend for TestBackend {
                         .find(|checkpoint| checkpoint.commit == target.commit)
                         .and_then(|checkpoint| checkpoint.manifest_depth)
                 })
-                .unwrap_or(0)
+                .unwrap_or(0);
+            state.heads.insert(key, target.commit);
+            (depth, state.processes.clone())
         };
-        let processes = lock(&self.state).processes.clone();
         let resume_token = ResumeToken::new(format!("resume-{}", call.op_id)).map_err(|error| {
             RuntimeError::InvalidRequest {
                 reason: error.to_string(),

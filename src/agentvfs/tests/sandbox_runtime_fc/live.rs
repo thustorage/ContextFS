@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -20,18 +20,21 @@ use agentvfs::sandbox_runtime::sandbox_runtime_service::{
     RuntimeService, RuntimeServiceConfig, SandboxBackend,
 };
 use agentvfs::sandbox_runtime::{
-    CaptureMode, CheckpointRef, CheckpointWatermark, OperationBody, Receipt, ResumeMode,
-    RestoreReceipt, RollbackReceipt, RootProofPhase, RuntimeConfigV1, RuntimeError, SandboxState,
+    CaptureMode, CheckpointRef, CheckpointWatermark, FetchState, OperationBody, OperationId,
+    PendingCheckpointRecord, PendingManifestShape, PendingRecoveryOutcome, PendingState, Receipt,
+    ResumeMode, RestoreReceipt, RollbackReceipt, RootProofPhase, RuntimeConfigV1, RuntimeError,
+    SandboxState,
 };
 use agentvfs::sandbox_runtime_process::{
-    observe_process, ProcessObservation, ProcessStateStatus,
+    observe_process, ProcessObservation, ProcessStateRecord, ProcessStateStatus, ProcessStateStore,
 };
 use serde_json::{json, Value};
 
 use crate::common::{
     expect_checkpoint, expect_error, expect_lifecycle, expect_ok, expect_recovery, expect_rollback,
-    expect_status, guest_ping, guest_read, guest_write, handle, is_fifo, is_socket, parse_config,
-    paths_for, request, serial_guard, wait_until, LogScanner,
+    expect_status, guest_ping, guest_ram_get, guest_ram_set, guest_read, guest_send, guest_write,
+    handle, is_fifo, is_socket, parse_config, paths_for, request, serial_guard, wait_until,
+    LogScanner,
 };
 
 const LIVE_TEST_ROOT: &str = "/mnt/disk/pando-sandbox-runtime-phase2/restore2/fc-live";
@@ -202,6 +205,18 @@ struct LiveConfig {
     state_dir: PathBuf,
 }
 
+struct LiveConfigOptions<'a> {
+    kernel_image: &'a Path,
+    blobs_dir: &'a Path,
+    boot_args: Option<&'a str>,
+    vcpu_count: u32,
+    mem_size_mib: u64,
+    ready_ms: u64,
+    quiesce_ms: u64,
+    land_ms: u64,
+    operation_ms: u64,
+}
+
 fn build_live_config(
     env: &RealEnv,
     dir: &LiveDir,
@@ -209,6 +224,39 @@ fn build_live_config(
     initrd: &Path,
     bootstrap: &Path,
     dax_window_mib: Option<u64>,
+) -> LiveConfig {
+    let kernel = env.p0.join("vmlinuz");
+    let blobs = env.p0.join("blobs");
+    build_live_config_with(
+        env,
+        dir,
+        prefix,
+        initrd,
+        bootstrap,
+        dax_window_mib,
+        &LiveConfigOptions {
+            kernel_image: &kernel,
+            blobs_dir: &blobs,
+            boot_args: None,
+            vcpu_count: 1,
+            mem_size_mib: 512,
+            ready_ms: 30_000,
+            quiesce_ms: 30_000,
+            land_ms: 120_000,
+            operation_ms: 180_000,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_live_config_with(
+    env: &RealEnv,
+    dir: &LiveDir,
+    prefix: &str,
+    initrd: &Path,
+    bootstrap: &Path,
+    dax_window_mib: Option<u64>,
+    options: &LiveConfigOptions<'_>,
 ) -> LiveConfig {
     let base = dir.path();
     let sandbox_dir = base.join(format!("{prefix}sb"));
@@ -221,6 +269,16 @@ fn build_live_config(
     if let Some(dax) = dax_window_mib {
         agentvfs["dax_window_mib"] = json!(dax);
     }
+    let mut firecracker = json!({
+        "binary": env.firecracker.to_string_lossy(),
+        "kernel_image": options.kernel_image.to_string_lossy(),
+        "initrd": initrd.to_string_lossy(),
+        "vcpu_count": options.vcpu_count,
+        "mem_size_mib": options.mem_size_mib,
+    });
+    if let Some(boot_args) = options.boot_args {
+        firecracker["boot_args"] = json!(boot_args);
+    }
     let value = json!({
         "sandbox_dir": sandbox_dir.to_string_lossy(),
         "store": store.to_string_lossy(),
@@ -231,17 +289,11 @@ fn build_live_config(
             "request_queues": 1,
             "entry_timeout_ms": 1000,
             "attr_timeout_ms": 1000,
-            "blobs_dir": env.p0.join("blobs").to_string_lossy(),
+            "blobs_dir": options.blobs_dir.to_string_lossy(),
             "cache_dir": cache_dir.to_string_lossy(),
         },
         "vmm": "firecracker",
-        "firecracker": {
-            "binary": env.firecracker.to_string_lossy(),
-            "kernel_image": env.p0.join("vmlinuz").to_string_lossy(),
-            "initrd": initrd.to_string_lossy(),
-            "vcpu_count": 1,
-            "mem_size_mib": 512,
-        },
+        "firecracker": firecracker,
         "mem": {
             "capture": "live_deferred",
             "land": "deferred",
@@ -254,10 +306,10 @@ fn build_live_config(
         "socket_dir": socket_dir.to_string_lossy(),
         "agentvfs": agentvfs,
         "timeouts": {
-            "ready_ms": 30000,
-            "quiesce_ms": 30000,
-            "land_ms": 120000,
-            "operation_ms": 180000,
+            "ready_ms": options.ready_ms,
+            "quiesce_ms": options.quiesce_ms,
+            "land_ms": options.land_ms,
+            "operation_ms": options.operation_ms,
         },
         "kill_escalation": {
             "term_grace_ms": 3000,
@@ -471,6 +523,13 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
         Duration::from_secs(10),
     );
 
+    guest_ram_set(
+        &live.media.fifo,
+        &mut scanner,
+        "ROOT_RAM",
+        "ROOT_RAM_ONLY_V1",
+        Duration::from_secs(10),
+    );
     // --- Root checkpoint (pre+post swap-clean proofs + dirty settle) ------
     let root_receipt = expect_checkpoint(expect_ok(service.handle_request(request(
         "live-ckpt-root",
@@ -494,6 +553,7 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
     assert_eq!(root_compat.vcpus, 1);
     let root_commit = root_receipt.commit.expect("root commit");
     assert!(!root_receipt.tree_root.is_zero());
+    assert!(root_receipt.timings.quiesce_us > 0);
     assert!(root_receipt.timings.pause_us > 0);
     assert!(root_receipt.timings.prepare_fs_us > 0);
     assert!(root_receipt.timings.capture_us > 0);
@@ -539,6 +599,13 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
     assert!(status.pending.is_none());
 
     // --- Parented Diff checkpoint (dirty union + prefault + sparse) -------
+    guest_ram_set(
+        &live.media.fifo,
+        &mut scanner,
+        "DIFF_RAM",
+        "DIFF_RAM_ONLY_V2",
+        Duration::from_secs(10),
+    );
     guest_write(
         &live.media.fifo,
         &mut scanner,
@@ -564,6 +631,9 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
     assert_eq!(diff_receipt.state, SandboxState::CapturedLanded);
     assert_eq!(diff_receipt.watermark, CheckpointWatermark::Published);
     assert!(diff_receipt.lineage_advanced);
+    assert!(diff_receipt.timings.quiesce_us > 0);
+    assert!(diff_receipt.timings.prefault_us > 0);
+    assert!(diff_receipt.timings.dirty_fetch_us > 0);
     let diff_manifest = diff_receipt.manifest.expect("diff manifest");
     assert_eq!(diff_receipt.manifest_depth, Some(1));
     assert_eq!(diff_receipt.runtime_snapshot_ref, Some(diff_manifest));
@@ -764,6 +834,26 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
         "<missing>",
         "restore root must hide diff-only files"
     );
+    assert_eq!(
+        guest_ram_get(
+            &live.media.fifo,
+            &mut scanner2,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "ROOT_RAM_ONLY_V1",
+        "restore root must rewind the RAM-only marker"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &live.media.fifo,
+            &mut scanner2,
+            "DIFF_RAM",
+            Duration::from_secs(10)
+        ),
+        "",
+        "pre-diff RAM marker must not exist at the root checkpoint"
+    );
     guest_write(
         &live.media.fifo,
         &mut scanner2,
@@ -862,6 +952,25 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
         ),
         "LIVE_DIFF_B"
     );
+    assert_eq!(
+        guest_ram_get(
+            &live.media.fifo,
+            &mut scanner3,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "ROOT_RAM_ONLY_V1"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &live.media.fifo,
+            &mut scanner3,
+            "DIFF_RAM",
+            Duration::from_secs(10)
+        ),
+        "DIFF_RAM_ONLY_V2",
+        "restore sparse diff must recover the RAM-only diff marker"
+    );
     guest_write(
         &live.media.fifo,
         &mut scanner3,
@@ -903,6 +1012,24 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
             Duration::from_secs(10)
         ),
         "<missing>"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &live.media.fifo,
+            &mut scanner4,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "ROOT_RAM_ONLY_V1"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &live.media.fifo,
+            &mut scanner4,
+            "DIFF_RAM",
+            Duration::from_secs(10)
+        ),
+        ""
     );
     dir.log("rollback mode=restore root: content exact");
 
@@ -1186,6 +1313,36 @@ fn real_kvm_live_restore_abort_before_stop_keeps_running_and_cleanup() {
     let root_commit = root.commit.unwrap();
     let root_manifest = root.manifest.unwrap();
     let target = checkpoint_ref(root_commit, root_manifest);
+    // Malformed quiesce sidecar fails closed before the destructive stop.
+    let sidecar = live
+        .config
+        .sandbox_dir
+        .join(format!("vmstate-{}.quiesce.json", hash_to_hex(&root_manifest)));
+    let sidecar_backup = sidecar.with_extension("json.bak");
+    fs::rename(&sidecar, &sidecar_backup).expect("hide quiesce sidecar");
+    fs::write(&sidecar, b"{\"version\":1,\"kind\":\"bogus\",\"seq\":1}")
+        .expect("write malformed sidecar");
+    let error = expect_error(service.handle_request(request(
+        "abort-restore-sidecar",
+        &sandbox,
+        OperationBody::Restore {
+            target: target.clone(),
+        },
+    )));
+    assert!(
+        matches!(&error, RuntimeError::InvalidRequest { reason } if reason.contains("quiesce sidecar")),
+        "{error:?}"
+    );
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "abort-status-sidecar",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert_eq!(branch_head(&live.config.store, "main"), Some(root_commit));
+    guest_ping(&live.media.fifo, &mut scanner, Duration::from_secs(10));
+    fs::remove_file(&sidecar).expect("remove malformed sidecar");
+    fs::rename(&sidecar_backup, &sidecar).expect("restore sidecar");
     // Remove the canonical vmstate: restore aborts in pre-stop validation.
     let vmstate = canonical_vmstate_path(&live.config, &root_manifest);
     let backup = vmstate.with_extension("bin.bak");
@@ -1312,4 +1469,779 @@ fn real_kvm_live_typed_dax_fc_api_sock_boot_and_checkpoint() {
         ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
     }));
     dir.log("typed DAX + fc_api_sock: live root checkpoint ok");
+}
+
+fn build_p162_reset_fixture(dir: &LiveDir) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let fixture = Path::new("/mnt/disk/agentstate/fc-fixture");
+    let src_root = fixture.join("p162__mem").join("rootfs");
+    let kernel = fixture.join("vmlinuz");
+    let initrd = fixture.join("irfs.cpio.gz");
+    let nydus_image = std::env::var_os("NYDUS_IMAGE")
+        .or_else(|| std::env::var_os("NYDUS_IMAGE_BIN"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from("/mnt/disk/pando-sandbox-runtime-phase0/final0/tools/nydus-image")
+        });
+    for path in [&src_root, &kernel, &initrd, &nydus_image] {
+        assert!(path.exists(), "p162 fixture input missing: {}", path.display());
+    }
+    assert!(
+        executable_file(&nydus_image),
+        "nydus-image not executable: {}",
+        nydus_image.display()
+    );
+    let rootfs = dir.join("p162-rootfs");
+    if rootfs.exists() {
+        fs::remove_dir_all(&rootfs).expect("clean p162 rootfs");
+    }
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(&src_root)
+        .arg(&rootfs)
+        .status()
+        .expect("copy p162 rootfs");
+    assert!(copied.success(), "cp -a p162 rootfs failed");
+    let guest_init = rootfs.join("opt/agentstate/guest-init.sh");
+    let text = fs::read_to_string(&guest_init).expect("read p162 guest-init");
+    if !text.contains("FC1_GUEST_READY") {
+        let updated = text.replacen(
+            "echo ASRUN_BOOT\n",
+            "echo ASRUN_BOOT\necho FC1_GUEST_READY\n",
+            1,
+        );
+        assert_ne!(updated, text, "p162 guest-init missing echo ASRUN_BOOT");
+        fs::write(&guest_init, updated).expect("write p162 guest-init");
+    }
+    let bootstrap = dir.join("p162-boot.rafs");
+    let blobs = dir.join("p162-blobs");
+    let _ = fs::remove_file(&bootstrap);
+    if blobs.exists() {
+        fs::remove_dir_all(&blobs).expect("clean p162 blobs");
+    }
+    fs::create_dir_all(&blobs).expect("create p162 blobs");
+    let output = Command::new(&nydus_image)
+        .arg("create")
+        .arg("-t")
+        .arg("dir-rafs")
+        .arg("-B")
+        .arg(&bootstrap)
+        .arg("-D")
+        .arg(&blobs)
+        .arg(&rootfs)
+        .output()
+        .expect("run nydus-image create");
+    assert!(
+        output.status.success(),
+        "nydus-image create failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = fs::remove_dir_all(&rootfs);
+    (bootstrap, blobs, kernel, initrd)
+}
+
+struct EventScanner {
+    path: PathBuf,
+    offset: u64,
+    pending: Vec<u8>,
+}
+
+impl EventScanner {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    fn reset_to_end(&mut self) {
+        self.offset = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        self.pending.clear();
+    }
+
+    fn poll(&mut self) -> Vec<String> {
+        let bytes = fs::read(&self.path).unwrap_or_default();
+        if (bytes.len() as u64) < self.offset {
+            self.offset = 0;
+            self.pending.clear();
+        }
+        let start = self.offset as usize;
+        if start < bytes.len() {
+            self.pending.extend_from_slice(&bytes[start..]);
+            self.offset = bytes.len() as u64;
+        }
+        let mut lines = Vec::new();
+        while let Some(position) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let mut line: Vec<u8> = self.pending.drain(..=position).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            lines.push(String::from_utf8_lossy(&line).trim().to_string());
+        }
+        lines
+    }
+}
+
+fn parse_atverb_event(line: &str) -> Option<(u64, String, Value)> {
+    let rest = line.strip_prefix("ATVERB ")?;
+    let (seq_text, rest) = rest.split_once(' ')?;
+    let seq = seq_text.parse::<u64>().ok()?;
+    let (verb, payload) = rest.split_once(' ')?;
+    let value: Value = serde_json::from_str(payload).ok()?;
+    Some((seq, verb.to_string(), value))
+}
+
+#[test]
+fn real_kvm_p162_reset_replay_restore_open_inode_dev_null_and_python() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = LiveDir::new("live-p162-reset");
+    let (bootstrap, blobs, kernel, initrd) = build_p162_reset_fixture(&dir);
+    let live = build_live_config_with(
+        &env,
+        &dir,
+        "",
+        &initrd,
+        &bootstrap,
+        None,
+        &LiveConfigOptions {
+            kernel_image: &kernel,
+            blobs_dir: &blobs,
+            boot_args: Some(
+                "console=ttyS0 reboot=k panic=1 pci=off asshape=reset asprefault=0",
+            ),
+            vcpu_count: 2,
+            mem_size_mib: 1024,
+            ready_ms: 60_000,
+            quiesce_ms: 60_000,
+            land_ms: 180_000,
+            operation_ms: 300_000,
+        },
+    );
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service = open_service(&live.state_dir, backend);
+    let sandbox = handle("sb-p162-reset", 1);
+    expect_ok(service.handle_request(request(
+        "p162-create",
+        &sandbox,
+        OperationBody::Create {
+            config: Box::new(live.config.clone()),
+        },
+    )));
+    expect_ok(service.handle_request(request("p162-start", &sandbox, OperationBody::Start)));
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            fs::read_to_string(&live.media.guest_log)
+                .map(|text| text.contains("FC1_GUEST_READY"))
+                .unwrap_or(false)
+        }),
+        "p162 guest ready marker missing: {}",
+        fs::read_to_string(&live.media.guest_log).unwrap_or_default()
+    );
+    dir.log(&format!(
+        "p162 reset replay start: kernel={} initrd={} bootstrap={} store={}",
+        kernel.display(),
+        initrd.display(),
+        bootstrap.display(),
+        live.config.store.display()
+    ));
+
+    #[derive(Clone)]
+    struct CkptInfo {
+        commit: Hash,
+        manifest: Hash,
+        seq: u64,
+        depth: u32,
+    }
+    let mut ckpts: BTreeMap<String, CkptInfo> = BTreeMap::new();
+    let mut label_order = Vec::new();
+    let mut restore_n = 0u64;
+    let mut scanner = EventScanner::new(live.media.guest_log.clone());
+    let observed_path = dir.join("guest-harness.log");
+    let mut observed = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&observed_path)
+        .expect("create observed log");
+    let mut held_ok = 0usize;
+    let mut held_bad = 0usize;
+    let mut coverage_failures: Vec<String> = Vec::new();
+    let mut coverage_ok = 0usize;
+    let mut ticker_verify_ok = 0usize;
+    let mut mem_pattern = false;
+    let mut mem_dirty = false;
+    let mut mem_read = false;
+    let mut mem_done = false;
+    let mut asrun_done_rc0 = false;
+    let mut fatal: Option<String> = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        for line in scanner.poll() {
+            let _ = writeln!(observed, "{line}");
+            let _ = observed.flush();
+            if line.contains("ASRUN_FATAL") {
+                fatal = Some(line.clone());
+            }
+            if line.starts_with("probe atomicity-verify ") {
+                if line.contains("held=ok fresh_ok=True") {
+                    held_ok += 1;
+                } else {
+                    held_bad += 1;
+                }
+            }
+            if let Some(rest) = line.strip_prefix("COVERAGE-PROBE ") {
+                match serde_json::from_str::<Value>(rest) {
+                    Ok(value) => {
+                        if value.get("ok") == Some(&json!(true)) {
+                            coverage_ok += 1;
+                            if value.get("name") == Some(&json!("ticker-verify")) {
+                                ticker_verify_ok += 1;
+                            }
+                        } else {
+                            coverage_failures.push(line.clone());
+                        }
+                    }
+                    Err(_) => coverage_failures.push(format!("malformed: {line}")),
+                }
+            }
+            if line.starts_with("MEM_PATTERN ") {
+                mem_pattern = true;
+            }
+            if line.starts_with("MEM_DIRTY ") {
+                mem_dirty = true;
+            }
+            if line.starts_with("MEM_READ ") {
+                mem_read = true;
+            }
+            if line.trim() == "MEM_DONE" {
+                mem_done = true;
+            }
+            if line.contains("ASRUN_DONE rc=0") {
+                asrun_done_rc0 = true;
+            }
+            if let Some((seq, verb, payload)) = parse_atverb_event(&line) {
+                match verb.as_str() {
+                    "checkpoint" => {
+                        let label = payload["label"]
+                            .as_str()
+                            .expect("checkpoint label")
+                            .to_string();
+                        let op_id = format!("p162-ckpt-{label}-{seq}");
+                        let receipt = expect_checkpoint(expect_ok(service.handle_request(
+                            request(&op_id, &sandbox, OperationBody::Checkpoint),
+                        )));
+                        receipt
+                            .validate(CaptureMode::LiveDeferred)
+                            .expect("p162 checkpoint receipt validates");
+                        assert_eq!(receipt.state, SandboxState::CapturedLanded);
+                        assert_eq!(receipt.watermark, CheckpointWatermark::Published);
+                        assert!(receipt.lineage_advanced);
+                        let manifest = receipt.manifest.expect("manifest");
+                        let commit = receipt.commit.expect("commit");
+                        let depth = receipt.manifest_depth.expect("depth");
+                        assert_eq!(receipt.runtime_snapshot_ref, Some(manifest));
+                        assert_eq!(depth, ckpts.len() as u32);
+                        let tm = &receipt.timings;
+                        assert!(
+                            tm.quiesce_us > 0
+                                && tm.pause_us > 0
+                                && tm.prepare_fs_us > 0
+                                && tm.capture_us > 0
+                                && tm.resume_us > 0
+                                && tm.land_us > 0
+                                && tm.publish_us > 0
+                                && tm.total_us > 0,
+                            "p162 checkpoint timings missing: {tm:?}"
+                        );
+                        let sidecar = live.config.sandbox_dir.join(format!(
+                            "vmstate-{}.quiesce.json",
+                            hash_to_hex(&manifest)
+                        ));
+                        let sidecar_value: Value =
+                            serde_json::from_slice(&fs::read(&sidecar).expect("read sidecar"))
+                                .expect("parse sidecar");
+                        assert_eq!(sidecar_value["version"], json!(1));
+                        assert_eq!(sidecar_value["kind"], json!("parked_go"));
+                        assert_eq!(sidecar_value["seq"], json!(seq));
+                        dir.log(&format!(
+                            "p162 checkpoint {label} seq={seq} depth={depth} commit={} manifest={} timings={tm:?}",
+                            hash_to_hex(&commit),
+                            hash_to_hex(&manifest)
+                        ));
+                        ckpts.insert(
+                            label.clone(),
+                            CkptInfo {
+                                commit,
+                                manifest,
+                                seq,
+                                depth,
+                            },
+                        );
+                        label_order.push(label);
+                        guest_send(&live.media.fifo, &format!("GO {seq} -"));
+                    }
+                    "rollback" => {
+                        let label = payload["label"]
+                            .as_str()
+                            .expect("rollback label")
+                            .to_string();
+                        let resume_step = payload["resume_step"].as_u64();
+                        let info = ckpts
+                            .get(&label)
+                            .unwrap_or_else(|| panic!("rollback {label} without checkpoint"))
+                            .clone();
+                        restore_n += 1;
+                        let op_id = format!("p162-restore-{label}-{seq}-{restore_n}");
+                        let restored = expect_restore(expect_ok(service.handle_request(
+                            request(
+                                &op_id,
+                                &sandbox,
+                                OperationBody::Restore {
+                                    target: checkpoint_ref(info.commit, info.manifest),
+                                },
+                            ),
+                        )));
+                        restored.validate().expect("p162 restore receipt validates");
+                        assert_eq!(restored.state, SandboxState::Running);
+                        assert_eq!(restored.target_commit, info.commit);
+                        assert_eq!(restored.target_manifest, Some(info.manifest));
+                        let tm = &restored.timings;
+                        assert!(
+                            tm.stop_us > 0
+                                && tm.serve_us > 0
+                                && tm.fs_us > 0
+                                && tm.load_us > 0
+                                && tm.resume_us > 0
+                                && tm.total_us > 0,
+                            "p162 restore timings missing: {tm:?}"
+                        );
+                        dir.log(&format!(
+                            "p162 restore {label} depth={} seq={seq} restore_n={restore_n} timings={tm:?}",
+                            info.depth
+                        ));
+                        scanner.reset_to_end();
+                        let resume = resume_step
+                            .map(|step| step.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        guest_send(
+                            &live.media.fifo,
+                            &format!(
+                                "GO {} {} lin:restore{restore_n}",
+                                info.seq, resume
+                            ),
+                        );
+                    }
+                    other => panic!("unexpected p162 ATVERB verb {other}: {line}"),
+                }
+            }
+        }
+        if fatal.is_some() || asrun_done_rc0 {
+            break;
+        }
+        if fs::read_to_string(&live.media.guest_log)
+            .map(|text| text.contains("ASRUN_DONE rc=") && !text.contains("ASRUN_DONE rc=0"))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "p162 reset replay timed out; guest log tail:\n{}",
+            read_tail_text(&live.media.guest_log, 8192)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(fatal.is_none(), "p162 guest reported ASRUN_FATAL: {fatal:?}");
+    assert!(
+        asrun_done_rc0,
+        "p162 guest did not finish with ASRUN_DONE rc=0: {}",
+        read_tail_text(&observed_path, 8192)
+    );
+    assert_eq!(label_order, vec!["c1", "c2", "c3"]);
+    assert_eq!(restore_n, 3);
+    assert_eq!(held_ok, 3, "atomicity-verify held=ok fresh_ok=True count");
+    assert_eq!(held_bad, 0, "atomicity-verify failures observed");
+    assert!(
+        coverage_failures.is_empty(),
+        "coverage probes failed: {coverage_failures:?}"
+    );
+    assert!(coverage_ok >= 24, "coverage probe count {coverage_ok}");
+    assert!(ticker_verify_ok >= 6, "ticker-verify count {ticker_verify_ok}");
+    assert!(mem_pattern && mem_dirty && mem_read && mem_done);
+    assert_eq!(branch_head(&live.config.store, "main"), Some(ckpts["c3"].commit));
+    dir.log(&format!(
+        "p162 reset replay complete: held_ok={held_ok} coverage_ok={coverage_ok} ticker_verify={ticker_verify_ok} restores={restore_n} observed={}",
+        observed_path.display()
+    ));
+
+    let stopped = expect_lifecycle(expect_ok(service.handle_request(request(
+        "p162-stop",
+        &sandbox,
+        OperationBody::Stop,
+    ))));
+    assert_eq!(stopped.state, SandboxState::Stopped);
+    assert_no_workdir_processes(&dir);
+    let (serve_front, serve_back) = (
+        live.config.socket_dir.join(SERVE_FRONT_SOCKET_NAME),
+        live.config.socket_dir.join(SERVE_BACKEND_SOCKET_NAME),
+    );
+    for path in [
+        &live.sockets.vhost,
+        &live.sockets.nydusd_api,
+        &live.sockets.firecracker_api,
+        &serve_front,
+        &serve_back,
+    ] {
+        assert!(!path.exists(), "socket leaked after p162 stop: {}", path.display());
+    }
+    assert!(!live.media.fifo.exists(), "fifo leaked after p162 stop");
+    assert!(wait_until(Duration::from_secs(3), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
+}
+
+fn read_tail_text(path: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+fn write_fresh_persisted_state(
+    state_dir: &Path,
+    config: &RuntimeConfigV1,
+    sandbox: &agentvfs::sandbox_runtime::SandboxHandle,
+    state: &str,
+    pending: &PendingCheckpointRecord,
+) {
+    let digest = blake3::hash(sandbox.sandbox_id.as_str().as_bytes()).to_hex();
+    let slot_dir = state_dir.join(format!(
+        "sb-{}-{}",
+        &digest.as_str()[..24],
+        sandbox.generation
+    ));
+    fs::create_dir_all(&slot_dir).expect("create fresh slot dir");
+    let cache = json!({
+        "format": 1,
+        "handle": sandbox,
+        "state": state,
+        "config": config,
+        "last_published": null,
+        "cached_head": null,
+        "cached_receipt": null,
+        "pending": pending,
+        "boundaries_blocked": false,
+        "memory_base": null,
+    });
+    let record = ProcessStateRecord::new(sandbox.sandbox_id.as_str())
+        .with_generation(sandbox.generation)
+        .with_cache(cache);
+    ProcessStateStore::in_dir(&slot_dir)
+        .write(&record)
+        .expect("write fresh persisted state");
+}
+
+#[test]
+fn real_kvm_fresh_backend_same_id_land_retry_after_restart() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = LiveDir::new("live-fresh-land");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let live = build_live_config(&env, &dir, "", &initrd, &bootstrap, None);
+    let backend1 = Arc::new(FirecrackerBackend::new());
+    let service1 = open_service(&live.state_dir, backend1);
+    let sandbox = handle("sb-fresh-land", 1);
+    expect_ok(service1.handle_request(request(
+        "fresh-create",
+        &sandbox,
+        OperationBody::Create {
+            config: Box::new(live.config.clone()),
+        },
+    )));
+    expect_ok(service1.handle_request(request("fresh-start", &sandbox, OperationBody::Start)));
+    assert!(wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(&live.media.guest_log)
+            .map(|text| text.contains("FC1_GUEST_READY"))
+            .unwrap_or(false)
+    }));
+    let mut scanner = LogScanner::from_end(&live.media.guest_log);
+    guest_write(
+        &live.media.fifo,
+        &mut scanner,
+        "/fresh.txt",
+        "FRESH_LAND_V1",
+        Duration::from_secs(10),
+    );
+    let root = expect_checkpoint(expect_ok(service1.handle_request(request(
+        "fresh-root",
+        &sandbox,
+        OperationBody::Checkpoint,
+    ))));
+    root.validate(CaptureMode::LiveDeferred).unwrap();
+    let root_commit = root.commit.expect("root commit");
+    let root_manifest = root.manifest.expect("root manifest");
+    let root_tree = root.tree_root;
+    let root_compat = root.runtime_compat.clone().expect("root compat");
+    let root_obj = read_commit(&live.config.store, &root_commit);
+    assert_eq!(root_obj.parents.len(), 1);
+    let old = root_obj.parents[0];
+    assert!(canonical_vmstate_path(&live.config, &root_manifest).is_file());
+    let head = manifest_head_info(&live.config.store, &root_manifest);
+    let tail_hash = head.tail_hash;
+
+    let stopped = expect_lifecycle(expect_ok(service1.handle_request(request(
+        "fresh-stop",
+        &sandbox,
+        OperationBody::Stop,
+    ))));
+    assert_eq!(stopped.state, SandboxState::Stopped);
+    drop(service1);
+    assert_no_workdir_processes(&dir);
+
+    let pending_record = |op_id: &str,
+                          manifest: Hash,
+                          tail: Hash,
+                          state: PendingState| -> PendingCheckpointRecord {
+        PendingCheckpointRecord {
+            operation_id: OperationId::new(op_id).expect("operation id"),
+            is_root: true,
+            tree: root_tree,
+            expected_old: Some(old),
+            manifest,
+            manifest_depth: 0,
+            shape: PendingManifestShape::RootDense,
+            mem_size: 512 * 1024 * 1024,
+            tail_hash: tail,
+            vmstate: canonical_vmstate_path(&live.config, &manifest),
+            store: live.config.store.clone(),
+            dirty_parent: None,
+            dirty_fetch: FetchState::Issued,
+            state,
+            vm_paused: false,
+            resumed_at_ns: Some(1),
+            blocked_subsequent_boundaries: false,
+            capture_retained: false,
+            detail: None,
+        }
+    };
+    let rewind_to_old = || {
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+            }),
+            "writer lock not free before ref rewind"
+        );
+        let writer = ObjectStore::new_pack(&live.config.store);
+        writer.init_layout().expect("open store writer");
+        writer.write_ref("main", &old).expect("rewind branch ref");
+        assert_eq!(branch_head(&live.config.store, "main"), Some(old));
+    };
+
+    // --- Variant A: persisted Stopped + landed pending -------------------
+    rewind_to_old();
+    let state_a = dir.join("fresh-state-a");
+    let pending_a = pending_record(
+        "fresh-land-a",
+        root_manifest,
+        tail_hash,
+        PendingState::Landed,
+    );
+    write_fresh_persisted_state(&state_a, &live.config, &sandbox, "stopped", &pending_a);
+    let backend_a = Arc::new(FirecrackerBackend::new());
+    let service_a = open_service(&state_a, backend_a);
+    let status_a = expect_status(expect_ok(service_a.handle_request(request(
+        "fresh-a-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_a.state, SandboxState::Stopped);
+    let pending_status_a = status_a.pending.expect("pending survives");
+    assert_eq!(pending_status_a.operation_id.as_str(), "fresh-land-a");
+    let artifact_a = pending_status_a.captured.expect("artifact");
+    let land_a = expect_checkpoint(expect_ok(service_a.handle_request(request(
+        "fresh-land-a",
+        &sandbox,
+        OperationBody::Land {
+            artifact: artifact_a,
+        },
+    ))));
+    land_a.validate(CaptureMode::LiveDeferred).unwrap();
+    assert_eq!(land_a.state, SandboxState::CapturedLanded);
+    assert_eq!(land_a.watermark, CheckpointWatermark::Published);
+    let commit_a = land_a.commit.expect("landed commit");
+    assert_eq!(land_a.tree_root, root_tree);
+    assert_eq!(land_a.manifest, Some(root_manifest));
+    assert_eq!(land_a.manifest_depth, Some(0));
+    let commit_a_obj = read_commit(&live.config.store, &commit_a);
+    assert_eq!(commit_a_obj.tree, root_tree);
+    assert_eq!(commit_a_obj.parents, vec![old]);
+    assert_eq!(commit_a_obj.runtime_snapshot_ref, Some(root_manifest));
+    assert_eq!(commit_a_obj.runtime_compat, Some(root_compat.clone()));
+    assert_eq!(branch_head(&live.config.store, "main"), Some(commit_a));
+    let status_a = expect_status(expect_ok(service_a.handle_request(request(
+        "fresh-a-status-after",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_a.state, SandboxState::Stopped);
+    assert!(status_a.pending.is_none());
+    assert_eq!(status_a.last_published.unwrap().commit, commit_a);
+    assert_no_workdir_processes(&dir);
+    assert!(wait_until(Duration::from_secs(5), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
+    drop(service_a);
+
+    // --- Variant B: captured_pending -> open Failed -> Recover Retryable -
+    rewind_to_old();
+    let state_b = dir.join("fresh-state-b");
+    let pending_b = pending_record(
+        "fresh-land-b",
+        root_manifest,
+        tail_hash,
+        PendingState::Landed,
+    );
+    write_fresh_persisted_state(
+        &state_b,
+        &live.config,
+        &sandbox,
+        "captured_pending",
+        &pending_b,
+    );
+    let backend_b = Arc::new(FirecrackerBackend::new());
+    let service_b = open_service(&state_b, backend_b);
+    let status_b = expect_status(expect_ok(service_b.handle_request(request(
+        "fresh-b-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_b.state, SandboxState::Failed);
+    assert_eq!(status_b.pending.unwrap().state, PendingState::Landed);
+    let report_b = expect_recovery(expect_ok(service_b.handle_request(request(
+        "fresh-b-recover",
+        &sandbox,
+        OperationBody::Recover,
+    ))));
+    assert!(matches!(
+        report_b.pending,
+        PendingRecoveryOutcome::Retryable { ref operation_id, .. }
+            if operation_id.as_str() == "fresh-land-b"
+    ));
+    let status_b = expect_status(expect_ok(service_b.handle_request(request(
+        "fresh-b-status-recovered",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_b.state, SandboxState::Stopped);
+    let pending_b = status_b.pending.expect("retryable pending");
+    assert_eq!(pending_b.state, PendingState::Uncertain);
+    let artifact_b = pending_b.captured.expect("artifact");
+    let land_b = expect_checkpoint(expect_ok(service_b.handle_request(request(
+        "fresh-land-b",
+        &sandbox,
+        OperationBody::Land {
+            artifact: artifact_b,
+        },
+    ))));
+    land_b.validate(CaptureMode::LiveDeferred).unwrap();
+    assert_eq!(land_b.state, SandboxState::CapturedLanded);
+    let commit_b = land_b.commit.expect("landed commit");
+    let commit_b_obj = read_commit(&live.config.store, &commit_b);
+    assert_eq!(commit_b_obj.parents, vec![old]);
+    assert_eq!(commit_b_obj.tree, root_tree);
+    assert_eq!(commit_b_obj.runtime_snapshot_ref, Some(root_manifest));
+    assert_eq!(commit_b_obj.runtime_compat, Some(root_compat));
+    assert_eq!(branch_head(&live.config.store, "main"), Some(commit_b));
+    let status_b = expect_status(expect_ok(service_b.handle_request(request(
+        "fresh-b-status-after",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_b.state, SandboxState::Stopped);
+    assert!(status_b.pending.is_none());
+    assert_eq!(status_b.last_published.unwrap().commit, commit_b);
+    assert_no_workdir_processes(&dir);
+    assert!(wait_until(Duration::from_secs(5), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
+    drop(service_b);
+
+    // --- Variant C: unlanded lost manifest fails without publishing ------
+    rewind_to_old();
+    let state_c = dir.join("fresh-state-c");
+    let absent_manifest = Hash([0x7a; 32]);
+    assert_ne!(absent_manifest, root_manifest);
+    let pending_c = pending_record(
+        "fresh-land-c",
+        absent_manifest,
+        Hash([0x5c; 32]),
+        PendingState::Captured,
+    );
+    write_fresh_persisted_state(
+        &state_c,
+        &live.config,
+        &sandbox,
+        "captured_pending",
+        &pending_c,
+    );
+    let backend_c = Arc::new(FirecrackerBackend::new());
+    let service_c = open_service(&state_c, backend_c);
+    let status_c = expect_status(expect_ok(service_c.handle_request(request(
+        "fresh-c-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_c.state, SandboxState::Failed);
+    let report_c = expect_recovery(expect_ok(service_c.handle_request(request(
+        "fresh-c-recover",
+        &sandbox,
+        OperationBody::Recover,
+    ))));
+    assert!(matches!(
+        report_c.pending,
+        PendingRecoveryOutcome::Retryable { ref operation_id, .. }
+            if operation_id.as_str() == "fresh-land-c"
+    ));
+    let status_c = expect_status(expect_ok(service_c.handle_request(request(
+        "fresh-c-status-recovered",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_c.state, SandboxState::Stopped);
+    let pending_c = status_c.pending.expect("retryable pending");
+    assert_eq!(pending_c.state, PendingState::Uncertain);
+    let artifact_c = pending_c.captured.expect("artifact");
+    let error_c = expect_error(service_c.handle_request(request(
+        "fresh-land-c",
+        &sandbox,
+        OperationBody::Land {
+            artifact: artifact_c,
+        },
+    )));
+    assert!(matches!(error_c, RuntimeError::LandFailed { .. }), "{error_c:?}");
+    let status_c = expect_status(expect_ok(service_c.handle_request(request(
+        "fresh-c-status-lost",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status_c.state, SandboxState::Stopped);
+    let pending_c = status_c.pending.expect("pending kept as Lost");
+    assert_eq!(pending_c.operation_id.as_str(), "fresh-land-c");
+    assert_eq!(pending_c.state, PendingState::Lost);
+    assert_eq!(branch_head(&live.config.store, "main"), Some(old));
+    assert_no_workdir_processes(&dir);
+    assert!(wait_until(Duration::from_secs(5), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
+    dir.log("fresh backend restart Land retry variants A/B/C complete");
 }

@@ -170,6 +170,8 @@ struct FcMockState {
     fail_put: Option<(String, u16)>,
     fail_patch_status: Option<u16>,
     delay_patch_ms: Option<u64>,
+    drop_pause_once: bool,
+    fail_resume_status: Option<u16>,
 }
 
 fn handle_fc(state: &Arc<Mutex<FcMockState>>, request: &MockRequest) -> MockReply {
@@ -182,7 +184,19 @@ fn handle_fc(state: &Arc<Mutex<FcMockState>>, request: &MockRequest) -> MockRepl
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            state.patches.push(action);
+            state.patches.push(action.clone());
+            if action == "Paused" && state.drop_pause_once {
+                state.drop_pause_once = false;
+                return MockReply::Close;
+            }
+            if action == "Resumed" {
+                if let Some(status) = state.fail_resume_status.take() {
+                    return MockReply::status(
+                        status,
+                        "{\"fault_message\":\"mock resume failure\"}",
+                    );
+                }
+            }
             if let Some(status) = state.fail_patch_status.take() {
                 return MockReply::status(status, "{\"fault_message\":\"mock patch failure\"}");
             }
@@ -230,7 +244,24 @@ struct MockSandbox {
 
 impl MockSandbox {
     fn create_only(dir: TestDir, timeouts: Timeouts, sandbox_id: &str) -> Self {
-        let fixture = prepare_mock_sandbox(&dir, &timeouts);
+        Self::create_only_mode(dir, timeouts, sandbox_id, false)
+    }
+
+    fn create_only_live(dir: TestDir, timeouts: Timeouts, sandbox_id: &str) -> Self {
+        Self::create_only_mode(dir, timeouts, sandbox_id, true)
+    }
+
+    fn create_only_mode(
+        dir: TestDir,
+        timeouts: Timeouts,
+        sandbox_id: &str,
+        live: bool,
+    ) -> Self {
+        let fixture = if live {
+            crate::common::prepare_mock_live_sandbox(&dir, &timeouts)
+        } else {
+            prepare_mock_sandbox(&dir, &timeouts)
+        };
         let config = fixture.config;
         let media = sandbox_media_paths(&config);
         let sockets = derived_sockets_checked(&config).expect("derived sockets");
@@ -291,6 +322,14 @@ impl MockSandbox {
 
     fn create_and_start(dir: TestDir, timeouts: Timeouts, sandbox_id: &str) -> Self {
         let mut sandbox = Self::create_only(dir, timeouts, sandbox_id);
+        let response = sandbox.send(OperationBody::Start);
+        let receipt = expect_lifecycle(expect_ok(response));
+        assert_eq!(receipt.state, SandboxState::Running);
+        sandbox
+    }
+
+    fn create_and_start_live(dir: TestDir, timeouts: Timeouts, sandbox_id: &str) -> Self {
+        let mut sandbox = Self::create_only_live(dir, timeouts, sandbox_id);
         let response = sandbox.send(OperationBody::Start);
         let receipt = expect_lifecycle(expect_ok(response));
         assert_eq!(receipt.state, SandboxState::Running);
@@ -1923,4 +1962,165 @@ fn mock_spawn_merge_persistence_failure_cleans_spawned_process() {
     assert!(!paths.nydusd_api_socket.exists());
     assert!(!paths.firecracker_api_socket.exists());
     assert_eq!(backend.tracked_runtime_count(), 0);
+}
+
+#[test]
+fn mock_live_checkpoint_quiesce_failure_fences_before_pause() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("mb25");
+    let mut timeouts = Timeouts::mock();
+    timeouts.quiesce_ms = 250;
+    let mut sandbox = MockSandbox::create_and_start_live(dir, timeouts, "sb-quiesce-fail");
+    let fc_id = sandbox.identity("firecracker");
+    let nydusd_id = sandbox.identity("nydusd");
+    sandbox.set_fc_mode("drain-no-ack");
+    let started = Instant::now();
+    let error = expect_error(sandbox.send(OperationBody::Checkpoint));
+    match &error {
+        RuntimeError::GuestQuiesceFailed { detail } => {
+            assert!(detail.contains("RBDRAIN_SYNCED"), "{detail}");
+        }
+        other => panic!("expected GuestQuiesceFailed, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "quiesce timeout took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        sandbox.patches().is_empty(),
+        "checkpoint quiesce failure must not pause FC: {:?}",
+        sandbox.patches()
+    );
+    let status = sandbox.status();
+    assert_eq!(status.state, SandboxState::Failed);
+    assert!(status.pending.is_none());
+    assert!(wait_process_gone(&fc_id, Duration::from_secs(3)));
+    assert!(wait_process_gone(&nydusd_id, Duration::from_secs(3)));
+    for path in [
+        &sandbox.sockets.vhost,
+        &sandbox.sockets.nydusd_api,
+        &sandbox.sockets.firecracker_api,
+    ] {
+        assert!(!path.exists(), "socket leaked: {}", path.display());
+    }
+    assert!(!sandbox.media.fifo.exists());
+    expect_lifecycle(expect_ok(sandbox.send(OperationBody::Kill)));
+    sandbox.assert_cleanup(&[nydusd_id, fc_id]);
+    assert_eq!(sandbox.backend.tracked_runtime_count(), 0);
+}
+
+#[test]
+fn mock_live_checkpoint_lost_pause_response_resumes_and_releases_guest() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("mb26");
+    let mut sandbox = MockSandbox::create_and_start_live(dir, Timeouts::mock(), "sb-drop-pause");
+    let fc_id = sandbox.identity("firecracker");
+    let nydusd_id = sandbox.identity("nydusd");
+    lock(&sandbox.fc_state).drop_pause_once = true;
+    let error = expect_error(sandbox.send(OperationBody::Checkpoint));
+    match &error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-pause"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    assert_eq!(sandbox.patches(), vec!["Paused", "Resumed"]);
+    let status = sandbox.status();
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.pending.is_none());
+    let guest_log = fs::read_to_string(sandbox.guest_log()).unwrap_or_default();
+    assert!(
+        guest_log.contains("RBDRAIN_SYNCED seq=700000001"),
+        "checkpoint DRAIN ack missing: {guest_log}"
+    );
+    assert!(
+        guest_log.contains("GO_ACK seq=700000001"),
+        "guest was not released after lost pause response: {guest_log}"
+    );
+    assert!(!guest_log.contains("RBDRAIN_WATCHDOG"), "{guest_log}");
+    let mut scanner = sandbox.guest_scanner();
+    guest_ping(&sandbox.media.fifo, &mut scanner, Duration::from_secs(3));
+    expect_lifecycle(expect_ok(sandbox.send(OperationBody::Kill)));
+    sandbox.assert_cleanup(&[nydusd_id, fc_id]);
+}
+
+#[test]
+fn mock_live_checkpoint_lost_pause_and_resume_failure_tears_down() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("mb27");
+    let mut sandbox =
+        MockSandbox::create_and_start_live(dir, Timeouts::mock(), "sb-drop-pause-kill");
+    let fc_id = sandbox.identity("firecracker");
+    let nydusd_id = sandbox.identity("nydusd");
+    {
+        let mut state = lock(&sandbox.fc_state);
+        state.drop_pause_once = true;
+        state.fail_resume_status = Some(500);
+    }
+    let error = expect_error(sandbox.send(OperationBody::Checkpoint));
+    match &error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-pause"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    assert_eq!(sandbox.patches(), vec!["Paused", "Resumed"]);
+    let status = sandbox.status();
+    assert_eq!(status.state, SandboxState::Failed);
+    assert!(status.pending.is_none());
+    assert!(wait_process_gone(&fc_id, Duration::from_secs(3)));
+    assert!(wait_process_gone(&nydusd_id, Duration::from_secs(3)));
+    for path in [
+        &sandbox.sockets.vhost,
+        &sandbox.sockets.nydusd_api,
+        &sandbox.sockets.firecracker_api,
+    ] {
+        assert!(!path.exists(), "socket leaked: {}", path.display());
+    }
+    assert!(!sandbox.media.fifo.exists());
+    expect_lifecycle(expect_ok(sandbox.send(OperationBody::Kill)));
+    sandbox.assert_cleanup(&[nydusd_id, fc_id]);
+    assert_eq!(sandbox.backend.tracked_runtime_count(), 0);
+}
+
+#[test]
+fn mock_live_checkpoint_lost_pause_and_go_failure_tears_down() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("mb28");
+    let mut sandbox =
+        MockSandbox::create_and_start_live(dir, Timeouts::mock(), "sb-drop-pause-go-bad");
+    let fc_id = sandbox.identity("firecracker");
+    let nydusd_id = sandbox.identity("nydusd");
+    sandbox.set_fc_mode("go-bad");
+    lock(&sandbox.fc_state).drop_pause_once = true;
+    let error = expect_error(sandbox.send(OperationBody::Checkpoint));
+    match &error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-pause"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    assert_eq!(sandbox.patches(), vec!["Paused", "Resumed"]);
+    let status = sandbox.status();
+    assert_eq!(status.state, SandboxState::Failed);
+    assert!(status.pending.is_none());
+    let guest_log = fs::read_to_string(sandbox.guest_log()).unwrap_or_default();
+    assert!(
+        guest_log.contains("GO_BAD seq=700000001"),
+        "guest GO failure missing: {guest_log}"
+    );
+    assert!(wait_process_gone(&fc_id, Duration::from_secs(3)));
+    assert!(wait_process_gone(&nydusd_id, Duration::from_secs(3)));
+    for path in [
+        &sandbox.sockets.vhost,
+        &sandbox.sockets.nydusd_api,
+        &sandbox.sockets.firecracker_api,
+    ] {
+        assert!(!path.exists(), "socket leaked: {}", path.display());
+    }
+    assert!(!sandbox.media.fifo.exists());
+    expect_lifecycle(expect_ok(sandbox.send(OperationBody::Kill)));
+    sandbox.assert_cleanup(&[nydusd_id, fc_id]);
+    assert_eq!(sandbox.backend.tracked_runtime_count(), 0);
 }

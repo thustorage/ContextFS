@@ -1078,6 +1078,53 @@ fn commit_operation(
     commit_operation_with_policy(slot, before, next, op_id, existing_records, record, false)
 }
 
+fn preserve_post_effect_fence(slot: &SandboxSlot, fence: &SandboxInner) {
+    {
+        let mut inner = lock_unpoisoned(&slot.inner);
+        *inner = fence.clone();
+    }
+    let _ = persist_slot(slot, fence);
+}
+
+/// Commit the operation record and state after an irreversible backend
+/// effect (live publication or a restored VM generation). On persistence
+/// failure the operation record is rolled back, but the service must never
+/// restore the pre-operation continuation state: install the caller's
+/// Failed fence in memory and best-effort persist it so subsequent
+/// checkpoints are blocked until Recover/Stop/Restore reconciles CAS truth.
+fn commit_post_effect_operation(
+    slot: &SandboxSlot,
+    next: SandboxInner,
+    fence: SandboxInner,
+    op_id: &OperationId,
+    existing_records: &[RecordedOperation],
+    record: RecordedOperation,
+) -> Result<(), RuntimeError> {
+    let op_path = operation_record_path(slot, op_id);
+    let op_backup = match capture_file_backup(&op_path) {
+        Ok(backup) => backup,
+        Err(error) => {
+            preserve_post_effect_fence(slot, &fence);
+            return Err(RuntimeError::from(error));
+        }
+    };
+    let mut records = existing_records.to_vec();
+    records.push(record);
+    if let Err(error) = write_operation_record(slot, op_id, &records) {
+        restore_file_backup(&op_backup);
+        preserve_post_effect_fence(slot, &fence);
+        return Err(RuntimeError::from(error));
+    }
+    if let Err(error) = persist_slot(slot, &next) {
+        restore_file_backup(&op_backup);
+        preserve_post_effect_fence(slot, &fence);
+        return Err(RuntimeError::from(error));
+    }
+    let mut inner = lock_unpoisoned(&slot.inner);
+    *inner = next;
+    Ok(())
+}
+
 fn commit_lifecycle_operation(
     slot: &SandboxSlot,
     before: &SandboxInner,
@@ -2131,7 +2178,14 @@ impl RuntimeService {
         };
         let receipt = Receipt::Checkpoint(checkpoint_receipt.clone());
         let mut next = before.clone();
-        next.state = SandboxState::Running;
+        next.state = if matches!(
+            before.state,
+            SandboxState::Stopped | SandboxState::Failed
+        ) {
+            SandboxState::Stopped
+        } else {
+            SandboxState::Running
+        };
         next.pending = None;
         next.boundaries_blocked =
             before.boundaries_blocked || pending_record.blocked_subsequent_boundaries;
@@ -2156,10 +2210,13 @@ impl RuntimeService {
         next.cached_receipt = Some(checkpoint_receipt);
         next.last_published = Some(checkpoint_ref);
         next.processes = outcome.processes;
-        commit_operation(
+        let mut fence = next.clone();
+        fence.state = SandboxState::Failed;
+        fence.pending = Some(pending_record);
+        commit_post_effect_operation(
             slot,
-            before,
             next,
+            fence,
             &request.op_id,
             recorded,
             RecordedOperation {
@@ -2179,10 +2236,28 @@ impl RuntimeService {
     ) -> RuntimeError {
         if observer.pending.is_some() {
             let mut inner = lock_unpoisoned(&slot.inner);
-            if inner.state != SandboxState::CapturedPending {
+            if inner.state != SandboxState::CapturedPending
+                && inner.state != SandboxState::Stopped
+            {
                 inner.state = SandboxState::CapturedPending;
                 let _ = persist_slot(slot, &inner);
             }
+            return error;
+        }
+        if observer.resume_fence == Some(false) {
+            let mut failed = before.clone();
+            failed.state = SandboxState::Failed;
+            let _ = persist_slot(slot, &failed);
+            let mut inner = lock_unpoisoned(&slot.inner);
+            *inner = failed;
+            return error;
+        }
+        if observer.resume_fence == Some(true) && observer.dirty_fetch == FetchState::NotIssued {
+            {
+                let mut inner = lock_unpoisoned(&slot.inner);
+                *inner = before.clone();
+            }
+            let _ = persist_slot(slot, before);
             return error;
         }
         let capture_retained = before
@@ -2335,10 +2410,14 @@ impl RuntimeService {
         next.last_published = Some(target.clone());
         next.cached_head = Some(target.commit);
         next.processes = outcome.processes;
-        commit_operation(
+        let mut fence = next.clone();
+        fence.state = SandboxState::Failed;
+        fence.pending = None;
+        fence.memory_base = None;
+        commit_post_effect_operation(
             slot,
-            &before,
             next,
+            fence,
             &request.op_id,
             recorded,
             RecordedOperation {
@@ -2388,7 +2467,9 @@ impl LiveTransactionObserver for ServiceLiveObserver<'_> {
     ) -> Result<(), RuntimeError> {
         record.validate()?;
         let mut inner = lock_unpoisoned(&self.slot.inner);
-        inner.state = SandboxState::CapturedPending;
+        if inner.state != SandboxState::Stopped {
+            inner.state = SandboxState::CapturedPending;
+        }
         inner.pending = Some(record.clone());
         if record.blocked_subsequent_boundaries {
             inner.boundaries_blocked = true;

@@ -2245,7 +2245,7 @@ pub fn plan_operation(
         (OperationBody::Checkpoint, SandboxState::Running) => SandboxState::Checkpointing,
         (
             OperationBody::Land { artifact } | OperationBody::ForceLand { artifact },
-            SandboxState::CapturedPending | SandboxState::Failed,
+            SandboxState::CapturedPending | SandboxState::Failed | SandboxState::Stopped,
         ) => {
             if ctx.capture_mode == CaptureMode::FsOnly {
                 return Err(RuntimeError::NotImplemented {
@@ -2285,9 +2285,14 @@ pub fn plan_operation(
                     "land must retry the same operation id and captured manifest",
                 ));
             }
-            // Landed-but-unpublished remains CapturedPending; only a CAS
-            // publish success may enter CapturedLanded.
-            SandboxState::CapturedPending
+            // Landed-but-unpublished remains CapturedPending (or keeps
+            // Stopped after a restart/Recover); only a CAS publish success
+            // may enter CapturedLanded.
+            if ctx.state == SandboxState::Stopped {
+                SandboxState::Stopped
+            } else {
+                SandboxState::CapturedPending
+            }
         }
         (OperationBody::Rollback { target, mode }, SandboxState::Running) => {
             if ctx.capture_mode == CaptureMode::FsOnly && *mode == ResumeMode::Restore {
@@ -2432,7 +2437,7 @@ pub fn plan_operation(
             return Err(invalid_state(
                 state,
                 kind,
-                "land requires CapturedPending (or a Failed sandbox retaining a retryable pending capture)",
+                "land requires CapturedPending, Failed, or Stopped retaining a retryable pending capture",
             ));
         }
     };

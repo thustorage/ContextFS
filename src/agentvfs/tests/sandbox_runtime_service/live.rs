@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentvfs::hash::Hash;
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{RuntimeService, RuntimeServiceConfig};
@@ -10,10 +11,10 @@ use agentvfs::sandbox_runtime::{
 use serde_json::Value;
 
 use crate::common::{
-    create_request, expect_checkpoint, expect_error, expect_lifecycle, expect_ok, expect_recovery,
-    expect_rollback, expect_status, find_single_process_state_file, handle, live_deferred_config,
-    request, serial_guard, test_live_compat, CallKind, LandInjection, LiveInjection, TestBackend,
-    TestDir,
+    block_state_writes, create_request, expect_checkpoint, expect_error, expect_lifecycle,
+    expect_ok, expect_recovery, expect_rollback, expect_status, find_single_process_state_file,
+    handle, live_deferred_config, ops_files_for_state_file, request, restore_state_writes,
+    serial_guard, test_live_compat, CallKind, LandInjection, LiveInjection, TestBackend, TestDir,
 };
 
 fn open_service(dir: &TestDir, backend: Arc<TestBackend>) -> RuntimeService {
@@ -971,4 +972,403 @@ fn live_restart_pending_reconciles_with_cas_truth() {
     ))));
     assert_eq!(status.state, SandboxState::Running);
     assert!(status.pending.is_none());
+}
+
+fn read_state_cache(state_dir: &std::path::Path) -> Value {
+    let state_file = find_single_process_state_file(state_dir);
+    let bytes = std::fs::read(&state_file).expect("read state file");
+    let value: Value = serde_json::from_slice(&bytes).expect("parse state file");
+    value["cache"].clone()
+}
+
+#[test]
+fn live_publish_commit_faults_fence_failed_until_cas_reconcile() {
+    let _guard = serial_guard();
+    // --- State-write fault after live publish -----------------------------
+    let dir = TestDir::new("lpubstate");
+    let config = live_deferred_config(&dir);
+    let backend = Arc::new(TestBackend::new());
+    let service = Arc::new(open_service(&dir, backend.clone()));
+    let sb = handle("sb-live-pub-state", 1);
+    expect_ok(service.handle_request(create_request("ps-create", &sb, &config)));
+    expect_ok(service.handle_request(request("ps-start", &sb, OperationBody::Start)));
+    let root = expect_checkpoint(expect_ok(service.handle_request(request(
+        "ps-root",
+        &sb,
+        OperationBody::Checkpoint,
+    ))));
+    let root_commit = root.commit.unwrap();
+    let state_dir = dir.join("state");
+
+    let gate = backend.block_live_after_observer();
+    let worker_service = Arc::clone(&service);
+    let worker_sb = sb.clone();
+    let worker = std::thread::spawn(move || {
+        worker_service.handle_request(request(
+            "ps-diff",
+            &worker_sb,
+            OperationBody::Checkpoint,
+        ))
+    });
+    assert!(gate.wait_entered(Duration::from_secs(3)));
+    let state_file = find_single_process_state_file(&state_dir);
+    let backup = block_state_writes(&state_file);
+    gate.release();
+    let error = expect_error(worker.join().expect("checkpoint worker joins"));
+    assert!(matches!(error, RuntimeError::InvalidRequest { .. }), "{error:?}");
+    assert_eq!(backend.call_count(CallKind::Checkpoint), 2);
+
+    // In-memory fence while state writes are still blocked: Failed with the
+    // landed pending artifact, so the next checkpoint is rejected.
+    let blocked = expect_error(service.handle_request(request(
+        "ps-blocked-ckpt",
+        &sb,
+        OperationBody::Checkpoint,
+    )));
+    assert!(matches!(blocked, RuntimeError::InvalidState { .. }), "{blocked:?}");
+
+    restore_state_writes(&state_file, &backup);
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "ps-status-fenced",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Failed);
+    let pending = status.pending.clone().expect("landed pending retained");
+    assert_eq!(pending.operation_id.as_str(), "ps-diff");
+    assert_eq!(pending.state, PendingState::Landed);
+    let published_commit = status
+        .last_published
+        .as_ref()
+        .expect("published commit retained in fence")
+        .commit;
+    assert_ne!(published_commit, root_commit);
+    let cache = read_state_cache(&state_dir);
+    assert_eq!(cache["state"], serde_json::json!("failed"));
+    assert_eq!(cache["pending"]["state"], serde_json::json!("landed"));
+    // Old-parent continuation is impossible while the fence is installed.
+    let blocked = expect_error(service.handle_request(request(
+        "ps-blocked-after-status",
+        &sb,
+        OperationBody::Checkpoint,
+    )));
+    assert!(matches!(blocked, RuntimeError::InvalidState { .. }), "{blocked:?}");
+
+    let report = expect_recovery(expect_ok(service.handle_request(request(
+        "ps-recover",
+        &sb,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(report.head, Some(published_commit));
+    assert!(matches!(
+        report.pending,
+        PendingRecoveryOutcome::Committed { commit, .. } if commit == published_commit
+    ));
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "ps-status-recovered",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Stopped);
+    assert!(status.pending.is_none());
+    assert_eq!(
+        status.last_published.as_ref().unwrap().commit,
+        published_commit
+    );
+    let blocked = expect_error(service.handle_request(request(
+        "ps-checkpoint-after-recover",
+        &sb,
+        OperationBody::Checkpoint,
+    )));
+    assert!(matches!(blocked, RuntimeError::InvalidState { .. }), "{blocked:?}");
+
+    // --- Ops-record fault after live publish ------------------------------
+    let dir2 = TestDir::new("lpubops");
+    let config2 = live_deferred_config(&dir2);
+    let backend2 = Arc::new(TestBackend::new());
+    let service2 = Arc::new(open_service(&dir2, backend2.clone()));
+    let sb2 = handle("sb-live-pub-ops", 1);
+    expect_ok(service2.handle_request(create_request("po-create", &sb2, &config2)));
+    expect_ok(service2.handle_request(request("po-start", &sb2, OperationBody::Start)));
+    let root2 = expect_checkpoint(expect_ok(service2.handle_request(request(
+        "po-root",
+        &sb2,
+        OperationBody::Checkpoint,
+    ))));
+    let root2_commit = root2.commit.unwrap();
+    let state_file2 = find_single_process_state_file(&dir2.join("state"));
+    let slot_dir2 = state_file2.parent().unwrap().to_path_buf();
+    let gate2 = backend2.block_live_after_observer();
+    let worker_service2 = Arc::clone(&service2);
+    let worker_sb2 = sb2.clone();
+    let worker2 = std::thread::spawn(move || {
+        worker_service2.handle_request(request(
+            "po-diff",
+            &worker_sb2,
+            OperationBody::Checkpoint,
+        ))
+    });
+    assert!(gate2.wait_entered(Duration::from_secs(3)));
+    let ops_backup = slot_dir2.join("ops.bak");
+    let ops_before = ops_files_for_state_file(&state_file2).len();
+    std::fs::rename(slot_dir2.join("ops"), &ops_backup).expect("backup ops dir");
+    std::fs::write(slot_dir2.join("ops"), b"block-ops").expect("block ops path");
+    gate2.release();
+    let error = expect_error(worker2.join().expect("checkpoint worker joins"));
+    assert!(matches!(error, RuntimeError::InvalidRequest { .. }), "{error:?}");
+    assert_eq!(backend2.call_count(CallKind::Checkpoint), 2);
+
+    // Repair the ops path; no operation record was left for the failed op.
+    std::fs::remove_file(slot_dir2.join("ops")).expect("remove blocked ops");
+    std::fs::rename(&ops_backup, slot_dir2.join("ops")).expect("restore ops dir");
+    assert_eq!(ops_files_for_state_file(&state_file2).len(), ops_before);
+
+    let status2 = expect_status(expect_ok(service2.handle_request(request(
+        "po-status-fenced",
+        &sb2,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status2.state, SandboxState::Failed);
+    let pending2 = status2.pending.clone().expect("landed pending retained");
+    assert_eq!(pending2.operation_id.as_str(), "po-diff");
+    assert_eq!(pending2.state, PendingState::Landed);
+    let published2 = status2
+        .last_published
+        .as_ref()
+        .expect("published commit retained in fence")
+        .commit;
+    assert_ne!(published2, root2_commit);
+    let blocked2 = expect_error(service2.handle_request(request(
+        "po-blocked-ckpt",
+        &sb2,
+        OperationBody::Checkpoint,
+    )));
+    assert!(matches!(blocked2, RuntimeError::InvalidState { .. }), "{blocked2:?}");
+    let report2 = expect_recovery(expect_ok(service2.handle_request(request(
+        "po-recover",
+        &sb2,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(report2.head, Some(published2));
+    let status2 = expect_status(expect_ok(service2.handle_request(request(
+        "po-status-recovered",
+        &sb2,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status2.state, SandboxState::Stopped);
+    assert!(status2.pending.is_none());
+    assert_eq!(status2.last_published.as_ref().unwrap().commit, published2);
+}
+
+#[test]
+fn live_restore_commit_faults_fence_failed_until_recover() {
+    let _guard = serial_guard();
+    for (label, ops_fault) in [("ops", true), ("state", false)] {
+        let dir = TestDir::new(&format!("lrestfault-{label}"));
+        let config = live_deferred_config(&dir);
+        let backend = Arc::new(TestBackend::new());
+        let service = Arc::new(open_service(&dir, backend.clone()));
+        let sandbox_id = format!("sb-live-restore-fault-{label}");
+        let sb = handle(&sandbox_id, 1);
+        expect_ok(service.handle_request(create_request(&format!("{label}-create"), &sb, &config)));
+        expect_ok(service.handle_request(request(
+            &format!("{label}-start"),
+            &sb,
+            OperationBody::Start,
+        )));
+        let root = expect_checkpoint(expect_ok(service.handle_request(request(
+            &format!("{label}-root"),
+            &sb,
+            OperationBody::Checkpoint,
+        ))));
+        let root_commit = root.commit.unwrap();
+        let root_manifest = root.manifest.unwrap();
+        let root_ref = CheckpointRef {
+            commit: root_commit,
+            manifest: Some(root_manifest),
+            generation: 1,
+        };
+        let diff = expect_checkpoint(expect_ok(service.handle_request(request(
+            &format!("{label}-diff"),
+            &sb,
+            OperationBody::Checkpoint,
+        ))));
+        let diff_commit = diff.commit.unwrap();
+        let state_dir = dir.join("state");
+        let state_file = find_single_process_state_file(&state_dir);
+        let slot_dir = state_file.parent().unwrap().to_path_buf();
+        let ops_files_before = ops_files_for_state_file(&state_file).len();
+
+        let gate = backend.block_next(CallKind::Restore, Some(&sandbox_id));
+        let worker_service = Arc::clone(&service);
+        let worker_sb = sb.clone();
+        let worker_target = root_ref.clone();
+        let worker = std::thread::spawn(move || {
+            worker_service.handle_request(request(
+                "lf-restore",
+                &worker_sb,
+                OperationBody::Restore {
+                    target: worker_target,
+                },
+            ))
+        });
+        assert!(gate.wait_entered(Duration::from_secs(3)));
+        let (ops_backup, state_backup) = if ops_fault {
+            let ops_backup = slot_dir.join("ops.bak");
+            std::fs::rename(slot_dir.join("ops"), &ops_backup).expect("backup ops");
+            std::fs::write(slot_dir.join("ops"), b"block-ops").expect("block ops");
+            (Some(ops_backup), None)
+        } else {
+            (None, Some(block_state_writes(&state_file)))
+        };
+        gate.release();
+        let error = expect_error(worker.join().expect("restore worker joins"));
+        assert!(matches!(error, RuntimeError::InvalidRequest { .. }), "{label}: {error:?}");
+        assert_eq!(backend.call_count(CallKind::Restore), 1);
+
+        if let Some(ops_backup) = ops_backup {
+            std::fs::remove_file(slot_dir.join("ops")).expect("repair ops path");
+            std::fs::rename(&ops_backup, slot_dir.join("ops")).expect("restore ops dir");
+            assert_eq!(ops_files_for_state_file(&state_file).len(), ops_files_before);
+        }
+        if let Some(state_backup) = state_backup {
+            restore_state_writes(&state_file, &state_backup);
+        }
+
+        let status = expect_status(expect_ok(service.handle_request(request(
+            &format!("{label}-status-fenced"),
+            &sb,
+            OperationBody::Status,
+        ))));
+        assert_eq!(status.state, SandboxState::Failed, "{label}");
+        assert!(status.pending.is_none(), "{label}");
+        assert_eq!(
+            status.last_published.as_ref().unwrap().commit,
+            root_commit,
+            "{label}"
+        );
+        let cache = read_state_cache(&state_dir);
+        assert_eq!(cache["state"], serde_json::json!("failed"), "{label}");
+        assert!(cache.get("memory_base").is_none(), "{label}: {cache}");
+        // Fenced restore blocks a new checkpoint until reconciliation.
+        let blocked = expect_error(service.handle_request(request(
+            &format!("{label}-blocked-ckpt"),
+            &sb,
+            OperationBody::Checkpoint,
+        )));
+        assert!(matches!(blocked, RuntimeError::InvalidState { .. }), "{label}: {blocked:?}");
+
+        let report = expect_recovery(expect_ok(service.handle_request(request(
+            &format!("{label}-recover"),
+            &sb,
+            OperationBody::Recover,
+        ))));
+        assert_eq!(report.head, Some(root_commit), "{label}");
+        assert!(matches!(report.pending, PendingRecoveryOutcome::None), "{label}");
+        let status = expect_status(expect_ok(service.handle_request(request(
+            &format!("{label}-status-recovered"),
+            &sb,
+            OperationBody::Status,
+        ))));
+        assert_eq!(status.state, SandboxState::Stopped, "{label}");
+        assert!(status.pending.is_none(), "{label}");
+        assert_eq!(status.last_published.as_ref().unwrap().commit, root_commit);
+        // Explicit restore after reconciliation runs from the CAS truth.
+        let restored = expect_restore_receipt(expect_ok(service.handle_request(request(
+            &format!("{label}-restore-after-recover"),
+            &sb,
+            OperationBody::Restore {
+                target: root_ref.clone(),
+            },
+        ))));
+        assert_eq!(restored.target_commit, root_commit);
+        assert_ne!(root_commit, diff_commit);
+        let next = expect_checkpoint(expect_ok(service.handle_request(request(
+            &format!("{label}-ckpt-after-restore"),
+            &sb,
+            OperationBody::Checkpoint,
+        ))));
+        assert_eq!(next.manifest_depth, Some(1), "{label}");
+    }
+}
+
+#[test]
+fn live_land_from_stopped_after_restart_recover_keeps_stopped_and_publishes() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("llandstopped");
+    let config = live_deferred_config(&dir);
+    let backend_a = Arc::new(TestBackend::new());
+    let service_a = open_service(&dir, backend_a.clone());
+    let sb = handle("sb-land-stopped", 1);
+    expect_ok(service_a.handle_request(create_request("ls-create", &sb, &config)));
+    expect_ok(service_a.handle_request(request("ls-start", &sb, OperationBody::Start)));
+    let root = expect_checkpoint(expect_ok(service_a.handle_request(request(
+        "ls-root",
+        &sb,
+        OperationBody::Checkpoint,
+    ))));
+    let root_commit = root.commit.unwrap();
+    let root_manifest = root.manifest.unwrap();
+    backend_a.inject_live(LiveInjection::PostFetchPending { blocked: false });
+    let error = expect_error(service_a.handle_request(request(
+        "ls-crash",
+        &sb,
+        OperationBody::Checkpoint,
+    )));
+    assert!(matches!(error, RuntimeError::PostFetchUncertain { .. }), "{error:?}");
+    drop(service_a);
+
+    let backend_b = Arc::new(TestBackend::new());
+    backend_b.set_cas_truth(CasTruth {
+        branch: "main".into(),
+        head: Some(root_commit),
+        published: vec![PublishedCheckpoint {
+            commit: root_commit,
+            tree: root.tree_root,
+            manifest: Some(root_manifest),
+            manifest_depth: Some(0),
+            runtime_snapshot_ref: Some(root_manifest),
+            runtime_compat: Some(test_live_compat(&config)),
+        }],
+        durable_manifests: vec![root_manifest],
+    });
+    let service_b = open_service(&dir, backend_b.clone());
+    let report = expect_recovery(expect_ok(service_b.handle_request(request(
+        "ls-recover",
+        &sb,
+        OperationBody::Recover,
+    ))));
+    assert!(matches!(
+        report.pending,
+        PendingRecoveryOutcome::Retryable { ref operation_id, .. } if operation_id.as_str() == "ls-crash"
+    ));
+    let status = expect_status(expect_ok(service_b.handle_request(request(
+        "ls-status",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Stopped);
+    let pending = status.pending.clone().expect("retryable pending kept");
+    assert_eq!(pending.state, PendingState::Uncertain);
+    let artifact = pending.captured.clone().expect("artifact");
+    let land = expect_checkpoint(expect_ok(service_b.handle_request(request(
+        "ls-crash",
+        &sb,
+        OperationBody::Land {
+            artifact,
+        },
+    ))));
+    assert_eq!(land.state, SandboxState::CapturedLanded);
+    assert_eq!(land.watermark, CheckpointWatermark::Published);
+    let status = expect_status(expect_ok(service_b.handle_request(request(
+        "ls-status-landed",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Stopped);
+    assert!(status.pending.is_none());
+    assert_eq!(
+        status.last_published.as_ref().unwrap().commit,
+        land.commit.unwrap()
+    );
 }

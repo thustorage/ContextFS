@@ -56,6 +56,16 @@ while true; do
         echo "RBDRAIN_WATCHDOG fired=1 seq=$seq"
       fi
       ;;
+    RAM_SET)
+      ram_name="$2"; shift 2; ram_value="$*"
+      eval "ram_${ram_name}=\$ram_value"
+      echo "RAM_SET_ACK $ram_name"
+      ;;
+    RAM_GET)
+      ram_name="$2"
+      eval "ram_value=\${ram_${ram_name}:-}"
+      echo "RAM_ACK $ram_name $ram_value"
+      ;;
     EXIT)
       echo "GUEST_EXIT"
       sync

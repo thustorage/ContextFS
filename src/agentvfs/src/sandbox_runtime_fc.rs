@@ -1696,10 +1696,11 @@ fn guest_output_after_offset(guest_log: &Path, offset: u64) -> Option<String> {
 }
 
 /// Detect a fresh, unconsumed parked checkpoint boundary from guest output
-/// read since the last guest-log cursor. A historical ATVERB already
-/// consumed/released by a previous transaction is never reused; only an
-/// unconsumed boundary claimed by the same operation on the same VM (a
-/// same-op retry) may be reused while the guest has not produced output
+/// read since the last guest-log cursor. Any sequence already claimed by this
+/// VM is treated as used regardless of consumed/released state or offset, so
+/// a reprinted ATVERB can never create a fresh boundary; only the exact
+/// existing unconsumed boundary claimed by the same operation on the same VM
+/// (a same-op retry) may be reused while the guest has not produced output
 /// beyond that boundary and the VM identity is unchanged.
 fn detect_fresh_parked_boundary(
     runtime: &mut SandboxRuntime,
@@ -1735,13 +1736,11 @@ fn detect_fresh_parked_boundary(
     let mut fresh = None;
     if let Some((line, end_offset)) = last {
         if let Some(seq) = parse_atverb_checkpoint_line(line) {
-            let previously_used = runtime.consumed_parked_seqs.contains(&seq)
-                || runtime.parked_boundary.as_ref().is_some_and(|boundary| {
-                    boundary.seq == seq
-                        && (boundary.consumed
-                            || boundary.released
-                            || boundary.log_end_offset == *end_offset)
-                });
+            let previously_used = runtime.claimed_parked_seqs.contains(&seq)
+                || runtime
+                    .parked_boundary
+                    .as_ref()
+                    .is_some_and(|boundary| boundary.seq == seq);
             if !previously_used {
                 fresh = Some((seq, *end_offset));
             }
@@ -1749,6 +1748,7 @@ fn detect_fresh_parked_boundary(
     }
     runtime.parked_boundary = None;
     if let Some((seq, log_end_offset)) = fresh {
+        runtime.claimed_parked_seqs.insert(seq);
         runtime.parked_boundary = Some(ParkedBoundary {
             seq,
             log_end_offset,
@@ -1894,7 +1894,7 @@ struct SandboxRuntime {
     serve_sockets: Option<(PathBuf, PathBuf)>,
     memory_base: Option<CheckpointMemoryBase>,
     parked_boundary: Option<ParkedBoundary>,
-    consumed_parked_seqs: BTreeSet<u64>,
+    claimed_parked_seqs: BTreeSet<u64>,
 }
 
 impl SandboxRuntime {
@@ -1914,12 +1914,12 @@ impl SandboxRuntime {
             serve_sockets: None,
             memory_base: None,
             parked_boundary: None,
-            consumed_parked_seqs: BTreeSet::new(),
+            claimed_parked_seqs: BTreeSet::new(),
         }
     }
 
     fn mark_parked_boundary_used(&mut self, seq: u64) {
-        self.consumed_parked_seqs.insert(seq);
+        self.claimed_parked_seqs.insert(seq);
         if let Some(boundary) = self.parked_boundary.as_mut() {
             if boundary.seq == seq {
                 boundary.consumed = true;
@@ -7023,6 +7023,138 @@ mod tests {
         assert_eq!(detect_fresh_parked_boundary(&mut runtime, &op_a).unwrap(), None);
         drop(runtime);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct DrainAckFifo {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl DrainAckFifo {
+        fn start(fifo: &Path, guest_log: &Path) -> Self {
+            let fifo_path = fifo.to_path_buf();
+            let guest_log = guest_log.to_path_buf();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = thread::spawn(move || {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo_path)
+                    .expect("open drain fifo");
+                let mut pending = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match file.read(&mut chunk) {
+                        Ok(0) => std::thread::sleep(Duration::from_millis(5)),
+                        Ok(read) => {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some(position) =
+                                pending.iter().position(|&byte| byte == b'\n')
+                            {
+                                let line: Vec<u8> = pending.drain(..=position).collect();
+                                let text = String::from_utf8_lossy(&line[..line.len() - 1])
+                                    .trim()
+                                    .to_string();
+                                if let Some(seq) = text
+                                    .strip_prefix("DRAIN ")
+                                    .map(str::trim)
+                                    .filter(|seq| !seq.is_empty())
+                                {
+                                    let mut log = OpenOptions::new()
+                                        .append(true)
+                                        .open(&guest_log)
+                                        .expect("append drain ack");
+                                    writeln!(log, "RBDRAIN_SYNCED seq={seq} n=1")
+                                        .expect("write drain ack");
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for DrainAckFifo {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn claimed_seq_reprint_forces_drain_for_same_and_different_op() {
+        for (label, first_op_name, second_op_name, seq) in [
+            ("same-op", "op-a", "op-a", 41u64),
+            ("different-op", "op-a", "op-b", 51u64),
+        ] {
+            let dir = helper_temp_dir(&format!("parked-reprint-{label}"));
+            let config = helper_live_config(&dir, 400);
+            let (mut runtime, _paths, media) = helper_runtime(&dir, &config);
+            let first_op = crate::sandbox_runtime::OperationId::new(first_op_name).unwrap();
+            let second_op = crate::sandbox_runtime::OperationId::new(second_op_name).unwrap();
+            let append = |text: &str| {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(&media.guest_log)
+                    .unwrap();
+                write!(file, "{text}\n").unwrap();
+            };
+            append(&format!("PARK {seq}"));
+            append(&format!(
+                "ATVERB {seq} checkpoint {{\"seq\": {seq}, \"verb\": \"checkpoint\"}}"
+            ));
+            // Claim seq N without consuming it.
+            assert_eq!(
+                quiesce_guest_before_checkpoint(&mut runtime, &config, &first_op).unwrap(),
+                GuestQuiesce::ParkedGo { seq },
+                "{label}"
+            );
+            let boundary = runtime.parked_boundary.clone().expect("claimed boundary");
+            assert!(!boundary.consumed && !boundary.released, "{label}");
+            // Guest output advances, then the same sequence is reprinted at a
+            // later offset without the boundary ever being consumed.
+            append("STEP {\"idx\": 1}");
+            append(&format!(
+                "ATVERB {seq} checkpoint {{\"seq\": {seq}, \"verb\": \"checkpoint\"}}"
+            ));
+            assert!(
+                fs::metadata(&media.guest_log).unwrap().len() > boundary.log_end_offset,
+                "{label}"
+            );
+            let _drain_ack = DrainAckFifo::start(&media.fifo, &media.guest_log);
+            // Neither same-op nor different-op may treat the reprint as a
+            // parked boundary; quiesce must fall through to DRAIN/ack.
+            let quiesce =
+                quiesce_guest_before_checkpoint(&mut runtime, &config, &second_op).unwrap();
+            assert_eq!(
+                quiesce,
+                GuestQuiesce::Drain { seq: 700_000_001 },
+                "{label}: claimed seq reprint bypassed DRAIN"
+            );
+            let guest_log = fs::read_to_string(&media.guest_log).unwrap_or_default();
+            assert!(
+                guest_log.contains("RBDRAIN_SYNCED seq=700000001"),
+                "{label}: DRAIN ack missing: {guest_log}"
+            );
+            assert!(
+                runtime.parked_boundary.is_none(),
+                "{label}: rejected reprint must not stay claimed"
+            );
+            drop(runtime);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

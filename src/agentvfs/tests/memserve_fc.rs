@@ -11,17 +11,26 @@
 use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 
-use agentvfs::hash::{hash_to_hex, Hash, ZERO_HASH};
-use agentvfs::memserve::{shared_chunks, ChunkSource, FetchingChunks, LocalChunks, ServeFetchStats, StoreMut};
+use agentvfs::hash::{hash_to_hex, hex_to_hash_strict, Hash, ZERO_HASH};
+use agentvfs::memserve::{
+    ensure_read_only_parent_layers, layered_memory_reader, load_manifest_layered,
+    load_thint_from_reader, manifest_head_layered, open_memory_layers_read_only,
+    open_memory_layers_with_parents, read_memory_record_layered, shared_chunks, ChunkSource,
+    FetchingChunks, LayeredLocalChunks, LocalChunks, ServeFetchStats, StoreMut,
+};
 use agentvfs::memsnap::{
-    encode_manifest, encode_sparse_manifest, export_artifact, fetch_prefix, zero_chunk_hash,
-    BlockManifest, Manifest, RangeSource, SparseBlock, SparseManifest, SparseRun,
-    MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, PAGE_SIZE,
+    encode_manifest, encode_sparse_manifest, encode_thint, export_artifact, fetch_prefix,
+    zero_chunk_hash, BlockManifest, Manifest, RangeSource, SparseBlock, SparseManifest, SparseRun,
+    MANIFEST_VERSION_BITMAP, MANIFEST_VERSION_FC, MANIFEST_VERSION_FC_SPARSE, PAGE_SIZE,
 };
 use agentvfs::memserve_fc::{
-    bind_fc_listeners, fc_slot_hash, load_fc_manifest, parse_regions, recv_handshake,
-    resolve_fault, resolve_fault_granule, send_handshake, serve_fc, serve_fc_full, serve_fc_serial,
-    FaultFill, FcServeOpts, GranuleFill, RegionMapping, ROLE_BACKEND, ROLE_FIRECRACKER,
+    bind_fc_listeners, fc_slot_hash, load_fc_manifest, load_fc_manifest_layered, parse_regions,
+    recv_handshake, resolve_fault, resolve_fault_granule, send_handshake, serve_fc, serve_fc_full,
+    serve_fc_serial, FaultFill, FcServeOpts, GranuleFill, RegionMapping, ROLE_BACKEND,
+    ROLE_FIRECRACKER,
+};
+use agentvfs::memsnap_fc::{
+    join_firecracker_layered, split_firecracker_live_layered, LiveRegion, LiveSplit,
 };
 use agentvfs::pack_store::MemStore;
 
@@ -2568,4 +2577,1255 @@ fn fc_family_serve_prints_served_child_lines() {
             libc::close(memfd);
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 3 layered memory sources (`--parent-store`): child + read-only parent
+// layers, sparse/dense parent manifests, child-local Diff inputs and refusal
+// paths. Build/test TMPDIR is short and under the mission evidence root.
+// ---------------------------------------------------------------------------
+
+fn layered_store_root(path: &std::path::Path) {
+    std::fs::create_dir_all(path).expect("mkdir store");
+    std::fs::write(path.join("version"), b"2\n").expect("version");
+}
+
+fn layered_write_chunk(store: &mut MemStore, fill: u8) -> Hash {
+    store
+        .write_record(b"chunk", &chunk_body(fill))
+        .expect("write chunk")
+}
+
+fn layered_dense_manifest(page_hashes: Vec<Hash>) -> Manifest {
+    let pages = page_hashes.len() as u64;
+    Manifest {
+        version: MANIFEST_VERSION_FC,
+        prefix: Vec::new(),
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        blocks: vec![BlockManifest {
+            name: b"fc-mem".to_vec(),
+            used_length: pages * PAGE_SIZE,
+            page_hashes,
+        }],
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    }
+}
+
+fn layered_sparse_manifest(
+    parent: Hash,
+    depth: u32,
+    nonzero_runs: &[(u64, u64)],
+    hashes: Vec<Hash>,
+    zero_runs: &[(u64, u64)],
+    pages: u64,
+) -> SparseManifest {
+    SparseManifest {
+        depth,
+        parent,
+        section_id: 0,
+        instance_id: 0,
+        version_id: 0,
+        block: SparseBlock {
+            name: b"fc-mem".to_vec(),
+            used_length: pages * PAGE_SIZE,
+            nonzero_runs: nonzero_runs
+                .iter()
+                .map(|&(start, len)| SparseRun { start, len })
+                .collect(),
+            hashes,
+            zero_runs: zero_runs
+                .iter()
+                .map(|&(start, len)| SparseRun { start, len })
+                .collect(),
+        },
+        tail_hash: ZERO_HASH,
+        branch: String::new(),
+        fs_root: ZERO_HASH,
+    }
+}
+
+fn layered_write_dense(store: &mut MemStore, page_hashes: Vec<Hash>) -> Hash {
+    let m = layered_dense_manifest(page_hashes);
+    store
+        .write_record(b"mman", &encode_manifest(&m).expect("encode dense"))
+        .expect("write dense manifest")
+}
+
+fn layered_write_sparse(store: &mut MemStore, sp: SparseManifest) -> Hash {
+    store
+        .write_record(
+            b"mman",
+            &encode_sparse_manifest(&sp).expect("encode sparse"),
+        )
+        .expect("write sparse manifest")
+}
+
+fn layered_tree_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<_> = std::fs::read_dir(root)
+        .expect("read store root")
+        .map(|e| e.expect("entry"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    entries
+        .into_iter()
+        .map(|e| {
+            let path = e.path();
+            assert!(path.is_file(), "unexpected non-file in store root: {}", path.display());
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(&path).expect("read store file"),
+            )
+        })
+        .collect()
+}
+
+fn layered_fds_under(root: &std::path::Path) -> Vec<String> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if target.starts_with(&root) {
+                out.push(target.display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn layered_mem_file(path: &std::path::Path, pages: usize, fills: &[(usize, u8)]) {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .expect("create mem file");
+    f.set_len((pages * PAGE) as u64).expect("set_len");
+    for &(slot, fill) in fills {
+        f.write_all_at(&vec![fill; PAGE], (slot * PAGE) as u64)
+            .expect("write page");
+    }
+}
+
+fn layered_mem_pages(path: &std::path::Path, pages: usize) -> Vec<u8> {
+    let bytes = std::fs::read(path).expect("read mem file");
+    assert_eq!(bytes.len(), pages * PAGE, "joined mem file length");
+    (0..pages).map(|slot| bytes[slot * PAGE]).collect()
+}
+
+fn layered_run_memsnap(args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_memsnap"));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run memsnap")
+}
+
+#[test]
+fn layered_memory_reads_resolve_child_then_parent_and_refuse_writable_parent() {
+    let base = tempfile::tempdir().unwrap();
+    let parent_dir = base.path().join("parent");
+    let child_dir = base.path().join("child");
+    layered_store_root(&parent_dir);
+    layered_store_root(&child_dir);
+
+    let mut parent_writer = MemStore::open(&parent_dir).unwrap();
+    let ha = layered_write_chunk(&mut parent_writer, 0xAA);
+    let hb = layered_write_chunk(&mut parent_writer, 0xBB);
+    let hc = layered_write_chunk(&mut parent_writer, 0xCC);
+    let root_mh = layered_write_dense(&mut parent_writer, vec![ha, zero_chunk_hash(), hb, hc]);
+    let he = layered_write_chunk(&mut parent_writer, 0xEE);
+    let parent_sparse_mh = layered_write_sparse(
+        &mut parent_writer,
+        layered_sparse_manifest(root_mh, 1, &[(1, 1)], vec![he], &[(3, 1)], 4),
+    );
+    // A parent-layer thint record (for the parent root manifest) must also
+    // resolve through the layered reader.
+    let parent_manifest = layered_dense_manifest(vec![ha, zero_chunk_hash(), hb, hc]);
+    let parent_thint_body =
+        encode_thint(&root_mh, &parent_manifest, &[vec![0x01u8]]).expect("encode thint");
+    let parent_thint = parent_writer
+        .write_record(b"thint", &parent_thint_body)
+        .unwrap();
+    parent_writer.commit().unwrap();
+    let parent_before = layered_tree_snapshot(&parent_dir);
+
+    let child_manifest_mh = {
+        let mut child_writer = MemStore::open(&child_dir).unwrap();
+        let hd = layered_write_chunk(&mut child_writer, 0xDD);
+        let mh = layered_write_sparse(
+            &mut child_writer,
+            layered_sparse_manifest(parent_sparse_mh, 2, &[(0, 1)], vec![hd], &[(2, 1)], 4),
+        );
+        child_writer.commit().unwrap();
+        mh
+    };
+
+    let child_writer = MemStore::open(&child_dir).unwrap();
+    let parents = vec![MemStore::open_read_only(&parent_dir).unwrap()];
+    assert!(parents[0].is_read_only());
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_before,
+        "read-only parent open must not touch the parent store"
+    );
+    // The parent writer keeps appending; the read-only layer stays a frozen
+    // consistent-prefix snapshot and never sees the later record.
+    let h_late = parent_writer
+        .write_record(b"chunk", &chunk_body(0x99))
+        .unwrap();
+    parent_writer.commit().unwrap();
+    assert!(!parents[0].contains(&h_late));
+    assert_eq!(
+        parents[0].read_record(b"chunk", &ha).unwrap(),
+        chunk_body(0xAA)
+    );
+
+    // Nearest-first chain: root [A, zero, B, C] -> parent sparse [A, E, B,
+    // zero] -> child sparse [D, E, zero, zero].
+    let hd = {
+        let reader = layered_memory_reader(&child_writer, &parents).unwrap();
+        assert_eq!(
+            read_memory_record_layered(&child_writer, &parents, b"mman", &root_mh).unwrap(),
+            encode_manifest(&parent_manifest).unwrap(),
+            "root manifest record resolves from the parent layer"
+        );
+        let root_loaded = load_manifest_layered(&child_writer, &parents, &root_mh).unwrap();
+        assert_eq!(root_loaded, parent_manifest);
+        let loaded = load_thint_from_reader(&reader, &parent_thint, &root_mh, &root_loaded).unwrap();
+        assert_eq!(loaded.manifest, root_mh);
+        let m = load_manifest_layered(&child_writer, &parents, &child_manifest_mh).unwrap();
+        assert_eq!(
+            m.blocks[0].page_hashes,
+            vec![
+                m.blocks[0].page_hashes[0],
+                he,
+                zero_chunk_hash(),
+                zero_chunk_hash()
+            ]
+        );
+        m.blocks[0].page_hashes[0]
+    };
+    assert_eq!(
+        load_fc_manifest_layered(&child_writer, &parents, &child_manifest_mh).unwrap(),
+        load_manifest_layered(&child_writer, &parents, &child_manifest_mh).unwrap()
+    );
+    let head = manifest_head_layered(&child_writer, &parents, &child_manifest_mh).unwrap();
+    assert_eq!(head.version, MANIFEST_VERSION_FC_SPARSE);
+    assert_eq!(head.depth, 2);
+    assert_eq!(head.parent, Some(parent_sparse_mh));
+    let root_head = manifest_head_layered(&child_writer, &parents, &root_mh).unwrap();
+    assert_eq!(root_head.version, MANIFEST_VERSION_FC);
+    assert_eq!(root_head.depth, 0);
+
+    // Layered shared-chunk resolution: child-local chunk first, then the
+    // parent layer; missing records fail closed.
+    let chunks = LayeredLocalChunks::new(child_writer, parents).unwrap();
+    assert_eq!(chunks.parent_layer_count(), 1);
+    assert_eq!(chunks.chunk(&hd).unwrap(), chunk_body(0xDD));
+    assert_eq!(chunks.chunk(&he).unwrap(), chunk_body(0xEE));
+    assert_eq!(chunks.chunk(&hc).unwrap(), chunk_body(0xCC));
+    let mut buf = [0u8; PAGE];
+    chunks.page_into(&hb, &mut buf).unwrap();
+    assert_eq!(&buf[..], &page(0xBB)[..]);
+    assert!(chunks.resolve_local(&hc).unwrap().is_some());
+    let missing = agentvfs::hash::object_hash(b"chunk", b"absent-chunk");
+    assert!(chunks.resolve_local(&missing).unwrap().is_none());
+    assert!(chunks.chunk(&missing).is_err());
+    assert!(chunks.page_into(&missing, &mut buf).is_err());
+
+    // The exit-time thint write goes to the primary (child) store only and
+    // never mutates the parent layer.
+    let parent_after_late_append = layered_tree_snapshot(&parent_dir);
+    let shared = shared_chunks(chunks);
+    let mut touched = TouchedSet::new(&parent_manifest);
+    // A distinct bitmap from the parent-layer thint record (bit 0), so the
+    // child's record hash cannot coincide with the parent's.
+    touched.mark(0, 1);
+    let th = write_thint(&shared, &parent_manifest, &root_mh, &touched).unwrap();
+    assert_ne!(th, parent_thint);
+    drop(shared);
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_after_late_append,
+        "child thint write must not touch the parent store"
+    );
+
+    // Parent writer still appends after the child serve/write leg.
+    let h_after = parent_writer
+        .write_record(b"chunk", &chunk_body(0x88))
+        .unwrap();
+    parent_writer.commit().unwrap();
+    drop(parent_writer);
+    {
+        let parent_ro = MemStore::open_read_only(&parent_dir).unwrap();
+        assert_eq!(
+            parent_ro.read_record(b"chunk", &h_after).unwrap(),
+            chunk_body(0x88)
+        );
+        assert!(!parent_ro.contains(&th), "thint landed in the child only");
+    }
+    {
+        let child_ro = MemStore::open_read_only(&child_dir).unwrap();
+        assert!(child_ro.contains(&th));
+    }
+
+    // Writable parent layers are refused (no second writer on a parent).
+    {
+        let child = MemStore::open(&child_dir).unwrap();
+        let writable_parent = MemStore::open(&parent_dir).unwrap();
+        assert!(!writable_parent.is_read_only());
+        let err = match LayeredLocalChunks::new(child, vec![writable_parent]) {
+            Ok(_) => panic!("writable parent must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("read-only"), "got: {err}");
+    }
+    {
+        let child = MemStore::open(&child_dir).unwrap();
+        let writable_parent = MemStore::open(&parent_dir).unwrap();
+        assert!(layered_memory_reader(&child, std::slice::from_ref(&writable_parent)).is_err());
+        assert!(load_manifest_layered(&child, std::slice::from_ref(&writable_parent), &root_mh).is_err());
+        assert!(ensure_read_only_parent_layers(std::slice::from_ref(&writable_parent)).is_err());
+    }
+
+    // Missing/corrupt parent and duplicate layer roots fail closed before
+    // touching the primary.
+    let empty_child = base.path().join("empty-child");
+    layered_store_root(&empty_child);
+    let empty_before = layered_tree_snapshot(&empty_child);
+    let missing_parent = base.path().join("missing-parent");
+    assert!(MemStore::open_read_only(&missing_parent).is_err());
+    assert!(open_memory_layers_with_parents(&empty_child, std::slice::from_ref(&missing_parent)).is_err());
+    assert_eq!(
+        layered_tree_snapshot(&empty_child),
+        empty_before,
+        "a failed parent open must not create/mutate primary files"
+    );
+    assert!(open_memory_layers_with_parents(
+        &child_dir,
+        &[parent_dir.clone(), parent_dir.clone()]
+    )
+    .is_err());
+    assert!(open_memory_layers_with_parents(&child_dir, std::slice::from_ref(&child_dir)).is_err());
+    let corrupt_parent = base.path().join("corrupt-parent");
+    std::fs::create_dir_all(&corrupt_parent).unwrap();
+    std::fs::write(corrupt_parent.join("version"), b"2\n").unwrap();
+    std::fs::write(corrupt_parent.join("mem.pack"), b"not-a-pack").unwrap();
+    assert!(MemStore::open_read_only(&corrupt_parent).is_err());
+    assert!(open_memory_layers_with_parents(&child_dir, &[corrupt_parent]).is_err());
+    let ro_layers = open_memory_layers_read_only(
+        &child_dir,
+        std::slice::from_ref(&parent_dir),
+    )
+    .unwrap();
+    assert_eq!(ro_layers.len(), 2);
+    assert!(ro_layers.iter().all(MemStore::is_read_only));
+    drop(ro_layers);
+
+    // Every layered handle has been dropped: no fds remain under the test
+    // store roots.
+    assert!(layered_fds_under(&parent_dir).is_empty(), "{:?}", layered_fds_under(&parent_dir));
+    assert!(layered_fds_under(&child_dir).is_empty(), "{:?}", layered_fds_under(&child_dir));
+}
+
+#[test]
+fn layered_split_join_and_manifest_head_use_the_parent_layer() {
+    let base = tempfile::tempdir().unwrap();
+    let parent_dir = base.path().join("parent");
+    let combined_dir = base.path().join("combined");
+    let child_dir = base.path().join("child");
+    let child_dense_dir = base.path().join("child-dense");
+    layered_store_root(&parent_dir);
+    layered_store_root(&child_dir);
+    layered_store_root(&child_dense_dir);
+
+    let vmstate = base.path().join("vmstate");
+    std::fs::write(&vmstate, b"layered-vmstate-bytes").unwrap();
+    let parent_mem = base.path().join("parent.mem");
+    layered_mem_file(
+        &parent_mem,
+        4,
+        &[(0, 0xAA), (1, 0xBB), (2, 0xCC), (3, 0xDD)],
+    );
+    let parent_mem_s = parent_mem.to_string_lossy().into_owned();
+    let vmstate_s = vmstate.to_string_lossy().into_owned();
+    let parent_dir_s = parent_dir.to_string_lossy().into_owned();
+    let child_dir_s = child_dir.to_string_lossy().into_owned();
+    let child_dense_s = child_dense_dir.to_string_lossy().into_owned();
+
+    let out = layered_run_memsnap(
+        &[
+            "split",
+            "--firecracker",
+            "--mem-file",
+            &parent_mem_s,
+            "--vmstate",
+            &vmstate_s,
+            "--store",
+            &parent_dir_s,
+            "--fs-root",
+            "none",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "parent split failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parent_mh = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let parent_snapshot = layered_tree_snapshot(&parent_dir);
+    // The single-store reference is an exact copy of the parent store: the
+    // Diff's parent manifest lives in the same store there, in the parent
+    // layer here. Both must produce the same manifest hash.
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    for (name, bytes) in &parent_snapshot {
+        std::fs::write(combined_dir.join(name), bytes).unwrap();
+    }
+    let combined_s = combined_dir.to_string_lossy().into_owned();
+    let diff_mem = base.path().join("diff.mem");
+    // Present slot 2 = 0x55; holes inherit parent chunks 0/1/3.
+    layered_mem_file(&diff_mem, 4, &[(2, 0x55)]);
+    let diff_s = diff_mem.to_string_lossy().into_owned();
+
+    // Sparse child Diff (v4) over a dense parent manifest in the parent layer.
+    let split_sparse = |store: &str, with_parent_store: bool| -> std::process::Output {
+        let mut args = vec![
+            "split",
+            "--firecracker",
+            "--incremental",
+            "--mem-file",
+            diff_s.as_str(),
+            "--vmstate",
+            vmstate_s.as_str(),
+            "--store",
+            store,
+            "--fs-root",
+            "none",
+            "--parent-manifest",
+            parent_mh.as_str(),
+        ];
+        let parent_flag;
+        if with_parent_store {
+            parent_flag = parent_dir_s.clone();
+            args.extend(["--parent-store", parent_flag.as_str()]);
+        }
+        layered_run_memsnap(&args, &[("AGENTVFS_MEM_SPARSE", "1")])
+    };
+    let single = split_sparse(&combined_s, false);
+    assert!(
+        single.status.success(),
+        "single-store split failed: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    let single_mh = String::from_utf8_lossy(&single.stdout).trim().to_string();
+    let layered = split_sparse(&child_dir_s, true);
+    assert!(
+        layered.status.success(),
+        "layered split failed: {}",
+        String::from_utf8_lossy(&layered.stderr)
+    );
+    let sparse_mh = String::from_utf8_lossy(&layered.stdout).trim().to_string();
+    assert_eq!(
+        sparse_mh, single_mh,
+        "layered split must preserve the manifest/content hash of the single-store Diff"
+    );
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_snapshot,
+        "child split must not mutate the read-only parent store"
+    );
+
+    // Join through the layered child+parent stores reproduces the merged
+    // memory [AA, BB, 55, DD]. Without the parent layer the parent manifest
+    // is missing and the join fails closed.
+    let joined = base.path().join("joined-sparse.mem");
+    let joined_s = joined.to_string_lossy().into_owned();
+    let out = layered_run_memsnap(
+        &[
+            "join",
+            "--firecracker",
+            "--manifest",
+            &sparse_mh,
+            "--store",
+            &child_dir_s,
+            "--parent-store",
+            &parent_dir_s,
+            "--out",
+            &joined_s,
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "layered join failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(layered_mem_pages(&joined, 4), vec![0xAA, 0xBB, 0x55, 0xDD]);
+    let no_parent_join = base.path().join("joined-no-parent.mem");
+    let no_parent_join_s = no_parent_join.to_string_lossy().into_owned();
+    let out = layered_run_memsnap(
+        &[
+            "join",
+            "--firecracker",
+            "--manifest",
+            &sparse_mh,
+            "--store",
+            &child_dir_s,
+            "--out",
+            &no_parent_join_s,
+        ],
+        &[],
+    );
+    assert!(
+        !out.status.success(),
+        "child-only join must refuse a parent-layer manifest"
+    );
+
+    // Dense flatten (AGENTVFS_MEM_SPARSE=0) loads the parent manifest through
+    // the parent layer and emits the same self-contained v3 as the single-store
+    // run; its inherited chunks still resolve through the parent for join.
+    let combined_dense = base.path().join("combined-dense");
+    std::fs::create_dir_all(&combined_dense).unwrap();
+    for (name, bytes) in &parent_snapshot {
+        std::fs::write(combined_dense.join(name), bytes).unwrap();
+    }
+    let split_dense = |store: &str, with_parent_store: bool| -> std::process::Output {
+        let mut args = vec![
+            "split",
+            "--firecracker",
+            "--incremental",
+            "--mem-file",
+            diff_s.as_str(),
+            "--vmstate",
+            vmstate_s.as_str(),
+            "--store",
+            store,
+            "--fs-root",
+            "none",
+            "--parent-manifest",
+            parent_mh.as_str(),
+        ];
+        let parent_flag;
+        if with_parent_store {
+            parent_flag = parent_dir_s.clone();
+            args.extend(["--parent-store", parent_flag.as_str()]);
+        }
+        layered_run_memsnap(&args, &[("AGENTVFS_MEM_SPARSE", "0")])
+    };
+    let single_dense = split_dense(&combined_dense.to_string_lossy(), false);
+    assert!(
+        single_dense.status.success(),
+        "{}",
+        String::from_utf8_lossy(&single_dense.stderr)
+    );
+    let single_dense_mh = String::from_utf8_lossy(&single_dense.stdout).trim().to_string();
+    let dense = split_dense(&child_dense_s, true);
+    assert!(
+        dense.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dense.stderr)
+    );
+    let dense_mh = String::from_utf8_lossy(&dense.stdout).trim().to_string();
+    assert_eq!(
+        dense_mh, single_dense_mh,
+        "layered dense flatten must preserve the single-store manifest hash"
+    );
+    assert_eq!(layered_tree_snapshot(&parent_dir), parent_snapshot);
+    let joined_dense = base.path().join("joined-dense.mem");
+    let out = layered_run_memsnap(
+        &[
+            "join",
+            "--firecracker",
+            "--manifest",
+            &dense_mh,
+            "--store",
+            &child_dense_s,
+            "--parent-store",
+            &parent_dir_s,
+            "--out",
+            &joined_dense.to_string_lossy(),
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(layered_mem_pages(&joined_dense, 4), vec![0xAA, 0xBB, 0x55, 0xDD]);
+    let dense_no_parent = base.path().join("joined-dense-no-parent.mem");
+    let dense_no_parent_s = dense_no_parent.to_string_lossy().into_owned();
+    let out = layered_run_memsnap(
+        &[
+            "join",
+            "--firecracker",
+            "--manifest",
+            &dense_mh,
+            "--store",
+            &child_dense_s,
+            "--out",
+            &dense_no_parent_s,
+        ],
+        &[],
+    );
+    assert!(
+        !out.status.success(),
+        "dense child join without parent must fail on missing inherited chunks"
+    );
+
+    // manifest-head resolves a manifest living in the parent layer
+    // nearest-first, and refuses duplicate layers.
+    let out = layered_run_memsnap(
+        &[
+            "manifest-head",
+            &parent_mh,
+            &child_dir_s,
+            "--parent-store",
+            &parent_dir_s,
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "layered manifest-head failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head: serde_json::Value = serde_json::from_slice(&out.stdout).expect("head json");
+    assert_eq!(head["version"], serde_json::json!(MANIFEST_VERSION_FC));
+    assert_eq!(head["depth"], serde_json::json!(0));
+    assert_eq!(head["pages"], serde_json::json!(4));
+    let out = layered_run_memsnap(
+        &["manifest-head", &parent_mh, &child_dir_s],
+        &[],
+    );
+    assert!(!out.status.success(), "head without parent must miss the parent manifest");
+    let out = layered_run_memsnap(
+        &[
+            "manifest-head",
+            &sparse_mh,
+            &child_dir_s,
+            "--parent-store",
+            &parent_dir_s,
+        ],
+        &[],
+    );
+    assert!(out.status.success());
+    let head: serde_json::Value = serde_json::from_slice(&out.stdout).expect("head json");
+    assert_eq!(head["version"], serde_json::json!(MANIFEST_VERSION_FC_SPARSE));
+    assert_eq!(head["depth"], serde_json::json!(1));
+    assert_eq!(head["parent"], serde_json::json!(parent_mh));
+    let out = layered_run_memsnap(
+        &[
+            "manifest-head",
+            &parent_mh,
+            &child_dir_s,
+            "--parent-store",
+            &child_dir_s,
+        ],
+        &[],
+    );
+    assert!(!out.status.success(), "same store as parent layer must be refused");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("duplicates"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // prefault-plan validates --parent-store shape before touching swap/proc.
+    let out = layered_run_memsnap(
+        &[
+            "prefault-plan",
+            "--firecracker",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
+            "--parent-store",
+            &parent_dir_s,
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--parent-store requires"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Sparse parent manifest (depth 1) living in the parent layer: a child
+    // Diff reads its head and resolves the whole chain across child+parent.
+    let sparse_parent_mh = {
+        let mut w = MemStore::open(&parent_dir).unwrap();
+        let h77 = layered_write_chunk(&mut w, 0x77);
+        let parent_mh_hash = hex_to_hash_strict(&parent_mh).expect("parent manifest hex");
+        let mh = layered_write_sparse(
+            &mut w,
+            layered_sparse_manifest(parent_mh_hash, 1, &[(1, 1)], vec![h77], &[(3, 1)], 4),
+        );
+        w.commit().unwrap();
+        mh
+    };
+    let child2_dir = base.path().join("child-sparse-parent");
+    layered_store_root(&child2_dir);
+    let child2_s = child2_dir.to_string_lossy().into_owned();
+    let diff2 = base.path().join("diff2.mem");
+    layered_mem_file(&diff2, 4, &[(2, 0x66)]);
+    let diff2_s = diff2.to_string_lossy().into_owned();
+    let sparse_parent_hex = hash_to_hex(&sparse_parent_mh);
+    let out = layered_run_memsnap(
+        &[
+            "split",
+            "--firecracker",
+            "--incremental",
+            "--mem-file",
+            &diff2_s,
+            "--vmstate",
+            &vmstate_s,
+            "--store",
+            &child2_s,
+            "--fs-root",
+            "none",
+            "--parent-manifest",
+            &sparse_parent_hex,
+            "--parent-store",
+            &parent_dir_s,
+        ],
+        &[("AGENTVFS_MEM_SPARSE", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "sparse-parent split failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child2_mh = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let out = layered_run_memsnap(
+        &[
+            "manifest-head",
+            &child2_mh,
+            &child2_s,
+            "--parent-store",
+            &parent_dir_s,
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head: serde_json::Value = serde_json::from_slice(&out.stdout).expect("head json");
+    assert_eq!(head["version"], serde_json::json!(MANIFEST_VERSION_FC_SPARSE));
+    assert_eq!(head["depth"], serde_json::json!(2));
+    assert_eq!(head["parent"], serde_json::json!(sparse_parent_hex));
+    let joined2 = base.path().join("joined-sparse-parent.mem");
+    let joined2_s = joined2.to_string_lossy().into_owned();
+    let out = layered_run_memsnap(
+        &[
+            "join",
+            "--firecracker",
+            "--manifest",
+            &child2_mh,
+            "--store",
+            &child2_s,
+            "--parent-store",
+            &parent_dir_s,
+            "--out",
+            &joined2_s,
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "layered join over sparse parent failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // root [AA,BB,CC,DD] -> parent sparse [AA,77,CC,0] -> child [AA,77,66,0].
+    assert_eq!(layered_mem_pages(&joined2, 4), vec![0xAA, 0x77, 0x66, 0x00]);
+}
+
+/// One in-process UFFD serve of `manifest_hash` through a child primary
+/// (empty chunks) + read-only parent layer, checking all four page fills.
+fn layered_serve_uffd_once(
+    base: &std::path::Path,
+    parent_dir: &std::path::Path,
+    child_dir: &std::path::Path,
+    manifest_hash: Hash,
+    expected: [u8; 4],
+    tag: &str,
+) {
+    let child = MemStore::open(child_dir).expect("child store");
+    let parents = vec![MemStore::open_read_only(parent_dir).expect("parent ro")];
+    let m = load_fc_manifest_layered(&child, &parents, &manifest_hash).expect("layered manifest");
+    let chunks = shared_chunks(
+        LayeredLocalChunks::new(child, parents).expect("layered chunks"),
+    );
+    let sockdir = base.join("layered-socks");
+    std::fs::create_dir_all(&sockdir).expect("sockdir");
+    let front = sockdir.join(format!("{tag}.front"));
+    let back = sockdir.join(format!("{tag}.back"));
+    let (fp, bp) = (front.clone(), back.clone());
+    let serve = std::thread::spawn(move || {
+        run_serve_fc(ServeMode::Threads, &m, &fp, &bp, chunks, Some(4)).expect("serve")
+    });
+    for _ in 0..200 {
+        if front.exists() && back.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (memfd, map_fc, _map_be) = memfd_shared(4);
+    let uffd_fc = register_uffd(map_fc as u64, (4 * PAGE) as u64);
+    let fc = UnixStream::connect(&front).expect("connect fc");
+    send_handshake(
+        &fc,
+        &[RegionMapping {
+            base: map_fc as u64,
+            size: (4 * PAGE) as u64,
+            offset: 0,
+            granule: PAGE_SIZE,
+        }],
+        uffd_fc,
+    )
+    .expect("fc handshake");
+    for (slot, want) in expected.iter().enumerate() {
+        assert_eq!(
+            rd(map_fc, slot * PAGE),
+            *want,
+            "{tag}: slot {slot} must serve its layered chunk"
+        );
+    }
+    let stats = serve.join().expect("serve join");
+    assert_eq!(stats.faults, 4, "{tag}: every page faulted once");
+    drop(fc);
+    let _ = std::fs::remove_file(&front);
+    let _ = std::fs::remove_file(&back);
+    unsafe {
+        libc::close(uffd_fc);
+        libc::munmap(map_fc as *mut libc::c_void, 4 * PAGE);
+        libc::close(memfd);
+    }
+}
+
+#[test]
+fn layered_root_and_sparse_parent_manifests_serve_from_the_parent_layer() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let parent_dir = base.path().join("parent");
+    let child_dir = base.path().join("child");
+    layered_store_root(&parent_dir);
+    layered_store_root(&child_dir);
+    let (root_mh, sparse_mh) = {
+        let mut w = MemStore::open(&parent_dir).unwrap();
+        let ha = layered_write_chunk(&mut w, 0xAA);
+        let hb = layered_write_chunk(&mut w, 0xBB);
+        let hc = layered_write_chunk(&mut w, 0xCC);
+        let root_mh = layered_write_dense(&mut w, vec![ha, zero_chunk_hash(), hb, hc]);
+        let he = layered_write_chunk(&mut w, 0xEE);
+        let sparse_mh = layered_write_sparse(
+            &mut w,
+            layered_sparse_manifest(root_mh, 1, &[(1, 1)], vec![he], &[(3, 1)], 4),
+        );
+        w.commit().unwrap();
+        (root_mh, sparse_mh)
+    };
+    let parent_snapshot = layered_tree_snapshot(&parent_dir);
+    // Root dense manifest + chunks and sparse parent manifest + chunks both
+    // live only in the read-only parent store; the child primary has none.
+    layered_serve_uffd_once(
+        base.path(),
+        &parent_dir,
+        &child_dir,
+        root_mh,
+        [0xAA, 0x00, 0xBB, 0xCC],
+        "root",
+    );
+    layered_serve_uffd_once(
+        base.path(),
+        &parent_dir,
+        &child_dir,
+        sparse_mh,
+        [0xAA, 0xEE, 0xBB, 0x00],
+        "sparse",
+    );
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_snapshot,
+        "parent-layer serves must not mutate the parent store"
+    );
+    assert!(layered_fds_under(&parent_dir).is_empty(), "{:?}", layered_fds_under(&parent_dir));
+    assert!(layered_fds_under(&child_dir).is_empty(), "{:?}", layered_fds_under(&child_dir));
+}
+
+#[test]
+fn fc_serve_cli_layered_parent_chunks_child_diff_and_parent_writer() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let parent_dir = base.path().join("parent");
+    let child_dir = base.path().join("child");
+    layered_store_root(&parent_dir);
+    layered_store_root(&child_dir);
+    let mut parent_writer = MemStore::open(&parent_dir).unwrap();
+    let ha = layered_write_chunk(&mut parent_writer, 0xAA);
+    let h11 = layered_write_chunk(&mut parent_writer, 0x11);
+    let hcc = layered_write_chunk(&mut parent_writer, 0xCC);
+    let parent_mh = layered_write_dense(
+        &mut parent_writer,
+        vec![ha, zero_chunk_hash(), h11, hcc],
+    );
+    parent_writer.commit().unwrap();
+    let child_mh = {
+        let mut child_writer = MemStore::open(&child_dir).unwrap();
+        let hbb = layered_write_chunk(&mut child_writer, 0xBB);
+        let mh = layered_write_sparse(
+            &mut child_writer,
+            layered_sparse_manifest(parent_mh, 1, &[(2, 1)], vec![hbb], &[], 4),
+        );
+        child_writer.commit().unwrap();
+        mh
+    };
+    let parent_before = layered_tree_snapshot(&parent_dir);
+    let front = base.path().join("serve.front");
+    let back = base.path().join("serve.back");
+    let mhex = hash_to_hex(&child_mh);
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_memsnap"))
+        .args([
+            "serve",
+            "--firecracker",
+            "--manifest",
+            &mhex,
+            "--store",
+            &child_dir.to_string_lossy(),
+            "--parent-store",
+            &parent_dir.to_string_lossy(),
+            "--sock",
+            &front.to_string_lossy(),
+            "--backend-sock",
+            &back.to_string_lossy(),
+        ])
+        .env("AGENTVFS_FC_SERVE_THREADS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn layered serve");
+    wait_slot_path(&front, &mut serve);
+    wait_slot_path(&back, &mut serve);
+    let out = drive_two_uffd(&front, &back, || serve.wait_with_output().expect("wait"));
+    assert!(
+        out.status.success(),
+        "layered CLI serve failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SERVED "), "{stdout}");
+    let th_hex = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("TOUCHED "))
+        .expect("TOUCHED line")
+        .trim()
+        .to_string();
+    let th_hash = hex_to_hash_strict(&th_hex).expect("thint hex");
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_before,
+        "CLI serve reads the parent layer only; thint lands in the child"
+    );
+    {
+        let child_ro = MemStore::open_read_only(&child_dir).unwrap();
+        assert!(
+            child_ro.contains(&th_hash),
+            "TOUCHED thint record must be written to the writable primary child store"
+        );
+        assert!(!child_ro.contains(&h11), "parent chunk stays in parent layer");
+    }
+    // Parent writer survives the layered serve and keeps appending.
+    let h_after = parent_writer
+        .write_record(b"chunk", &chunk_body(0x99))
+        .unwrap();
+    parent_writer.commit().unwrap();
+    assert_ne!(h_after, ZERO_HASH);
+    drop(parent_writer);
+    assert!(layered_fds_under(base.path()).is_empty(), "{:?}", layered_fds_under(base.path()));
+}
+
+#[test]
+fn fc_serve_cli_refuses_missing_corrupt_parent_and_fetch_parent_combo() {
+    let base = tempfile::tempdir().unwrap();
+    let child_dir = base.path().join("child");
+    layered_store_root(&child_dir);
+    let front = base.path().join("serve.front");
+    let back = base.path().join("serve.back");
+    let zero_hex = "0".repeat(64);
+    let run_serve = |parent: &std::path::Path, extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_memsnap"));
+        cmd.args([
+            "serve",
+            "--firecracker",
+            "--manifest",
+            &zero_hex,
+            "--store",
+            &child_dir.to_string_lossy(),
+            "--parent-store",
+            &parent.to_string_lossy(),
+            "--sock",
+            &front.to_string_lossy(),
+            "--backend-sock",
+            &back.to_string_lossy(),
+        ])
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run serve")
+    };
+    let out = run_serve(&base.path().join("missing-parent"), &[]);
+    assert!(!out.status.success(), "missing --parent-store must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("missing-parent") || err.contains("No such file"),
+        "{err}"
+    );
+    let corrupt = base.path().join("corrupt-parent");
+    std::fs::create_dir_all(&corrupt).unwrap();
+    std::fs::write(corrupt.join("version"), b"2\n").unwrap();
+    std::fs::write(corrupt.join("mem.pack"), b"not-a-pack").unwrap();
+    let out = run_serve(&corrupt, &[]);
+    assert!(!out.status.success(), "corrupt --parent-store must fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("bad magic"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run_serve(
+        &base.path().join("missing-parent"),
+        &["--fetch", "http://127.0.0.1:1/artifact"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not supported with --fetch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !front.exists() && !back.exists(),
+        "failed resolution must not create serve sockets"
+    );
+}
+
+#[test]
+fn layered_live_deferred_split_uses_parent_layer_and_writes_child_only() {
+    let base = tempfile::tempdir().unwrap();
+    let parent_dir = base.path().join("parent");
+    let child_dir = base.path().join("child");
+    layered_store_root(&parent_dir);
+    layered_store_root(&child_dir);
+    let parent_mh = {
+        let mut w = MemStore::open(&parent_dir).unwrap();
+        let h0 = layered_write_chunk(&mut w, 0x10);
+        let h1 = layered_write_chunk(&mut w, 0x20);
+        let h2 = layered_write_chunk(&mut w, 0x30);
+        let h3 = layered_write_chunk(&mut w, 0x40);
+        let mh = layered_write_dense(&mut w, vec![h0, h1, h2, h3]);
+        w.commit().unwrap();
+        mh
+    };
+    let parent_snapshot = layered_tree_snapshot(&parent_dir);
+    let mem_path = base.path().join("guest.mem");
+    // Only slot 2 is physically present (page cache resident); slots 0/1/3
+    // are holes and inherit the parent manifest's chunks.
+    layered_mem_file(&mem_path, 4, &[(2, 0x33)]);
+    let vmstate: &[u8] = b"deferred-layered-vmstate";
+    let regions = vec![LiveRegion {
+        file_off: 0,
+        len: (4 * PAGE) as u64,
+    }];
+    let f = std::fs::File::open(&mem_path).unwrap();
+    let parent_layers = vec![MemStore::open_read_only(&parent_dir).unwrap()];
+    let mut child_writer = MemStore::open(&child_dir).unwrap();
+    let child_before_capture = layered_tree_snapshot(&child_dir);
+
+    let out = split_firecracker_live_layered(
+        &f,
+        &regions,
+        (4 * PAGE) as u64,
+        vmstate,
+        ZERO_HASH,
+        &mut child_writer,
+        1,
+        Some(&parent_mh),
+        true,
+        &parent_layers,
+    )
+    .expect("layered deferred live split");
+    let capture = match out {
+        LiveSplit::Captured(c) => c,
+        LiveSplit::Landed(_) => panic!("defer_land must return a deferred capture"),
+    };
+    assert_eq!(
+        layered_tree_snapshot(&child_dir),
+        child_before_capture,
+        "deferred capture must not mutate the child store"
+    );
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_snapshot,
+        "deferred capture must not mutate the parent layer"
+    );
+    let captured_mh = capture.mhash();
+    let landed_mh = capture.land(&mut child_writer).expect("deferred land");
+    assert_eq!(landed_mh, captured_mh);
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_snapshot,
+        "land must write only the child store"
+    );
+    let head = manifest_head_layered(&child_writer, &parent_layers, &landed_mh).unwrap();
+    assert_eq!(head.version, MANIFEST_VERSION_FC_SPARSE);
+    assert_eq!(head.depth, 1);
+    assert_eq!(head.parent, Some(parent_mh));
+
+    let joined_path = base.path().join("joined-live.mem");
+    let joined = std::fs::File::create(&joined_path).unwrap();
+    join_firecracker_layered(&child_writer, &landed_mh, &joined, &parent_layers).unwrap();
+    drop(joined);
+    // Parent [10,20,30,40]; present slot 2 = 0x33; holes inherit the rest.
+    assert_eq!(
+        layered_mem_pages(&joined_path, 4),
+        vec![0x10, 0x20, 0x33, 0x40]
+    );
+
+    // A writable parent layer is refused by the split API without mutating
+    // the child or parent.
+    let mut child2 = MemStore::open(&child_dir).unwrap();
+    let writable_parent = MemStore::open(&parent_dir).unwrap();
+    let err = match split_firecracker_live_layered(
+        &f,
+        &regions,
+        (4 * PAGE) as u64,
+        vmstate,
+        ZERO_HASH,
+        &mut child2,
+        1,
+        Some(&parent_mh),
+        true,
+        std::slice::from_ref(&writable_parent),
+    ) {
+        Ok(_) => panic!("writable parent must be refused"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("read-only"), "got: {err}");
+    assert_eq!(layered_tree_snapshot(&parent_dir), parent_snapshot);
+
+    drop(child_writer);
+    drop(child2);
+    drop(parent_layers);
+    drop(writable_parent);
+    assert!(layered_fds_under(&parent_dir).is_empty(), "{:?}", layered_fds_under(&parent_dir));
+    assert!(layered_fds_under(&child_dir).is_empty(), "{:?}", layered_fds_under(&child_dir));
+}
+
+#[test]
+fn fc_serve_deferred_slot_uses_layered_parent_store() {
+    if !uffd_available() {
+        eprintln!("skip: /dev/userfaultfd not accessible");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let parent_dir = base.path().join("parent");
+    let child_dir = base.path().join("child");
+    layered_store_root(&parent_dir);
+    layered_store_root(&child_dir);
+    let child_mh = {
+        let mut pw = MemStore::open(&parent_dir).unwrap();
+        let ha = layered_write_chunk(&mut pw, 0xAA);
+        let h11 = layered_write_chunk(&mut pw, 0x11);
+        let hcc = layered_write_chunk(&mut pw, 0xCC);
+        let parent_mh = layered_write_dense(&mut pw, vec![ha, zero_chunk_hash(), h11, hcc]);
+        pw.commit().unwrap();
+        let mut cw = MemStore::open(&child_dir).unwrap();
+        let hbb = layered_write_chunk(&mut cw, 0xBB);
+        let child_mh = layered_write_sparse(
+            &mut cw,
+            layered_sparse_manifest(parent_mh, 1, &[(2, 1)], vec![hbb], &[], 4),
+        );
+        cw.commit().unwrap();
+        child_mh
+    };
+    let parent_before = layered_tree_snapshot(&parent_dir);
+    let mhex = hash_to_hex(&child_mh);
+    let assign_sock = base.path().join("assign.sock");
+    let front = base.path().join("serve.sock");
+    let back = base.path().join("backend.sock");
+    let mut slot = slot_command(ServeMode::Threads)
+        .args(["serve", "--firecracker"])
+        .arg("--assign-sock")
+        .arg(&assign_sock)
+        .arg("--store")
+        .arg(&child_dir)
+        .arg("--parent-store")
+        .arg(&parent_dir)
+        .arg("--sock")
+        .arg(&front)
+        .arg("--backend-sock")
+        .arg(&back)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn layered deferred slot");
+    wait_slot_path(&assign_sock, &mut slot);
+    let mut conn = connect_assign(&assign_sock);
+    let reply = assign_round_trip(&mut conn, &serde_json::json!({"manifest": mhex}));
+    assert_eq!(reply["ok"], serde_json::json!(true), "assign rejected: {reply}");
+    assert!(reply["error"].is_null(), "unexpected assign error: {reply}");
+    let out = drive_two_uffd(&front, &back, || slot.wait_with_output().expect("slot wait"));
+    assert!(
+        out.status.success(),
+        "layered deferred slot failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SERVED "), "{stdout}");
+    let th_hex = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("TOUCHED "))
+        .expect("TOUCHED line")
+        .trim()
+        .to_string();
+    let th_hash = hex_to_hash_strict(&th_hex).expect("thint hex");
+    assert_eq!(
+        layered_tree_snapshot(&parent_dir),
+        parent_before,
+        "deferred slot reads the parent layer without mutating it"
+    );
+    {
+        let child_ro = MemStore::open_read_only(&child_dir).unwrap();
+        assert!(child_ro.contains(&th_hash));
+    }
+    assert!(layered_fds_under(base.path()).is_empty(), "{:?}", layered_fds_under(base.path()));
 }

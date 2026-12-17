@@ -83,10 +83,10 @@ use crate::hash::{object_hash, Hash};
 #[cfg(test)]
 use crate::memsnap::MANIFEST_VERSION_FC_SPARSE;
 use crate::memsnap::{
-    corrupt, encode_manifest, encode_sparse_manifest, hash_pool, load_manifest, manifest_head,
-    replay_deferred, runs_from_present_walked, zero_chunk_body, zero_chunk_hash,
-    BlockManifest, DeferredArena, Manifest, PageSink, SparseManifest, CHUNK_TAG,
-    MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    corrupt, encode_manifest, encode_sparse_manifest, hash_pool, replay_deferred,
+    runs_from_present_walked, zero_chunk_body, zero_chunk_hash, BlockManifest, DeferredArena,
+    Manifest, MemoryRecordReader, PageSink, SparseManifest, CHUNK_TAG, MANIFEST_MAX_DEPTH,
+    MANIFEST_VERSION_FC, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
 };
 use crate::pack_store::MemStore;
 
@@ -126,12 +126,12 @@ struct ParentRef {
 /// self-contained v3 is valid at any chain depth, so it passes
 /// `cap_depth=false` and keeps working as the chain's opt-out/flatten.
 fn validate_parent_head(
-    store: &MemStore,
+    store: &dyn MemoryRecordReader,
     ph: &Hash,
     mem_size: u64,
     cap_depth: bool,
 ) -> Result<ParentRef> {
-    let head = manifest_head(store, ph)?;
+    let head = crate::memserve::manifest_head_from_reader(store, ph)?;
     if !head.is_fc() {
         return Err(CasError::InvalidInput(
             "parent manifest is not a firecracker snapshot".into(),
@@ -157,6 +157,34 @@ fn validate_parent_head(
         )));
     }
     Ok(ParentRef { hash: *ph, depth })
+}
+
+/// Validate the Diff parent head nearest-first through the writable primary
+/// store and any read-only parent layers.
+fn validate_parent_head_layered(
+    store: &MemStore,
+    parent_layers: &[MemStore],
+    ph: &Hash,
+    mem_size: u64,
+    cap_depth: bool,
+) -> Result<ParentRef> {
+    if parent_layers.is_empty() {
+        validate_parent_head(store, ph, mem_size, cap_depth)
+    } else {
+        let reader = crate::memserve::layered_memory_reader(store, parent_layers)?;
+        validate_parent_head(&reader, ph, mem_size, cap_depth)
+    }
+}
+
+/// Resolve the parent manifest's dense page map nearest-first through the
+/// primary store and read-only parent layers (v4 chains resolve across
+/// layers; missing or corrupt records fail closed).
+fn load_parent_manifest_layered(
+    store: &MemStore,
+    parent_layers: &[MemStore],
+    ph: &Hash,
+) -> Result<Manifest> {
+    crate::memserve::load_manifest_layered(store, parent_layers, ph)
 }
 
 /// Split a Firecracker mem file: walk all `mem_size / 4096` pages, dedup
@@ -551,6 +579,34 @@ pub fn split_firecracker_incremental(
     hash_threads: usize,
     parent: Option<&Hash>,
 ) -> Result<Hash> {
+    split_firecracker_incremental_layered(
+        f,
+        mem_size,
+        vmstate,
+        fs_root,
+        store,
+        hash_threads,
+        parent,
+        &[],
+    )
+}
+
+/// `split_firecracker_incremental` with optional read-only parent memory
+/// layers (nearest-first after `store`, which stays the sole writer). The
+/// parent manifest head and any dense-flatten resolve read nearest-first
+/// through child then parents; all new records still append to `store` only.
+#[allow(clippy::too_many_arguments)] // the split-family signature shape
+pub fn split_firecracker_incremental_layered(
+    f: &std::fs::File,
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+    parent: Option<&Hash>,
+    parent_layers: &[MemStore],
+) -> Result<Hash> {
+    crate::memserve::ensure_read_only_parent_layers(parent_layers)?;
     if f.metadata().map_err(CasError::Io)?.len() < mem_size {
         return Err(corrupt("mem file shorter than its declared size"));
     }
@@ -561,6 +617,7 @@ pub fn split_firecracker_incremental(
         store,
         hash_threads,
         parent,
+        parent_layers,
         fc_sparse_enabled(),
         |visit| walk_present_pages(f, mem_size, visit),
     )
@@ -587,6 +644,7 @@ fn split_present_pages(
     store: &mut MemStore,
     hash_threads: usize,
     parent: Option<&Hash>,
+    parent_layers: &[MemStore],
     sparse: bool,
     mut walk: impl FnMut(&mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<Vec<bool>>,
 ) -> Result<Hash> {
@@ -608,7 +666,13 @@ fn split_present_pages(
     // touched on this path.
     let parent_ref = match parent {
         None => None,
-        Some(ph) => Some(validate_parent_head(store, ph, mem_size, sparse_arm)?),
+        Some(ph) => Some(validate_parent_head_layered(
+            &*store,
+            parent_layers,
+            ph,
+            mem_size,
+            sparse_arm,
+        )?),
     };
 
     let zero = zero_chunk_hash();
@@ -684,7 +748,7 @@ fn split_present_pages(
             // decodes exactly as before, a v4 parent flattens its chain —
             // the knob-off capture stays usable on a running lineage, and
             // the dense v3 Diff it emits is self-contained by construction.
-            let pm = load_manifest(store, ph)?;
+            let pm = load_parent_manifest_layered(&*store, parent_layers, ph)?;
             if pm.version != MANIFEST_VERSION_FC {
                 return Err(CasError::InvalidInput(
                     "parent manifest is not a firecracker snapshot".into(),
@@ -746,6 +810,7 @@ fn split_present_pages_live(
     store: &mut MemStore,
     hash_threads: usize,
     parent: Option<&Hash>,
+    parent_layers: &[MemStore],
     pages: &Arc<LivePages>,
     dirty: Option<Vec<bool>>,
     defer_land: bool,
@@ -769,7 +834,13 @@ fn split_present_pages_live(
     // read on this path.
     let parent_ref = match parent {
         None => None,
-        Some(ph) => Some(validate_parent_head(store, ph, mem_size, sparse_arm)?),
+        Some(ph) => Some(validate_parent_head_layered(
+            &*store,
+            parent_layers,
+            ph,
+            mem_size,
+            sparse_arm,
+        )?),
     };
     split_leg_log("parent_head", leg_t);
     leg_t = std::time::Instant::now();
@@ -912,7 +983,7 @@ fn split_present_pages_live(
                 // resolver: a v3 parent decodes exactly as before, a v4
                 // parent flattens its chain — the opt-out keeps working on
                 // a running lineage and emits a self-contained dense v3.
-                let pm = load_manifest(store, ph)?;
+                let pm = load_parent_manifest_layered(&*store, parent_layers, ph)?;
                 if pm.version != MANIFEST_VERSION_FC {
                     return Err(CasError::InvalidInput(
                         "parent manifest is not a firecracker snapshot".into(),
@@ -1369,6 +1440,38 @@ pub fn split_firecracker_live(
     parent: Option<&Hash>,
     defer_land: bool,
 ) -> Result<LiveSplit> {
+    split_firecracker_live_layered(
+        memfd,
+        regions,
+        mem_size,
+        vmstate,
+        fs_root,
+        store,
+        hash_threads,
+        parent,
+        defer_land,
+        &[],
+    )
+}
+
+/// `split_firecracker_live` with optional read-only parent memory layers
+/// (nearest-first after `store`, which remains the sole writer). The
+/// capture/land boundary is unchanged: a deferred capture only reads parent
+/// manifests and buffers misses; `DeferredSplit::land` writes only `store`.
+#[allow(clippy::too_many_arguments)] // the split-family signature shape
+pub fn split_firecracker_live_layered(
+    memfd: &File,
+    regions: &[LiveRegion],
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+    parent: Option<&Hash>,
+    defer_land: bool,
+    parent_layers: &[MemStore],
+) -> Result<LiveSplit> {
+    crate::memserve::ensure_read_only_parent_layers(parent_layers)?;
     let tiled: u64 = regions.iter().map(|r| r.len).sum();
     if tiled != mem_size || regions.iter().any(|r| r.file_off >= mem_size) {
         return Err(CasError::InvalidInput(format!(
@@ -1379,7 +1482,16 @@ pub fn split_firecracker_live(
     let pages = Arc::new(LivePages::map(memfd, regions)?);
     split_leg_log("map_guest_mem", map_t);
     let out = split_present_pages_live(
-        mem_size, vmstate, fs_root, store, hash_threads, parent, &pages, None, defer_land,
+        mem_size,
+        vmstate,
+        fs_root,
+        store,
+        hash_threads,
+        parent,
+        parent_layers,
+        &pages,
+        None,
+        defer_land,
         fc_sparse_enabled(),
     )?;
     // The guest mappings end with the capture: everything a Captured holds
@@ -1425,6 +1537,38 @@ pub fn split_firecracker_live_dirty(
     dirty_log: &[u8],
     defer_land: bool,
 ) -> Result<LiveSplit> {
+    split_firecracker_live_dirty_layered(
+        memfd,
+        regions,
+        mem_size,
+        vmstate,
+        fs_root,
+        store,
+        hash_threads,
+        parent,
+        dirty_log,
+        defer_land,
+        &[],
+    )
+}
+
+/// `split_firecracker_live_dirty` with optional read-only parent layers;
+/// the dirty present-set contract and deferred-land ownership are unchanged.
+#[allow(clippy::too_many_arguments)] // the split-family signature shape
+pub fn split_firecracker_live_dirty_layered(
+    memfd: &File,
+    regions: &[LiveRegion],
+    mem_size: u64,
+    vmstate: &[u8],
+    fs_root: Hash,
+    store: &mut MemStore,
+    hash_threads: usize,
+    parent: Option<&Hash>,
+    dirty_log: &[u8],
+    defer_land: bool,
+    parent_layers: &[MemStore],
+) -> Result<LiveSplit> {
+    crate::memserve::ensure_read_only_parent_layers(parent_layers)?;
     let tiled: u64 = regions.iter().map(|r| r.len).sum();
     if tiled != mem_size || regions.iter().any(|r| r.file_off >= mem_size) {
         return Err(CasError::InvalidInput(format!(
@@ -1440,6 +1584,7 @@ pub fn split_firecracker_live_dirty(
         store,
         hash_threads,
         parent,
+        parent_layers,
         &pages,
         Some(present),
         defer_land,
@@ -1459,7 +1604,19 @@ pub fn split_firecracker_live_dirty(
 /// resolves through its parent chain first (a dense decoder would refuse
 /// it, and must).
 pub fn join_firecracker(store: &MemStore, manifest: &Hash, out: &std::fs::File) -> Result<()> {
-    let m = load_manifest(store, manifest)?;
+    join_firecracker_layered(store, manifest, out, &[])
+}
+
+/// `join_firecracker` resolving the manifest chain and chunks nearest-first
+/// through `store` and optional read-only parent layers.
+pub fn join_firecracker_layered(
+    store: &MemStore,
+    manifest: &Hash,
+    out: &std::fs::File,
+    parent_layers: &[MemStore],
+) -> Result<()> {
+    crate::memserve::ensure_read_only_parent_layers(parent_layers)?;
+    let m = load_parent_manifest_layered(store, parent_layers, manifest)?;
     if m.version != MANIFEST_VERSION_FC {
         return Err(corrupt(
             "not a firecracker manifest (use plain memsnap join for QEMU snapshots)",
@@ -1474,7 +1631,16 @@ pub fn join_firecracker(store: &MemStore, manifest: &Hash, out: &std::fs::File) 
             if *h == zero {
                 continue;
             }
-            let chunk = store.read_record(CHUNK_TAG, h)?;
+            let chunk = if parent_layers.is_empty() {
+                store.read_record(CHUNK_TAG, h)?
+            } else {
+                crate::memserve::read_memory_record_layered(
+                    store,
+                    parent_layers,
+                    CHUNK_TAG,
+                    h,
+                )?
+            };
             if chunk.len() != 8 + PAGE_SIZE as usize
                 || u64::from_le_bytes(chunk[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
             {
@@ -1888,6 +2054,7 @@ mod live_split_tests {
                 &mut mem,
                 1,
                 Some(&m_file_full),
+                &[],
                 &Arc::new(LivePages::map(&memfd, &regions(pages)).expect("map")),
                 None,
                 false,
@@ -1909,6 +2076,7 @@ mod live_split_tests {
                 &mut mem,
                 1,
                 Some(&m_file_full),
+                &[],
                 &Arc::new(
                     LivePages::map(&fc_memfd(pages, &dirty_writes, &[]), &regions(pages))
                         .expect("map"),
@@ -1930,6 +2098,7 @@ mod live_split_tests {
                 &mut mem,
                 1,
                 Some(&m_file_full),
+                &[],
                 false, // sparse OFF
                 |visit| walk_present_pages(&f, pages * PAGE_SIZE, visit),
             )
@@ -2370,6 +2539,7 @@ mod live_split_tests {
                 &mut mem,
                 1,
                 Some(&h1),
+                &[],
                 false, // sparse OFF: the dense flatten
                 |visit| walk_present_pages(&f, pages * PAGE_SIZE, visit),
             )
@@ -2385,6 +2555,7 @@ mod live_split_tests {
                 &mut mem,
                 4,
                 Some(&h1),
+                &[],
                 &Arc::new(LivePages::map(&memfd2, &regions(pages)).expect("map")),
                 None,
                 false,
@@ -2502,6 +2673,7 @@ mod live_split_tests {
                 &mut mem,
                 1,
                 Some(&parent),
+                &[],
                 &Arc::new(LivePages::map(&memfd, &regions(pages)).expect("map")),
                 None,
                 false,

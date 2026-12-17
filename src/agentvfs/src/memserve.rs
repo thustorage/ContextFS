@@ -53,10 +53,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 
 use crate::error::{CasError, Result};
-use crate::hash::Hash;
+use crate::hash::{hash_to_hex, Hash};
 use crate::memsnap::{
-    adopt, decode_manifest, distinct_chunk_order, encode_thint, zero_chunk_hash, BlockManifest,
-    ChunkArea, Manifest, RangeSource, Thint, CHUNK_TAG, MMAN_TAG, PAGE_SIZE, THINT_TAG,
+    adopt, decode_manifest, decode_thint, distinct_chunk_order, encode_thint,
+    load_manifest_from_reader, manifest_head_body, zero_chunk_hash, BlockManifest, ChunkArea,
+    LayeredMemoryReader, Manifest, ManifestHead, MemoryRecordReader, RangeSource, Thint,
+    CHUNK_TAG, MMAN_TAG, PAGE_SIZE, THINT_TAG,
 };
 use crate::pack_store::MemStore;
 
@@ -76,6 +78,216 @@ const O_RDWR_CLOEXEC: u64 = 0o2 | 0o2000000;
 
 fn err(what: impl Into<String>) -> CasError {
     CasError::Corrupt(format!("memserve: {}", what.into()))
+}
+
+/// Enforce the layered-write invariant: every parent memory layer must be
+/// opened by `MemStore::open_read_only`, leaving the primary store the
+/// child's sole writer. A writable parent handle is refused loudly instead
+/// of risking a second writer.
+pub fn ensure_read_only_parent_layers(parents: &[MemStore]) -> Result<()> {
+    for (index, parent) in parents.iter().enumerate() {
+        if !parent.is_read_only() {
+            return Err(CasError::InvalidInput(format!(
+                "memory parent layer {index} must be opened read-only \
+                 (MemStore::open_read_only); refusing a writable second writer"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A nearest-first memory-record view over the primary store and the
+/// read-only parent layers. Missing records fall through; corruption and
+/// I/O errors never do (`LayeredMemoryReader`).
+pub fn layered_memory_reader<'a>(
+    primary: &'a MemStore,
+    parents: &'a [MemStore],
+) -> Result<LayeredMemoryReader<'a>> {
+    ensure_read_only_parent_layers(parents)?;
+    let mut layers: Vec<&'a dyn MemoryRecordReader> = Vec::with_capacity(1 + parents.len());
+    layers.push(primary);
+    for parent in parents {
+        layers.push(parent);
+    }
+    LayeredMemoryReader::new(layers)
+}
+
+fn canonical_memory_layer_path(path: &Path) -> Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::path::absolute(path).map_err(CasError::Io)
+        }
+        Err(error) => Err(CasError::Io(error)),
+    }
+}
+
+fn validate_memory_layer_roots(primary_root: &Path, parent_roots: &[PathBuf]) -> Result<()> {
+    let primary = canonical_memory_layer_path(primary_root)?;
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(primary);
+    for root in parent_roots {
+        let id = canonical_memory_layer_path(root)?;
+        if !seen.insert(id) {
+            return Err(CasError::InvalidInput(format!(
+                "memory parent layer '{}' duplicates the primary store or another parent layer; \
+                 every layer must be a distinct store root",
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Open the primary memory store with the existing writer semantics and
+/// optional parent layers read-only, nearest-first (`primary`, then
+/// `parent_roots` in the listed order). Parent roots are validated as
+/// distinct from the primary and from each other, and each parent is opened
+/// by `MemStore::open_read_only` before the primary is opened, so a missing
+/// or corrupt parent fails without touching the primary. With no parent
+/// roots this is exactly `MemStore::open(primary_root)`.
+pub fn open_memory_layers_with_parents(
+    primary_root: &Path,
+    parent_roots: &[PathBuf],
+) -> Result<(MemStore, Vec<MemStore>)> {
+    if parent_roots.is_empty() {
+        return Ok((MemStore::open(primary_root)?, Vec::new()));
+    }
+    validate_memory_layer_roots(primary_root, parent_roots)?;
+    let mut parents = Vec::with_capacity(parent_roots.len());
+    for root in parent_roots {
+        parents.push(MemStore::open_read_only(root).map_err(|error| {
+            CasError::InvalidInput(format!(
+                "open parent memory store '{}' read-only: {error}",
+                root.display()
+            ))
+        })?);
+    }
+    let primary = MemStore::open(primary_root)?;
+    Ok((primary, parents))
+}
+
+/// Pure-read layered open: the primary and every parent layer opened
+/// read-only, nearest-first (primary first). Used by read-only validation
+/// paths that must never create, truncate, sweep or lock a store.
+pub fn open_memory_layers_read_only(
+    primary_root: &Path,
+    parent_roots: &[PathBuf],
+) -> Result<Vec<MemStore>> {
+    if parent_roots.is_empty() {
+        return Ok(vec![MemStore::open_read_only(primary_root)?]);
+    }
+    validate_memory_layer_roots(primary_root, parent_roots)?;
+    let mut layers = Vec::with_capacity(1 + parent_roots.len());
+    layers.push(MemStore::open_read_only(primary_root)?);
+    for root in parent_roots {
+        layers.push(MemStore::open_read_only(root).map_err(|error| {
+            CasError::InvalidInput(format!(
+                "open parent memory store '{}' read-only: {error}",
+                root.display()
+            ))
+        })?);
+    }
+    Ok(layers)
+}
+
+/// Read one record's body nearest-first through the primary and read-only
+/// parents; a missing record falls through, any other error stops.
+pub fn read_memory_record_layered(
+    primary: &MemStore,
+    parents: &[MemStore],
+    tag: &[u8],
+    hash: &Hash,
+) -> Result<Vec<u8>> {
+    ensure_read_only_parent_layers(parents)?;
+    match primary.read_record(tag, hash) {
+        Ok(body) => return Ok(body),
+        Err(CasError::Missing(_)) => {}
+        Err(error) => return Err(error),
+    }
+    for parent in parents {
+        match parent.read_record(tag, hash) {
+            Ok(body) => return Ok(body),
+            Err(CasError::Missing(_)) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(CasError::Missing(format!(
+        "mem record missing: {}",
+        hash_to_hex(hash)
+    )))
+}
+
+/// Generic manifest head read over any memory-record reader (a MemStore or
+/// a `LayeredMemoryReader`), mirroring `memsnap::manifest_head`.
+pub fn manifest_head_from_reader(
+    store: &dyn MemoryRecordReader,
+    hash: &Hash,
+) -> Result<ManifestHead> {
+    manifest_head_body(&store.read_memory_record(MMAN_TAG, hash)?)
+}
+
+/// Resolve a manifest through the primary and read-only parent layers,
+/// including a sparse v4 chain whose parent manifests live in lower layers.
+pub fn load_manifest_layered(
+    primary: &MemStore,
+    parents: &[MemStore],
+    manifest: &Hash,
+) -> Result<Manifest> {
+    if parents.is_empty() {
+        return crate::memsnap::load_manifest(primary, manifest);
+    }
+    let reader = layered_memory_reader(primary, parents)?;
+    load_manifest_from_reader(&reader, manifest)
+}
+
+/// Manifest head probe over the primary and read-only parent layers.
+pub fn manifest_head_layered(
+    primary: &MemStore,
+    parents: &[MemStore],
+    manifest: &Hash,
+) -> Result<ManifestHead> {
+    if parents.is_empty() {
+        return crate::memsnap::manifest_head(primary, manifest);
+    }
+    let reader = layered_memory_reader(primary, parents)?;
+    manifest_head_from_reader(&reader, manifest)
+}
+
+/// The layered form of `memsnap::load_thint`: read the thint record
+/// nearest-first through `store`, strict-decode it, and pin it to the
+/// served manifest with the same fail-closed checks.
+pub fn load_thint_from_reader(
+    store: &dyn MemoryRecordReader,
+    hints: &Hash,
+    manifest: &Hash,
+    m: &Manifest,
+) -> Result<Thint> {
+    let body = store.read_memory_record(THINT_TAG, hints)?;
+    let t = decode_thint(&body)?;
+    if t.manifest != *manifest {
+        return Err(CasError::Corrupt(format!(
+            "memsnap: thint {hints}: recorded against manifest {}, serving {manifest}",
+            t.manifest
+        )));
+    }
+    for tb in &t.blocks {
+        let Some(blk) = m.blocks.iter().find(|b| b.name == tb.name) else {
+            return Err(CasError::Corrupt(format!(
+                "memsnap: thint: ramblock '{}' not in the served manifest",
+                String::from_utf8_lossy(&tb.name)
+            )));
+        };
+        let want = blk.page_hashes.len().div_ceil(8);
+        if tb.bitmap.len() != want {
+            return Err(CasError::Corrupt(format!(
+                "memsnap: thint: ramblock '{}' bitmap {} bytes, the manifest wants {want}",
+                String::from_utf8_lossy(&tb.name),
+                tb.bitmap.len()
+            )));
+        }
+    }
+    Ok(t)
 }
 
 /// Load just the manifest (serve needs no tail — the page-less stream
@@ -513,6 +725,99 @@ impl ChunkSource for LocalChunks {
 
     fn store_mut(&self) -> StoreMut<'_> {
         StoreMut::Local(self.store.write().unwrap())
+    }
+}
+
+/// Layered local resolver: the writable primary store (the child's sole
+/// writer) plus read-only parent layers, nearest-first. Missing chunk
+/// records fall through to the next layer; corruption and I/O errors never
+/// do. Reads run concurrently (`RwLock::read` on the primary, plain shared
+/// reads on the immutable parents); only the exit-time thint write takes
+/// the primary write side (`store_mut`), so parent layers can never be
+/// written through this handle.
+pub struct LayeredLocalChunks {
+    primary: RwLock<MemStore>,
+    parents: Vec<MemStore>,
+}
+
+impl LayeredLocalChunks {
+    /// `parents` must all be `MemStore::open_read_only` handles (nearest
+    /// first after `primary`); a writable parent is refused.
+    pub fn new(primary: MemStore, parents: Vec<MemStore>) -> Result<Self> {
+        ensure_read_only_parent_layers(&parents)?;
+        Ok(Self {
+            primary: RwLock::new(primary),
+            parents,
+        })
+    }
+
+    pub fn parent_layer_count(&self) -> usize {
+        self.parents.len()
+    }
+}
+
+impl ChunkSource for LayeredLocalChunks {
+    fn chunk(&self, h: &Hash) -> Result<Vec<u8>> {
+        {
+            let g = self.primary.read().unwrap();
+            match g.read_record(CHUNK_TAG, h) {
+                Ok(body) => return Ok(body),
+                Err(CasError::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for parent in &self.parents {
+            match parent.read_record(CHUNK_TAG, h) {
+                Ok(body) => return Ok(body),
+                Err(CasError::Missing(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CasError::Missing(format!(
+            "mem record missing: {}",
+            hash_to_hex(h)
+        )))
+    }
+
+    fn page_into(&self, h: &Hash, buf: &mut [u8]) -> Result<()> {
+        {
+            let g = self.primary.read().unwrap();
+            match g.read_page_into(CHUNK_TAG, h, buf) {
+                Ok(()) => return Ok(()),
+                Err(CasError::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for parent in &self.parents {
+            match parent.read_page_into(CHUNK_TAG, h, buf) {
+                Ok(()) => return Ok(()),
+                Err(CasError::Missing(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CasError::Missing(format!(
+            "mem record missing: {}",
+            hash_to_hex(h)
+        )))
+    }
+
+    fn resolve_local(&self, h: &Hash) -> Result<Option<Vec<u8>>> {
+        {
+            let g = self.primary.read().unwrap();
+            if g.contains(h) {
+                return g.read_record(CHUNK_TAG, h).map(Some);
+            }
+        }
+        for parent in &self.parents {
+            if parent.contains(h) {
+                return parent.read_record(CHUNK_TAG, h).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    fn store_mut(&self) -> StoreMut<'_> {
+        StoreMut::Local(self.primary.write().unwrap())
     }
 }
 
@@ -1026,8 +1331,10 @@ impl<S: RangeSource> ChunkSource for FetchingChunks<S> {
 /// one-writer rule is unchanged; the fetching arm holds the resolver's
 /// state lock for the guard's lifetime).
 pub enum StoreMut<'a> {
-    /// LocalChunks: the write side of the store's RwLock (p114; reads are
-    /// shared — fill/prefetch/prefault/clawback no longer serialize).
+    /// LocalChunks/LayeredLocalChunks: the write side of the primary
+    /// store's RwLock (p114; reads are shared — fill/prefetch/prefault/
+    /// clawback no longer serialize). On a layered resolver this is the
+    /// writable child only; the parent layers stay read-only.
     Local(std::sync::RwLockWriteGuard<'a, MemStore>),
     /// FetchingChunks: a guard on the resolver's state lock.
     Fetching(std::sync::MutexGuard<'a, FetchState>),

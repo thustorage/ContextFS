@@ -202,8 +202,9 @@ use agentvfs::memsnap::{
     split_stream_with, zero_chunk_hash, CurlSource, Manifest, Thint, MMAN_TAG, PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::{
-    join_firecracker, parse_guest_mem_maps, parse_guest_mem_maps_va, split_firecracker_incremental,
-    split_firecracker_live, split_firecracker_live_dirty, split_firecracker_with, LiveSplit,
+    join_firecracker_layered, parse_guest_mem_maps, parse_guest_mem_maps_va,
+    split_firecracker_incremental_layered, split_firecracker_live_dirty_layered,
+    split_firecracker_live_layered, split_firecracker_with, LiveSplit,
 };
 use agentvfs::memsnap_prefault::{
     decide_swap_proof, guest_smaps_path, prefault_census, prefault_max_bytes_from_env,
@@ -222,20 +223,20 @@ use agentvfs::{CasError, Result};
 fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
-         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>] [--dirty-bitmap <path>]) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]] [--defer-land]\n\
-         \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>] [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
+         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>] [--dirty-bitmap <path>]) --vmstate <path> --store <dir> [--parent-store <dir>] --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]] [--defer-land]\n\
+         \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>] [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir> [--parent-store <dir>]]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
-         \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
+         \x20      memsnap join --firecracker --manifest <hex> --store <dir> [--parent-store <dir>] --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file> (a v4 source exports as the resolved dense-v3 artifact; prints its artifact_mhash)\n\
          \x20      memsnap export-thint <thint-hex> <store-root> <out-file>\n\
          \x20      memsnap extract-tail <manifest-hex> <store-root> <out-file>\n\
-         \x20      memsnap manifest-head <manifest-hex> <store-root> (one JSON head line: version/depth/parent/tail/fs_root/pages — no page-map expansion)\n\
+         \x20      memsnap manifest-head <manifest-hex> <store-root> [--parent-store <dir>] (one JSON head line: version/depth/parent/tail/fs_root/pages — no page-map expansion)\n\
          \x20      memsnap dump-manifest <manifest-hex> <store-root>\n\
          \x20      memsnap fetch <manifest-hex> <artifact-url> <store-root> [--proxy <url>]\n\
          \x20      memsnap serve <lazy-block> <manifest-hex> <store-root> --qmp <sock> --ready <file> --stream <light-stream> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
          \x20      memsnap serve --pool <ctl-sock> --ram-size-mib <N> --qmp <sock> --ready <file> [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all] -- <qemu argv...>\n\
-         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> (--sock <uds> --backend-sock <uds>)... [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] [--echo [--echo-queue N]] (repeat --sock/--backend-sock per child for the p119 family serve; --echo needs >=2 children)\n\
-         \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]\n\
+         \x20      memsnap serve --firecracker --manifest <hex> --store <dir> [--parent-store <dir>] (--sock <uds> --backend-sock <uds>)... [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--hints <hex> | --hints-file <path>] [--prefault] [--prefetch-min-run N] [--prefetch-all] [--echo [--echo-queue N]] (repeat --sock/--backend-sock per child for the p119 family serve; --echo needs >=2 children)\n\
+         \x20      memsnap serve --firecracker --assign-sock <uds> --store <dir> [--parent-store <dir>] --sock <uds> --backend-sock <uds> [--count N|--once] [--fetch <artifact-url>] [--proxy <url>] [--fetch-window N] [--readahead N] [--prefetch-min-run N] [--prefetch-all]\n\
          \x20      memsnap compact-meta --store <dir> [--min-reclaim-mb <n>]\n\
          \x20      memsnap bundle-export <commit-hex> <store-root> <out-file>\n\
          \x20          -> writes the AVPB0001 FS+Mem commit bundle (the filesystem closure artifact\n\
@@ -310,6 +311,47 @@ fn load_serve_hints(
     Ok(Some(load_thint(store, &h, mhash, m)?))
 }
 
+/// The layered form of `load_serve_hints`: `--hints` resolves nearest-first
+/// through the child and read-only parent stores; `--hints-file` still
+/// adopts the verified record into the writable primary (child) store.
+fn load_serve_hints_layered(
+    store: &mut MemStore,
+    parent_layers: &[MemStore],
+    hints: Option<&str>,
+    hints_file: Option<&std::path::Path>,
+    mhash: &Hash,
+    m: &Manifest,
+) -> Result<Option<Thint>> {
+    let h = match (hints, hints_file) {
+        (None, None) => return Ok(None),
+        (Some(hex), None) => hex_to_hash_strict(hex).ok_or_else(|| {
+            CasError::InvalidInput("memsnap serve: --hints: invalid hash hex".into())
+        })?,
+        (None, Some(path)) => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                CasError::InvalidInput(format!(
+                    "memsnap serve: --hints-file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            adopt_thint_record(store, &bytes)?
+        }
+        (Some(_), Some(_)) => {
+            return Err(CasError::InvalidInput(
+                "memsnap serve: --hints and --hints-file are mutually exclusive".into(),
+            ));
+        }
+    };
+    if parent_layers.is_empty() {
+        Ok(Some(load_thint(store, &h, mhash, m)?))
+    } else {
+        let reader = memserve::layered_memory_reader(store, parent_layers)?;
+        Ok(Some(memserve::load_thint_from_reader(
+            &reader, &h, mhash, m,
+        )?))
+    }
+}
+
 /// Map a validated thint record to (manifest block index, bitmap) pairs —
 /// load_thint already pinned every block name to this manifest.
 fn thint_pairs(m: &Manifest, t: &Thint) -> Vec<(usize, Vec<u8>)> {
@@ -356,6 +398,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     let mut defer_land = false;
     let mut dirty_bitmap: Option<PathBuf> = None;
     let mut maps_fd: Option<i32> = None;
+    let mut parent_stores: Vec<PathBuf> = Vec::new();
     let (mut live_pid, mut live_fd, mut live_size) = (None, None, None);
     let mut threads = default_hash_threads();
     let mut i = 3; // args[1] = "split", args[2] = "--firecracker"
@@ -375,6 +418,10 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
             }
             "--store" => {
                 store = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--parent-store" => {
+                parent_stores.push(PathBuf::from(val(i)?));
                 i += 2;
             }
             "--fs-root" => {
@@ -474,7 +521,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         }
         (false, _, _, _) => return Err(fc_bad_usage("--pid/--memfd-fd/--mem-size require --live")),
     };
-    let (vmstate, store) = (
+    let (vmstate, store_root) = (
         vmstate.ok_or_else(|| fc_bad_usage("missing --vmstate"))?,
         store.ok_or_else(|| fc_bad_usage("missing --store"))?,
     );
@@ -497,6 +544,11 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     };
     if parent.is_some() && !incremental {
         return Err(fc_bad_usage("--parent-manifest requires --incremental"));
+    }
+    if !parent_stores.is_empty() && parent.is_none() {
+        return Err(fc_bad_usage(
+            "--parent-store requires --parent-manifest (the layered parent is read for parent-manifest resolution)",
+        ));
     }
     if let (Some(_), false) = (&dirty_bitmap, incremental) {
         return Err(fc_bad_usage("--dirty-bitmap requires --incremental"));
@@ -525,7 +577,8 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     };
     let vmstate_bytes = std::fs::read(&vmstate)
         .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", vmstate.display())))?;
-    let mut store = MemStore::open(&store)?;
+    let (mut store, parent_layers) =
+        memserve::open_memory_layers_with_parents(&store_root, &parent_stores)?;
     if let Some((pid, fd, mem_size)) = live {
         // p46: no mem file is opened or read — the pages come from the
         // brokered memfd fd, the regions from the FC process's maps.
@@ -539,7 +592,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         let memfd = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
         let out = match dirty_log {
             // the dirty-bitmap contract: the FC API body IS the present set
-            None => split_firecracker_live(
+            None => split_firecracker_live_layered(
                 &memfd,
                 &regions,
                 mem_size,
@@ -549,8 +602,9 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                 threads,
                 parent.as_ref(),
                 defer_land,
+                &parent_layers,
             )?,
-            Some(body) => split_firecracker_live_dirty(
+            Some(body) => split_firecracker_live_dirty_layered(
                 &memfd,
                 &regions,
                 mem_size,
@@ -561,8 +615,10 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                 parent.as_ref(),
                 &body,
                 defer_land,
+                &parent_layers,
             )?,
         };
+        drop(parent_layers);
         match out {
             LiveSplit::Landed(h) => println!("{h}"),
             LiveSplit::Captured(capture) => {
@@ -604,7 +660,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     };
     let mem_size = f.metadata().map_err(CasError::Io)?.len();
     let h = if incremental {
-        split_firecracker_incremental(
+        split_firecracker_incremental_layered(
             &f,
             mem_size,
             &vmstate_bytes,
@@ -612,11 +668,13 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
             &mut store,
             threads,
             parent.as_ref(),
+            &parent_layers,
         )?
     } else {
         let mut r = BufReader::new(f);
         split_firecracker_with(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store, threads)?
     };
+    drop(parent_layers);
     println!("{h}");
     Ok(())
 }
@@ -648,6 +706,7 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     let (mut pid, mut memfd_fd, mut mem_size, mut pagemap_fd, mut smaps_fd) =
         (None, None, None, None, None);
     let (mut parent_hex, mut store_dir, mut maps_fd) = (None, None, None);
+    let mut parent_stores: Vec<PathBuf> = Vec::new();
     let mut i = 3; // args[1] = "prefault-plan", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -701,6 +760,10 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
                 store_dir = Some(PathBuf::from(val(i)?));
                 i += 2;
             }
+            "--parent-store" => {
+                parent_stores.push(PathBuf::from(val(i)?));
+                i += 2;
+            }
             other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
         }
     }
@@ -709,6 +772,11 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     let mem_size = mem_size.ok_or_else(|| fc_bad_usage("missing --mem-size <bytes>"))?;
     if pid == 0 || fd < 0 || mem_size == 0 || mem_size % PAGE_SIZE != 0 {
         return Err(fc_bad_usage("--pid/--memfd-fd/--mem-size out of range"));
+    }
+    if !parent_stores.is_empty() && (parent_hex.is_none() || store_dir.is_none()) {
+        return Err(fc_bad_usage(
+            "--parent-store requires --parent-manifest and --store",
+        ));
     }
     // Both knobs parse before any check so a malformed value is always
     // loud, whichever way the swap counter reads.
@@ -776,16 +844,17 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
         return Ok(());
     }
     // The parent union: read the parent manifest's one block of per-slot
-    // chunk hashes (read-only; MemStore::open's layout guard applies). A v4
-    // sparse parent resolves through its chain — the census needs the full
-    // per-slot map.
+    // chunk hashes nearest-first through the primary store and any
+    // read-only --parent-store layers. A v4 sparse parent resolves through
+    // its chain — the census needs the full per-slot map.
     let parent = match (&parent_hex, &store_dir) {
         (None, None) => None,
         (Some(hex), Some(dir)) => {
             let ph = hex_to_hash_strict(hex)
                 .ok_or_else(|| fc_bad_usage("--parent-manifest: invalid hash hex"))?;
-            let store = MemStore::open(dir)?;
-            let pm = agentvfs::memsnap::load_manifest(&store, &ph)
+            let (store, parent_layers) =
+                memserve::open_memory_layers_with_parents(dir, &parent_stores)?;
+            let pm = memserve::load_manifest_layered(&store, &parent_layers, &ph)
                 .map_err(|e| fc_bad_usage(&format!("--parent-manifest: {e}")))?;
             if pm.blocks.len() != 1 {
                 return Err(fc_bad_usage(
@@ -854,6 +923,7 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
 
 fn fc_join_cmd(args: &[String]) -> Result<()> {
     let (mut manifest, mut store, mut out) = (None, None, None);
+    let mut parent_stores: Vec<PathBuf> = Vec::new();
     let mut i = 3; // args[1] = "join", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -873,6 +943,10 @@ fn fc_join_cmd(args: &[String]) -> Result<()> {
                 out = Some(PathBuf::from(val(i)?));
                 i += 2;
             }
+            "--parent-store" => {
+                parent_stores.push(PathBuf::from(val(i)?));
+                i += 2;
+            }
             other => return Err(fc_bad_usage(&format!("unknown flag '{other}'"))),
         }
     }
@@ -885,8 +959,9 @@ fn fc_join_cmd(args: &[String]) -> Result<()> {
         .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
     let out = std::fs::File::create(&out)
         .map_err(|e| CasError::InvalidInput(format!("create {}: {e}", out.display())))?;
-    let store = MemStore::open(&store)?;
-    join_firecracker(&store, &mhash, &out)
+    let (store, parent_layers) =
+        memserve::open_memory_layers_with_parents(&store, &parent_stores)?;
+    join_firecracker_layered(&store, &mhash, &out, &parent_layers)
 }
 
 /// What fc_resolve produced: the validated manifest, the shared chunk
@@ -911,6 +986,7 @@ struct FcResolved {
 #[allow(clippy::too_many_arguments)]
 fn fc_resolve(
     store: &Path,
+    parent_stores: &[PathBuf],
     fetch: Option<String>,
     proxy: Option<String>,
     window: usize,
@@ -920,6 +996,11 @@ fn fc_resolve(
     log: &mut dyn FnMut(&str),
 ) -> Result<FcResolved> {
     if let Some(url) = fetch {
+        if !parent_stores.is_empty() {
+            return Err(fc_bad_usage(
+                "--parent-store is not supported with --fetch (the fetch target is the primary store only)",
+            ));
+        }
         let Some((base, name)) = url.rsplit_once('/') else {
             return Err(fc_bad_usage("--fetch: artifact URL has no '/'"));
         };
@@ -984,18 +1065,29 @@ fn fc_resolve(
         if proxy.is_some() {
             return Err(fc_bad_usage("--proxy requires --fetch"));
         }
-        let mut store = MemStore::open(store)?;
-        let m = memserve_fc::load_fc_manifest(&store, mhash)?;
-        let hints = load_serve_hints(
+        let (mut store, parent_layers) =
+            memserve::open_memory_layers_with_parents(store, parent_stores)?;
+        let m = if parent_layers.is_empty() {
+            memserve_fc::load_fc_manifest(&store, mhash)?
+        } else {
+            memserve_fc::load_fc_manifest_layered(&store, &parent_layers, mhash)?
+        };
+        let hints = load_serve_hints_layered(
             &mut store,
+            &parent_layers,
             hints_hex,
             hints_file,
             &agentvfs::memsnap::manifest_content_hash(&m)?,
             &m,
         )?;
+        let chunks = if parent_layers.is_empty() {
+            memserve::shared_chunks(memserve::LocalChunks::new(store))
+        } else {
+            memserve::shared_chunks(memserve::LayeredLocalChunks::new(store, parent_layers)?)
+        };
         Ok(FcResolved {
             m,
-            chunks: memserve::shared_chunks(memserve::LocalChunks::new(store)),
+            chunks,
             fetch_stats: None,
             hints,
         })
@@ -1149,6 +1241,7 @@ fn fc_serve_tail(
 /// flags, in that mode).
 fn fc_serve_cmd(args: &[String]) -> Result<()> {
     let (mut manifest, mut assign_sock, mut store) = (None, None, None);
+    let mut parent_stores: Vec<PathBuf> = Vec::new();
     // p119: --sock/--backend-sock REPEAT for a family serve — one pair per
     // child, zipped by position (one of each = the single-pair shape,
     // bit-for-bit).
@@ -1182,6 +1275,10 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             }
             "--store" => {
                 store = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--parent-store" => {
+                parent_stores.push(PathBuf::from(val(i)?));
                 i += 2;
             }
             "--sock" => {
@@ -1320,6 +1417,7 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 hints,
             } = fc_resolve(
                 &store,
+                &parent_stores,
                 fetch,
                 proxy,
                 window,
@@ -1430,6 +1528,7 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
             fc_serve_deferred(
                 assign_sock,
                 store,
+                parent_stores,
                 socks[0].clone(),
                 backend_socks[0].clone(),
                 fetch,
@@ -1462,6 +1561,7 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
 fn fc_serve_deferred(
     assign_sock: PathBuf,
     store: PathBuf,
+    parent_stores: Vec<PathBuf>,
     sock: PathBuf,
     backend_sock: PathBuf,
     fetch: Option<String>,
@@ -1509,6 +1609,7 @@ fn fc_serve_deferred(
     };
     let built = fc_resolve(
         &store,
+        &parent_stores,
         fetch,
         proxy,
         window,
@@ -2477,6 +2578,62 @@ fn bundle_fetch_cmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `memsnap manifest-head <manifest-hex> <store-root> [--parent-store <dir>]`:
+/// the read-only head probe, resolving the manifest nearest-first through
+/// the primary store and optional read-only parent layers.
+fn manifest_head_cmd(args: &[String]) -> Result<()> {
+    let mut parent_stores: Vec<PathBuf> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--parent-store" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    CasError::InvalidInput(
+                        "memsnap manifest-head: --parent-store missing its value".into(),
+                    )
+                })?;
+                parent_stores.push(PathBuf::from(value));
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(CasError::InvalidInput(format!(
+                    "memsnap manifest-head: unknown flag '{other}'"
+                )));
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if positional.len() != 2 {
+        return Err(CasError::InvalidInput(
+            "memsnap manifest-head: want <manifest-hex> <store-root> [--parent-store <dir>]"
+                .into(),
+        ));
+    }
+    let mhash = hex_to_hash_strict(&positional[0])
+        .ok_or_else(|| CasError::InvalidInput("memsnap: invalid manifest hash hex".into()))?;
+    let (store, parent_layers) =
+        memserve::open_memory_layers_with_parents(Path::new(&positional[1]), &parent_stores)?;
+    let head = memserve::manifest_head_layered(&store, &parent_layers, &mhash)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "version": head.version,
+            "depth": head.depth,
+            "parent": head.parent.map(|p| hash_to_hex(&p)),
+            "tail": hash_to_hex(&head.tail_hash),
+            "fs_root": hash_to_hex(&head.fs_root),
+            "branch": head.branch,
+            "pages": head.page_count,
+            "blocks": head.block_count,
+        })
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -2559,38 +2716,7 @@ fn main() -> ExitCode {
                         .map(|_| println!("EXTRACTED bytes={}", bytes.len()))
                 })
         }
-        "manifest-head" if args.len() == 4 => {
-            // Read-only head probe: version, depth, parent, tail, fs_root,
-            // page geometry — no page-map expansion (a v4 chain is never
-            // walked; the body's own head is the answer). The adapter reads
-            // a landed manifest's REAL depth here (restore/fork targets
-            // especially — a checkpoint-count guess would lie), GC scripts
-            // and capture validation use the same fields.
-            let mhash = match hex_to_hash_strict(&args[2]) {
-                Some(h) => h,
-                None => {
-                    eprintln!("memsnap: invalid manifest hash hex");
-                    return ExitCode::FAILURE;
-                }
-            };
-            MemStore::open(Path::new(&args[3]))
-                .and_then(|store| agentvfs::memsnap::manifest_head(&store, &mhash))
-                .map(|head| {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "version": head.version,
-                            "depth": head.depth,
-                            "parent": head.parent.map(|p| hash_to_hex(&p)),
-                            "tail": hash_to_hex(&head.tail_hash),
-                            "fs_root": hash_to_hex(&head.fs_root),
-                            "branch": head.branch,
-                            "pages": head.page_count,
-                            "blocks": head.block_count,
-                        })
-                    );
-                })
-        }
+        "manifest-head" => manifest_head_cmd(&args),
         "dump-manifest" if args.len() == 4 => {
             // Read-only inspection: resolve one mman record (a v4 chain
             // expands through its parents) and print one

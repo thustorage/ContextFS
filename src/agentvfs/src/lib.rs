@@ -48,6 +48,7 @@ pub mod repository;
 pub mod resource;
 pub mod retention;
 pub mod sandbox_runtime;
+pub mod sandbox_runtime_process;
 pub mod session_state;
 pub mod structured_merge;
 mod reuse_cache;

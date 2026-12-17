@@ -44,9 +44,9 @@ use crate::sandbox_runtime::{
     CheckpointReceipt, CheckpointRef, CheckpointTimings, CheckpointWatermark, CleanupContext,
     CleanupPolicy, DerivedSockets, DirtyMode, FetchState, LifecycleReceipt, OperationBody,
     OperationContext,
-    OperationId, OperationKind, OperationPlan, PendingCapture, PendingCheckpointRecord,
-    PendingManifestShape, PendingRecoveryOutcome, PendingState, PublishedCheckpoint, Receipt,
-    RecordedOperation,
+    OperationId, OperationKind, OperationPlan, PendingArtifactState, PendingCapture,
+    PendingCheckpointRecord, PendingManifestShape, PendingRecoveryOutcome, PendingState,
+    PublishedCheckpoint, Receipt, RecordedOperation,
     RecoveryTimings, ResumeMode, ResumeToken, RestoreReceipt, RollbackReceipt, RuntimeCacheState,
     RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxState,
     StatusReceipt,
@@ -253,6 +253,10 @@ impl BackendStopOutcome {
 pub struct BackendRecoverOutcome {
     pub cas: CasTruth,
     pub processes: Vec<ProcessRecord>,
+    /// Backend-truth classification of the pending capture artifact, when a
+    /// pending record existed. Recovery never infers retryability from cached
+    /// metadata alone.
+    pub pending_artifact: Option<PendingArtifactState>,
 }
 
 /// Synchronous backend boundary for the Firecracker `fs_only` lifecycle.
@@ -277,7 +281,11 @@ pub trait SandboxBackend: Send + Sync {
     ) -> Result<BackendRollbackOutcome, RuntimeError>;
     fn stop(&self, call: &BackendCall<'_>) -> Result<BackendStopOutcome, RuntimeError>;
     fn kill(&self, call: &BackendCall<'_>) -> Result<BackendStopOutcome, RuntimeError>;
-    fn recover(&self, call: &BackendCall<'_>) -> Result<BackendRecoverOutcome, RuntimeError>;
+    fn recover(
+        &self,
+        call: &BackendCall<'_>,
+        pending: Option<&PendingCheckpointRecord>,
+    ) -> Result<BackendRecoverOutcome, RuntimeError>;
 
     /// Run one live-deferred checkpoint transaction (quiesce → pause +
     /// state-only snapshot → runtime_prepare → dirty/prefault/capture →
@@ -489,6 +497,9 @@ impl SandboxBackend for MockBackend {
                 resumed_at_ns: if vm_paused { None } else { Some(1) },
                 blocked_subsequent_boundaries: false,
                 capture_retained,
+                quiesce: None,
+                vm_resumed: !vm_paused,
+                guest_released: !vm_paused,
                 detail: None,
             }
         };
@@ -539,7 +550,6 @@ impl SandboxBackend for MockBackend {
         let mut record = pending.clone();
         record.state = PendingState::Landed;
         record.capture_retained = false;
-        record.vm_paused = false;
         observer.pending_updated(&record)?;
         let key = Self::key(call);
         let mem_size = pending.mem_size;
@@ -608,9 +618,17 @@ impl SandboxBackend for MockBackend {
         })
     }
 
-    fn recover(&self, call: &BackendCall<'_>) -> Result<BackendRecoverOutcome, RuntimeError> {
+    fn recover(
+        &self,
+        call: &BackendCall<'_>,
+        pending: Option<&PendingCheckpointRecord>,
+    ) -> Result<BackendRecoverOutcome, RuntimeError> {
         let key = Self::key(call);
         let state = lock_unpoisoned(&self.state);
+        let pending_artifact = pending.map(|record| match record.state {
+            PendingState::Lost | PendingState::Invalidated => PendingArtifactState::Lost,
+            _ => PendingArtifactState::MissingArtifact,
+        });
         Ok(BackendRecoverOutcome {
             cas: CasTruth {
                 branch: call.config.branch.clone(),
@@ -619,6 +637,7 @@ impl SandboxBackend for MockBackend {
                 durable_manifests: Vec::new(),
             },
             processes: Vec::new(),
+            pending_artifact,
         })
     }
 }
@@ -1894,7 +1913,7 @@ impl RuntimeService {
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
         };
-        let outcome = match self.backend.recover(&call) {
+        let outcome = match self.backend.recover(&call, before.pending.as_ref()) {
             Ok(outcome) => outcome,
             Err(error) => {
                 mark_failed(slot);
@@ -1908,7 +1927,7 @@ impl RuntimeService {
             cached_receipt: before.cached_receipt.clone(),
             pending: before.pending_capture(),
         };
-        let report = reconcile_recovery(&outcome.cas, &cache);
+        let report = reconcile_recovery(&outcome.cas, &cache, outcome.pending_artifact);
         let committed: Vec<CheckpointRef> = report
             .checkpoints
             .iter()
@@ -1941,8 +1960,20 @@ impl RuntimeService {
             }
             PendingRecoveryOutcome::Retryable { .. } => {
                 if let Some(pending) = next_pending.as_mut() {
-                    pending.capture_retained = false;
-                    pending.vm_paused = false;
+                    if outcome.pending_artifact
+                        == Some(PendingArtifactState::LiveRetainedCapture)
+                    {
+                        // The generation and its retained capture are still
+                        // live: preserve the VM/guest release state so a
+                        // same-id Land retry completes the fence before
+                        // publishing.
+                        pending.capture_retained = true;
+                    } else {
+                        // No live VM remains after backend teardown; the
+                        // pending artifact is a validated landed manifest.
+                        pending.capture_retained = false;
+                        pending.vm_paused = false;
+                    }
                     pending.state = PendingState::Uncertain;
                 }
             }

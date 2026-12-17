@@ -21,9 +21,9 @@ use agentvfs::sandbox_runtime::sandbox_runtime_service::{
 };
 use agentvfs::sandbox_runtime::{
     CaptureMode, CheckpointRef, CheckpointWatermark, FetchState, OperationBody, OperationId,
-    PendingCheckpointRecord, PendingManifestShape, PendingRecoveryOutcome, PendingState, Receipt,
-    ResumeMode, RestoreReceipt, RollbackReceipt, RootProofPhase, RuntimeConfigV1, RuntimeError,
-    SandboxState,
+    PendingCheckpointRecord, PendingManifestShape, PendingQuiesce, PendingQuiesceKind,
+    PendingRecoveryOutcome, PendingState, Receipt, RestoreReceipt, ResumeMode, RollbackReceipt,
+    RootProofPhase, RuntimeConfigV1, RuntimeError, SandboxState,
 };
 use agentvfs::sandbox_runtime_process::{
     observe_process, ProcessObservation, ProcessStateRecord, ProcessStateStatus, ProcessStateStore,
@@ -208,6 +208,7 @@ struct LiveConfig {
 struct LiveConfigOptions<'a> {
     kernel_image: &'a Path,
     blobs_dir: &'a Path,
+    firecracker_binary: Option<&'a Path>,
     boot_args: Option<&'a str>,
     vcpu_count: u32,
     mem_size_mib: u64,
@@ -237,6 +238,7 @@ fn build_live_config(
         &LiveConfigOptions {
             kernel_image: &kernel,
             blobs_dir: &blobs,
+            firecracker_binary: None,
             boot_args: None,
             vcpu_count: 1,
             mem_size_mib: 512,
@@ -269,8 +271,9 @@ fn build_live_config_with(
     if let Some(dax) = dax_window_mib {
         agentvfs["dax_window_mib"] = json!(dax);
     }
+    let fc_binary = options.firecracker_binary.unwrap_or(&env.firecracker);
     let mut firecracker = json!({
-        "binary": env.firecracker.to_string_lossy(),
+        "binary": fc_binary.to_string_lossy(),
         "kernel_image": options.kernel_image.to_string_lossy(),
         "initrd": initrd.to_string_lossy(),
         "vcpu_count": options.vcpu_count,
@@ -1471,6 +1474,370 @@ fn real_kvm_live_typed_dax_fc_api_sock_boot_and_checkpoint() {
     dir.log("typed DAX + fc_api_sock: live root checkpoint ok");
 }
 
+const FC_PROXY_SCRIPT: &str = r#"#!/usr/bin/env python3
+import os
+import socket
+import sys
+import time
+
+FAULT = __FAULT__
+LOG = __LOG__
+
+
+def log(msg):
+    with open(LOG, "a", encoding="utf-8") as handle:
+        handle.write(f"{time.time_ns()} {msg}\n")
+
+
+def read_request(conn):
+    conn.settimeout(10)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        data += chunk
+    head, rest = data.split(b"\r\n\r\n", 1)
+    clen = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            clen = int(value.strip())
+    while len(rest) < clen:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return head + b"\r\n\r\n" + rest
+
+
+def read_response(sock):
+    sock.settimeout(5)
+    data = b""
+    while True:
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        data += chunk
+        idx = data.find(b"\r\n\r\n")
+        if idx >= 0:
+            head = data[:idx].split(b"\r\n")
+            parts = head[0].split()
+            status = int(parts[1]) if len(parts) > 1 else 0
+            clen = None
+            for line in head[1:]:
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"content-length":
+                    try:
+                        clen = int(value.strip())
+                    except ValueError:
+                        clen = None
+            if 100 <= status < 200 or status in (204, 304):
+                return data
+            if clen is not None and len(data) >= idx + 4 + clen:
+                return data[: idx + 4 + clen]
+    return data
+
+
+def take_fault(method, path, body):
+    if not (method == b"PATCH" and path == b"/vm" and b"Resumed" in body):
+        return None
+    try:
+        with open(FAULT, "r", encoding="utf-8") as handle:
+            parts = handle.read().strip().split()
+    except OSError:
+        return None
+    if len(parts) < 2:
+        return None
+    mode = parts[0]
+    if mode not in ("drop_resume", "fail_resume"):
+        return None
+    try:
+        count = int(parts[1])
+    except ValueError:
+        return None
+    if count <= 0:
+        return None
+    if count == 1:
+        try:
+            os.unlink(FAULT)
+        except OSError:
+            pass
+    else:
+        with open(FAULT, "w", encoding="utf-8") as handle:
+            handle.write(f"{mode} {count - 1}\n")
+    return mode
+
+
+def handle(client, real_sock):
+    req = read_request(client)
+    if req is None:
+        return
+    header_end = req.find(b"\r\n\r\n")
+    if header_end < 0:
+        return
+    request_line = req[: req.find(b"\r\n")].split()
+    if len(request_line) < 2:
+        return
+    method, path = request_line[0], request_line[1]
+    body = req[header_end + 4 :]
+    if method == b"PATCH" and path == b"/vm" and b'"Paused"' in body:
+        log("PATCH Paused")
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    upstream.connect(real_sock)
+    upstream.settimeout(10)
+    mode = take_fault(method, path, body)
+    if mode == "fail_resume":
+        log("PATCH Resumed fail")
+        upstream.close()
+        client.sendall(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        return
+    upstream.sendall(req)
+    response = read_response(upstream)
+    upstream.close()
+    if mode == "drop_resume":
+        log("PATCH Resumed drop")
+        return
+    if method == b"PATCH" and path == b"/vm" and b'"Resumed"' in body:
+        log("PATCH Resumed")
+    client.sendall(response)
+
+
+def main():
+    api, real_sock = sys.argv[1], sys.argv[2]
+    deadline = time.time() + 30.0
+    ready = False
+    while time.time() < deadline:
+        if os.path.exists(real_sock):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(real_sock)
+                probe.close()
+                ready = True
+                break
+            except OSError:
+                probe.close()
+        time.sleep(0.01)
+    if not ready:
+        log("PROXY ERROR real firecracker socket not ready")
+        sys.exit(3)
+    try:
+        os.unlink(api)
+    except OSError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(api)
+    server.listen(16)
+    log("PROXY READY")
+    while True:
+        conn, _ = server.accept()
+        try:
+            handle(conn, real_sock)
+        except Exception as exc:  # noqa: BLE001
+            log(f"ERROR {exc}")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+const FC_WRAPPER_SCRIPT: &str = r#"#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+REAL = __REAL__
+PROXY = __PROXY__
+
+
+def main():
+    args = sys.argv[1:]
+    api = None
+    for index, arg in enumerate(args):
+        if arg == "--api-sock" and index + 1 < len(args):
+            api = args[index + 1]
+    if not api:
+        os.execv(REAL, [REAL] + args)
+    real_sock = api + ".real"
+    try:
+        os.unlink(real_sock)
+    except OSError:
+        pass
+    forwarded = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            forwarded.extend(["--api-sock", real_sock])
+            continue
+        if arg == "--api-sock":
+            skip = True
+            continue
+        forwarded.append(arg)
+    subprocess.Popen(
+        [sys.executable, PROXY, api, real_sock],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.execv(REAL, [REAL] + forwarded)
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+fn write_fc_proxy(dir: &LiveDir, real_fc: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let proxy_script = dir.join("fc-proxy.py");
+    let wrapper = dir.join("fc-wrapper.py");
+    let fault = dir.join("fc-proxy-fault");
+    let log = dir.join("fc-proxy.log");
+    let quote = |path: &Path| {
+        serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote proxy path")
+    };
+    let proxy_content = FC_PROXY_SCRIPT
+        .replace("__FAULT__", &quote(&fault))
+        .replace("__LOG__", &quote(&log));
+    fs::write(&proxy_script, proxy_content).expect("write fc proxy");
+    fs::set_permissions(&proxy_script, fs::Permissions::from_mode(0o755)).expect("chmod fc proxy");
+    let wrapper_content = FC_WRAPPER_SCRIPT
+        .replace("__REAL__", &quote(real_fc))
+        .replace("__PROXY__", &quote(&proxy_script));
+    fs::write(&wrapper, wrapper_content).expect("write fc wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod fc wrapper");
+    (wrapper, fault, log)
+}
+
+fn set_fc_resume_fault(fault: &Path, mode: &str, count: u32) {
+    fs::write(fault, format!("{mode} {count}\n")).expect("write fc resume fault");
+}
+
+fn proxy_patch_events(log: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, event)| event.to_string()))
+        .filter(|event| event.starts_with("PATCH "))
+        .collect()
+}
+
+fn wait_proxy_ready(log: &Path) -> bool {
+    wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(log)
+            .map(|text| text.contains("PROXY READY"))
+            .unwrap_or(false)
+    })
+}
+
+fn assert_no_proxy_processes(dir: &LiveDir) {
+    let needle = dir.path().to_string_lossy().to_string();
+    let leaked = wait_until(Duration::from_secs(3), || {
+        let mut found = Vec::new();
+        for entry in fs::read_dir("/proc").expect("read /proc").flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = raw
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect();
+            if args.iter().any(|arg| arg.contains(&needle))
+                && args.iter().any(|arg| {
+                    arg.contains("fc-proxy") || arg.contains("fc-wrapper")
+                })
+            {
+                found.push(format!("{pid}:{}", args.join(" ")));
+            }
+        }
+        found.is_empty()
+    });
+    assert!(
+        leaked,
+        "fc proxy/wrapper process leaked for {}",
+        dir.path().display()
+    );
+}
+
+fn persisted_pending_record(state_dir: &Path) -> Value {
+    let files: Vec<PathBuf> = fs::read_dir(state_dir)
+        .expect("read state dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("process-state.json").is_file())
+        .collect();
+    assert_eq!(files.len(), 1, "expected one sandbox state slot: {files:?}");
+    let process_state = files[0].join("process-state.json");
+    let value: Value =
+        serde_json::from_slice(&fs::read(&process_state).expect("read process state"))
+            .expect("parse process state");
+    value["cache"]["pending"].clone()
+}
+
+fn simple_live_sandbox(
+    env: &RealEnv,
+    dir: &LiveDir,
+    prefix: &str,
+    firecracker_binary: Option<&Path>,
+) -> LiveConfig {
+    let initrd = build_initramfs(env, dir);
+    let boot_name = format!("{prefix}boot.rafs");
+    let bootstrap = dir.join(&boot_name);
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let kernel = env.p0.join("vmlinuz");
+    let blobs = env.p0.join("blobs");
+    build_live_config_with(
+        env,
+        dir,
+        prefix,
+        &initrd,
+        &bootstrap,
+        None,
+        &LiveConfigOptions {
+            kernel_image: &kernel,
+            blobs_dir: &blobs,
+            firecracker_binary,
+            boot_args: None,
+            vcpu_count: 1,
+            mem_size_mib: 512,
+            ready_ms: 30_000,
+            quiesce_ms: 30_000,
+            land_ms: 120_000,
+            operation_ms: 180_000,
+        },
+    )
+}
+
+fn wait_guest_ready(live: &LiveConfig) {
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            fs::read_to_string(&live.media.guest_log)
+                .map(|text| text.contains("FC1_GUEST_READY"))
+                .unwrap_or(false)
+        }),
+        "guest ready marker missing: {}",
+        fs::read_to_string(&live.media.guest_log).unwrap_or_default()
+    );
+}
+
 fn build_p162_reset_fixture(dir: &LiveDir) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let fixture = Path::new("/mnt/disk/agentstate/fc-fixture");
     let src_root = fixture.join("p162__mem").join("rootfs");
@@ -1611,6 +1978,7 @@ fn real_kvm_p162_reset_replay_restore_open_inode_dev_null_and_python() {
         &LiveConfigOptions {
             kernel_image: &kernel,
             blobs_dir: &blobs,
+            firecracker_binary: None,
             boot_args: Some(
                 "console=ttyS0 reboot=k panic=1 pci=off asshape=reset asprefault=0",
             ),
@@ -2027,10 +2395,16 @@ fn real_kvm_fresh_backend_same_id_land_retry_after_restart() {
             dirty_parent: None,
             dirty_fetch: FetchState::Issued,
             state,
-            vm_paused: false,
+            vm_paused: state == PendingState::Captured,
             resumed_at_ns: Some(1),
             blocked_subsequent_boundaries: false,
             capture_retained: false,
+            quiesce: Some(PendingQuiesce {
+                kind: PendingQuiesceKind::Drain,
+                seq: 700_000_001,
+            }),
+            vm_resumed: state != PendingState::Captured,
+            guest_released: state != PendingState::Captured,
             detail: None,
         }
     };
@@ -2207,30 +2581,14 @@ fn real_kvm_fresh_backend_same_id_land_retry_after_restart() {
         &sandbox,
         OperationBody::Recover,
     ))));
-    assert!(matches!(
+    assert_eq!(
         report_c.pending,
-        PendingRecoveryOutcome::Retryable { ref operation_id, .. }
-            if operation_id.as_str() == "fresh-land-c"
-    ));
+        PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
+            reason: agentvfs::sandbox_runtime::PendingLossReason::MissingArtifact,
+        }
+    );
     let status_c = expect_status(expect_ok(service_c.handle_request(request(
         "fresh-c-status-recovered",
-        &sandbox,
-        OperationBody::Status,
-    ))));
-    assert_eq!(status_c.state, SandboxState::Stopped);
-    let pending_c = status_c.pending.expect("retryable pending");
-    assert_eq!(pending_c.state, PendingState::Uncertain);
-    let artifact_c = pending_c.captured.expect("artifact");
-    let error_c = expect_error(service_c.handle_request(request(
-        "fresh-land-c",
-        &sandbox,
-        OperationBody::Land {
-            artifact: artifact_c,
-        },
-    )));
-    assert!(matches!(error_c, RuntimeError::LandFailed { .. }), "{error_c:?}");
-    let status_c = expect_status(expect_ok(service_c.handle_request(request(
-        "fresh-c-status-lost",
         &sandbox,
         OperationBody::Status,
     ))));
@@ -2238,10 +2596,694 @@ fn real_kvm_fresh_backend_same_id_land_retry_after_restart() {
     let pending_c = status_c.pending.expect("pending kept as Lost");
     assert_eq!(pending_c.operation_id.as_str(), "fresh-land-c");
     assert_eq!(pending_c.state, PendingState::Lost);
+    let artifact_c = pending_c.captured.expect("artifact metadata retained");
+    let error_c = expect_error(service_c.handle_request(request(
+        "fresh-land-c",
+        &sandbox,
+        OperationBody::Land {
+            artifact: artifact_c,
+        },
+    )));
+    assert!(matches!(error_c, RuntimeError::InvalidState { .. }), "{error_c:?}");
     assert_eq!(branch_head(&live.config.store, "main"), Some(old));
     assert_no_workdir_processes(&dir);
     assert!(wait_until(Duration::from_secs(5), || {
         ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
     }));
     dir.log("fresh backend restart Land retry variants A/B/C complete");
+}
+
+#[test]
+fn real_kvm_live_resume_fault_same_id_land_root_and_diff() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = LiveDir::new("live-resume-fault");
+    let (proxy, fault, proxy_log) = write_fc_proxy(&dir, &env.firecracker);
+    let live = simple_live_sandbox(&env, &dir, "", Some(&proxy));
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service = open_service(&live.state_dir, backend);
+    let sandbox = handle("sb-resume-fault", 1);
+    expect_ok(service.handle_request(request(
+        "resume-create",
+        &sandbox,
+        OperationBody::Create {
+            config: Box::new(live.config.clone()),
+        },
+    )));
+    expect_ok(service.handle_request(request("resume-start", &sandbox, OperationBody::Start)));
+    wait_guest_ready(&live);
+    assert!(wait_proxy_ready(&proxy_log), "fc proxy did not start");
+    let mut scanner = LogScanner::from_end(&live.media.guest_log);
+    guest_write(
+        &live.media.fifo,
+        &mut scanner,
+        "/root.txt",
+        "RESUME_ROOT_V1",
+        Duration::from_secs(10),
+    );
+
+    // --- Root checkpoint: normal resume response is dropped --------------
+    set_fc_resume_fault(&fault, "drop_resume", 1);
+    let error = expect_error(service.handle_request(request(
+        "root-drop",
+        &sandbox,
+        OperationBody::Checkpoint,
+    )));
+    match &error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-resume"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "root-drop-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(
+        status.state,
+        SandboxState::CapturedPending,
+        "paused/drain-blocked generation must not report Running"
+    );
+    let pending = status.pending.expect("root pending retained");
+    assert_eq!(pending.operation_id.as_str(), "root-drop");
+    assert_eq!(pending.state, PendingState::Captured);
+    let root_artifact = pending.captured.expect("root artifact");
+    let record = persisted_pending_record(&live.state_dir);
+    assert_eq!(record["vm_paused"], json!(true));
+    assert_eq!(record["vm_resumed"], json!(false));
+    assert_eq!(record["guest_released"], json!(false));
+    assert_eq!(record["quiesce"]["kind"], json!("drain"));
+    assert_eq!(record["quiesce"]["seq"], json!(700_000_001));
+    assert_eq!(
+        proxy_patch_events(&proxy_log),
+        vec!["PATCH Paused", "PATCH Resumed drop"]
+    );
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert!(guest_log.contains("RBDRAIN_SYNCED seq=700000001"), "{guest_log}");
+    assert!(!guest_log.contains("GO_ACK seq=700000001"), "{guest_log}");
+
+    // Same-id Land retries the checked resume fence, releases GO, lands, publishes.
+    let root_land = expect_checkpoint(expect_ok(service.handle_request(request(
+        "root-drop",
+        &sandbox,
+        OperationBody::Land {
+            artifact: root_artifact,
+        },
+    ))));
+    root_land.validate(CaptureMode::LiveDeferred).unwrap();
+    assert_eq!(root_land.state, SandboxState::CapturedLanded);
+    assert_eq!(root_land.manifest_depth, Some(0));
+    let root_commit = root_land.commit.expect("root commit");
+    assert_eq!(
+        proxy_patch_events(&proxy_log),
+        vec!["PATCH Paused", "PATCH Resumed drop", "PATCH Resumed"]
+    );
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "root-drop-status-landed",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.pending.is_none());
+    assert_eq!(status.last_published.unwrap().commit, root_commit);
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 1);
+    assert!(!guest_log.contains("RBDRAIN_WATCHDOG"), "{guest_log}");
+    let mut scanner2 = LogScanner::from_end(&live.media.guest_log);
+    guest_ping(&live.media.fifo, &mut scanner2, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &live.media.fifo,
+            &mut scanner2,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "RESUME_ROOT_V1"
+    );
+
+    // --- Diff checkpoint: normal resume returns HTTP 500 ------------------
+    guest_write(
+        &live.media.fifo,
+        &mut scanner2,
+        "/diff.txt",
+        "RESUME_DIFF_V1",
+        Duration::from_secs(10),
+    );
+    set_fc_resume_fault(&fault, "fail_resume", 1);
+    let error = expect_error(service.handle_request(request(
+        "diff-fail",
+        &sandbox,
+        OperationBody::Checkpoint,
+    )));
+    match &error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-resume"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "diff-fail-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(
+        status.state,
+        SandboxState::CapturedPending,
+        "paused diff generation must not report Running"
+    );
+    let pending = status.pending.expect("diff pending retained");
+    assert_eq!(pending.operation_id.as_str(), "diff-fail");
+    assert_eq!(pending.state, PendingState::Captured);
+    let diff_artifact = pending.captured.expect("diff artifact");
+    let record = persisted_pending_record(&live.state_dir);
+    assert_eq!(record["manifest_depth"], json!(1));
+    assert_eq!(record["vm_paused"], json!(true));
+    assert_eq!(record["vm_resumed"], json!(false));
+    assert_eq!(record["guest_released"], json!(false));
+    assert_eq!(
+        proxy_patch_events(&proxy_log),
+        vec![
+            "PATCH Paused",
+            "PATCH Resumed drop",
+            "PATCH Resumed",
+            "PATCH Paused",
+            "PATCH Resumed fail"
+        ]
+    );
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(count_occurrences(&guest_log, "RBDRAIN_SYNCED seq=700000001"), 2);
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 1);
+
+    let diff_land = expect_checkpoint(expect_ok(service.handle_request(request(
+        "diff-fail",
+        &sandbox,
+        OperationBody::Land {
+            artifact: diff_artifact,
+        },
+    ))));
+    diff_land.validate(CaptureMode::LiveDeferred).unwrap();
+    assert_eq!(diff_land.state, SandboxState::CapturedLanded);
+    assert_eq!(diff_land.manifest_depth, Some(1));
+    let diff_commit = diff_land.commit.expect("diff commit");
+    assert_eq!(
+        proxy_patch_events(&proxy_log),
+        vec![
+            "PATCH Paused",
+            "PATCH Resumed drop",
+            "PATCH Resumed",
+            "PATCH Paused",
+            "PATCH Resumed fail",
+            "PATCH Resumed"
+        ]
+    );
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "diff-fail-status-landed",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.pending.is_none());
+    assert_eq!(status.last_published.unwrap().commit, diff_commit);
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 2);
+    assert!(!guest_log.contains("RBDRAIN_WATCHDOG"), "{guest_log}");
+    let mut scanner3 = LogScanner::from_end(&live.media.guest_log);
+    guest_ping(&live.media.fifo, &mut scanner3, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &live.media.fifo,
+            &mut scanner3,
+            "/diff.txt",
+            Duration::from_secs(10)
+        ),
+        "RESUME_DIFF_V1"
+    );
+    dir.log("resume drop/HTTP-failure root+diff retried via same-id Land; PATCH/GO ordering ok");
+
+    let stopped = expect_lifecycle(expect_ok(service.handle_request(request(
+        "resume-stop",
+        &sandbox,
+        OperationBody::Stop,
+    ))));
+    assert_eq!(stopped.state, SandboxState::Stopped);
+    let _ = fs::remove_file(live.sockets.firecracker_api.with_file_name("fc.sock.real"));
+    assert_no_workdir_processes(&dir);
+    assert_no_proxy_processes(&dir);
+    assert!(wait_until(Duration::from_secs(3), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
+}
+
+#[test]
+fn real_kvm_live_resume_fence_failure_tears_down_without_running() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = LiveDir::new("live-fence-teardown");
+    let (proxy, fault, proxy_log) = write_fc_proxy(&dir, &env.firecracker);
+    let live = simple_live_sandbox(&env, &dir, "", Some(&proxy));
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service = open_service(&live.state_dir, backend);
+    let sandbox = handle("sb-fence-teardown", 1);
+    expect_ok(service.handle_request(request(
+        "fence-create",
+        &sandbox,
+        OperationBody::Create {
+            config: Box::new(live.config.clone()),
+        },
+    )));
+    expect_ok(service.handle_request(request("fence-start", &sandbox, OperationBody::Start)));
+    wait_guest_ready(&live);
+    assert!(wait_proxy_ready(&proxy_log), "fc proxy did not start");
+    let mut scanner = LogScanner::from_end(&live.media.guest_log);
+    guest_write(
+        &live.media.fifo,
+        &mut scanner,
+        "/fence.txt",
+        "FENCE_V1",
+        Duration::from_secs(10),
+    );
+    // Both the checkpoint resume and the Land retry resume fail with HTTP 500.
+    set_fc_resume_fault(&fault, "fail_resume", 2);
+    let error = expect_error(service.handle_request(request(
+        "fence-fail",
+        &sandbox,
+        OperationBody::Checkpoint,
+    )));
+    match &error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-resume"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "fence-fail-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::CapturedPending);
+    let pending = status.pending.expect("pending retained");
+    assert_eq!(pending.operation_id.as_str(), "fence-fail");
+    let artifact = pending.captured.expect("artifact");
+
+    let error = expect_error(service.handle_request(request(
+        "fence-fail",
+        &sandbox,
+        OperationBody::Land {
+            artifact: artifact.clone(),
+        },
+    )));
+    match &error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-resume-fence"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest, got {other:?}"),
+    }
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "fence-fail-status-after",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_ne!(
+        status.state,
+        SandboxState::Running,
+        "ambiguous resume fence failure must not report Running"
+    );
+    assert_eq!(status.state, SandboxState::Failed);
+    let pending = status.pending.expect("pending kept conservative");
+    assert_eq!(pending.state, PendingState::Captured);
+    let record = persisted_pending_record(&live.state_dir);
+    assert_eq!(record["vm_paused"], json!(true));
+    assert_eq!(record["vm_resumed"], json!(false));
+    assert_eq!(record["guest_released"], json!(false));
+    assert_eq!(
+        proxy_patch_events(&proxy_log),
+        vec![
+            "PATCH Paused",
+            "PATCH Resumed fail",
+            "PATCH Resumed fail"
+        ]
+    );
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert!(guest_log.contains("RBDRAIN_SYNCED seq=700000001"), "{guest_log}");
+    assert!(!guest_log.contains("GO_ACK seq=700000001"), "{guest_log}");
+    let _ = fs::remove_file(live.sockets.firecracker_api.with_file_name("fc.sock.real"));
+    assert_no_workdir_processes(&dir);
+    assert_no_proxy_processes(&dir);
+    for path in [
+        &live.sockets.vhost,
+        &live.sockets.nydusd_api,
+        &live.sockets.firecracker_api,
+    ] {
+        assert!(!path.exists(), "socket leaked after fence teardown: {}", path.display());
+    }
+    assert!(!live.media.fifo.exists());
+    assert!(wait_until(Duration::from_secs(3), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
+    let killed = expect_lifecycle(expect_ok(service.handle_request(request(
+        "fence-kill",
+        &sandbox,
+        OperationBody::Kill,
+    ))));
+    assert_eq!(killed.state, SandboxState::Stopped);
+    dir.log("resume fence ambiguity tore down generation and never reported Running");
+}
+
+#[test]
+fn real_kvm_live_go_failure_same_id_land_and_fence_teardown() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = LiveDir::new("live-go-failure");
+    let live = simple_live_sandbox(&env, &dir, "", None);
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service = open_service(&live.state_dir, backend);
+    let sandbox = handle("sb-go-failure", 1);
+    expect_ok(service.handle_request(request(
+        "go-create",
+        &sandbox,
+        OperationBody::Create {
+            config: Box::new(live.config.clone()),
+        },
+    )));
+    expect_ok(service.handle_request(request("go-start", &sandbox, OperationBody::Start)));
+    wait_guest_ready(&live);
+    let mut scanner = LogScanner::from_end(&live.media.guest_log);
+    guest_send(&live.media.fifo, "DRAIN_REJECT_GO 1");
+    assert!(scanner
+        .wait_for_prefix("DRAIN_REJECT_GO_ACK 1", Duration::from_secs(5))
+        .is_some());
+    guest_write(
+        &live.media.fifo,
+        &mut scanner,
+        "/go-root.txt",
+        "GO_ROOT_V1",
+        Duration::from_secs(10),
+    );
+
+    // --- Root: GO is rejected once, same-id Land retries GO and succeeds --
+    let error = expect_error(service.handle_request(request(
+        "go-fail",
+        &sandbox,
+        OperationBody::Checkpoint,
+    )));
+    match &error {
+        RuntimeError::GuestQuiesceFailed { detail } => {
+            assert!(detail.contains("rejected GO"), "{detail}");
+        }
+        other => panic!("expected GuestQuiesceFailed, got {other:?}"),
+    }
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "go-fail-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::CapturedPending);
+    let pending = status.pending.expect("go pending retained");
+    assert_eq!(pending.operation_id.as_str(), "go-fail");
+    let artifact = pending.captured.expect("artifact");
+    let record = persisted_pending_record(&live.state_dir);
+    assert_eq!(record["vm_paused"], json!(true));
+    assert_eq!(record["vm_resumed"], json!(true));
+    assert_eq!(record["guest_released"], json!(false));
+    assert_eq!(record["quiesce"]["kind"], json!("drain"));
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(count_occurrences(&guest_log, "GO_BAD seq=700000001"), 1);
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 0);
+
+    let land = expect_checkpoint(expect_ok(service.handle_request(request(
+        "go-fail",
+        &sandbox,
+        OperationBody::Land {
+            artifact: artifact.clone(),
+        },
+    ))));
+    land.validate(CaptureMode::LiveDeferred).unwrap();
+    assert_eq!(land.state, SandboxState::CapturedLanded);
+    assert_eq!(land.manifest_depth, Some(0));
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "go-fail-status-landed",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.pending.is_none());
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 1);
+    let mut scanner2 = LogScanner::from_end(&live.media.guest_log);
+    guest_ping(&live.media.fifo, &mut scanner2, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &live.media.fifo,
+            &mut scanner2,
+            "/go-root.txt",
+            Duration::from_secs(10)
+        ),
+        "GO_ROOT_V1"
+    );
+
+    // --- Diff: GO is rejected twice -> Land fence ambiguity tears down ----
+    guest_send(&live.media.fifo, "DRAIN_REJECT_GO 2");
+    assert!(scanner2
+        .wait_for_prefix("DRAIN_REJECT_GO_ACK 2", Duration::from_secs(5))
+        .is_some());
+    guest_write(
+        &live.media.fifo,
+        &mut scanner2,
+        "/go-diff.txt",
+        "GO_DIFF_V1",
+        Duration::from_secs(10),
+    );
+    let error = expect_error(service.handle_request(request(
+        "go-diff-fail",
+        &sandbox,
+        OperationBody::Checkpoint,
+    )));
+    match &error {
+        RuntimeError::GuestQuiesceFailed { detail } => {
+            assert!(detail.contains("rejected GO"), "{detail}");
+        }
+        other => panic!("expected GuestQuiesceFailed, got {other:?}"),
+    }
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "go-diff-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::CapturedPending);
+    let pending = status.pending.expect("diff pending retained");
+    assert_eq!(pending.operation_id.as_str(), "go-diff-fail");
+    let artifact = pending.captured.expect("diff artifact");
+    assert_eq!(artifact.manifest_depth, 1);
+    let record = persisted_pending_record(&live.state_dir);
+    assert_eq!(record["manifest_depth"], json!(1));
+    assert_eq!(record["vm_paused"], json!(true));
+    assert_eq!(record["vm_resumed"], json!(true));
+    assert_eq!(record["guest_released"], json!(false));
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(count_occurrences(&guest_log, "GO_BAD seq=700000001"), 2);
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 1);
+
+    let error = expect_error(service.handle_request(request(
+        "go-diff-fail",
+        &sandbox,
+        OperationBody::Land {
+            artifact: artifact.clone(),
+        },
+    )));
+    match &error {
+        RuntimeError::GuestQuiesceFailed { detail } => {
+            assert!(detail.contains("rejected GO"), "{detail}");
+        }
+        other => panic!("expected GuestQuiesceFailed, got {other:?}"),
+    }
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "go-diff-status-after",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_ne!(
+        status.state,
+        SandboxState::Running,
+        "ambiguous GO fence failure must not report Running"
+    );
+    assert_eq!(status.state, SandboxState::Failed);
+    let pending = status.pending.expect("pending kept conservative");
+    assert_eq!(pending.state, PendingState::Captured);
+    let record = persisted_pending_record(&live.state_dir);
+    assert_eq!(record["vm_paused"], json!(true));
+    assert_eq!(record["vm_resumed"], json!(true));
+    assert_eq!(record["guest_released"], json!(false));
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(count_occurrences(&guest_log, "GO_BAD seq=700000001"), 3);
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 1);
+    assert_no_workdir_processes(&dir);
+    for path in [
+        &live.sockets.vhost,
+        &live.sockets.nydusd_api,
+        &live.sockets.firecracker_api,
+    ] {
+        assert!(!path.exists(), "socket leaked after GO fence teardown: {}", path.display());
+    }
+    assert!(!live.media.fifo.exists());
+    assert!(wait_until(Duration::from_secs(3), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
+    let killed = expect_lifecycle(expect_ok(service.handle_request(request(
+        "go-diff-kill",
+        &sandbox,
+        OperationBody::Kill,
+    ))));
+    assert_eq!(killed.state, SandboxState::Stopped);
+    dir.log("GO failure same-id Land root retry and diff fence teardown verified");
+}
+
+#[test]
+fn real_kvm_live_parked_boundary_freshness_and_release_immediate_checkpoint() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = LiveDir::new("live-parked-freshness");
+    let live = simple_live_sandbox(&env, &dir, "", None);
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service = open_service(&live.state_dir, backend);
+    let sandbox = handle("sb-parked-freshness", 1);
+    expect_ok(service.handle_request(request(
+        "park-create",
+        &sandbox,
+        OperationBody::Create {
+            config: Box::new(live.config.clone()),
+        },
+    )));
+    expect_ok(service.handle_request(request("park-start", &sandbox, OperationBody::Start)));
+    wait_guest_ready(&live);
+    let mut scanner = LogScanner::from_end(&live.media.guest_log);
+    guest_write(
+        &live.media.fifo,
+        &mut scanner,
+        "/park.txt",
+        "PARK_V1",
+        Duration::from_secs(10),
+    );
+
+    // First fresh parked ATVERB boundary (seq 41).
+    guest_send(&live.media.fifo, "PARK 41");
+    assert!(
+        scanner
+            .wait_for_prefix("ATVERB 41 checkpoint", Duration::from_secs(10))
+            .is_some(),
+        "guest did not print ATVERB 41"
+    );
+    let park1 = expect_checkpoint(expect_ok(service.handle_request(request(
+        "park-1",
+        &sandbox,
+        OperationBody::Checkpoint,
+    ))));
+    assert_eq!(park1.state, SandboxState::CapturedLanded);
+    let park1_manifest = park1.manifest.expect("park1 manifest");
+    let park1_sidecar = live
+        .config
+        .sandbox_dir
+        .join(format!("vmstate-{}.quiesce.json", hash_to_hex(&park1_manifest)));
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(&park1_sidecar).expect("park1 sidecar"))
+            .expect("parse park1 sidecar");
+    assert_eq!(sidecar["kind"], json!("parked_go"));
+    assert_eq!(sidecar["seq"], json!(41));
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert!(
+        !guest_log.contains("RBDRAIN_SYNCED seq=700000001"),
+        "parked boundary must not send DRAIN: {guest_log}"
+    );
+    guest_send(&live.media.fifo, "GO 41 -");
+
+    // A second fresh ATVERB at a new offset is also accepted from the same VM.
+    guest_send(&live.media.fifo, "PARK 42");
+    assert!(
+        scanner
+            .wait_for_prefix("ATVERB 42 checkpoint", Duration::from_secs(10))
+            .is_some(),
+        "guest did not print ATVERB 42"
+    );
+    let park2 = expect_checkpoint(expect_ok(service.handle_request(request(
+        "park-2",
+        &sandbox,
+        OperationBody::Checkpoint,
+    ))));
+    assert_eq!(park2.state, SandboxState::CapturedLanded);
+    assert_eq!(park2.manifest_depth, Some(1));
+    let park2_manifest = park2.manifest.expect("park2 manifest");
+    let park2_sidecar = live
+        .config
+        .sandbox_dir
+        .join(format!("vmstate-{}.quiesce.json", hash_to_hex(&park2_manifest)));
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(&park2_sidecar).expect("park2 sidecar"))
+            .expect("parse park2 sidecar");
+    assert_eq!(sidecar["kind"], json!("parked_go"));
+    assert_eq!(sidecar["seq"], json!(42));
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert!(
+        !guest_log.contains("RBDRAIN_SYNCED seq=700000001"),
+        "second fresh parked boundary must not send DRAIN: {guest_log}"
+    );
+
+    // Release seq 42 and immediately request another checkpoint without any
+    // new guest boundary: the consumed ATVERB must not be reused; quiesce
+    // must run the DRAIN/GO protocol.
+    guest_send(&live.media.fifo, "GO 42 -");
+    let stale_check = expect_checkpoint(expect_ok(service.handle_request(request(
+        "stale-check",
+        &sandbox,
+        OperationBody::Checkpoint,
+    ))));
+    assert_eq!(stale_check.state, SandboxState::CapturedLanded);
+    assert_eq!(stale_check.manifest_depth, Some(2));
+    let stale_manifest = stale_check.manifest.expect("stale-check manifest");
+    let stale_sidecar = live
+        .config
+        .sandbox_dir
+        .join(format!("vmstate-{}.quiesce.json", hash_to_hex(&stale_manifest)));
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(&stale_sidecar).expect("stale sidecar"))
+            .expect("parse stale sidecar");
+    assert_eq!(sidecar["kind"], json!("drain"));
+    assert_eq!(sidecar["seq"], json!(700_000_001));
+    let guest_log = fs::read_to_string(&live.media.guest_log).unwrap_or_default();
+    assert_eq!(
+        count_occurrences(&guest_log, "RBDRAIN_SYNCED seq=700000001"),
+        1,
+        "immediate checkpoint after release must run DRAIN quiesce: {guest_log}"
+    );
+    assert_eq!(count_occurrences(&guest_log, "GO_ACK seq=700000001"), 1);
+    let mut scanner2 = LogScanner::from_end(&live.media.guest_log);
+    guest_ping(&live.media.fifo, &mut scanner2, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &live.media.fifo,
+            &mut scanner2,
+            "/park.txt",
+            Duration::from_secs(10)
+        ),
+        "PARK_V1"
+    );
+    dir.log("parked ATVERB freshness: fresh boundaries accepted, released boundary not reused, DRAIN ran");
+
+    let stopped = expect_lifecycle(expect_ok(service.handle_request(request(
+        "park-stop",
+        &sandbox,
+        OperationBody::Stop,
+    ))));
+    assert_eq!(stopped.state, SandboxState::Stopped);
+    assert_no_workdir_processes(&dir);
+    assert!(wait_until(Duration::from_secs(3), || {
+        ObjectStore::new_pack(&live.config.store).init_layout().is_ok()
+    }));
 }

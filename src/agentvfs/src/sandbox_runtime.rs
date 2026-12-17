@@ -1629,12 +1629,27 @@ pub enum PendingManifestShape {
     DiffSparse { parent: Hash },
 }
 
+/// Guest quiesce protocol used when the pending capture was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingQuiesceKind {
+    Drain,
+    ParkedGo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingQuiesce {
+    pub kind: PendingQuiesceKind,
+    pub seq: u64,
+}
+
 /// Rebuildable persisted record of an in-flight/partially-completed live
 /// deferred checkpoint. It caches the operation id, prepared tree,
 /// expected-old head, captured artifact, manifest expectation inputs and VM
-/// pause/resume state atomically so a retry or runtime restart can reconcile
-/// against CAS truth without fabricating a publication. CAS refs/commits and
-/// the landed manifest remain the committed truth.
+/// pause/resume/release state atomically so a retry or runtime restart can
+/// reconcile against CAS truth without fabricating a publication. CAS
+/// refs/commits and the landed manifest remain the committed truth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingCheckpointRecord {
@@ -1652,8 +1667,10 @@ pub struct PendingCheckpointRecord {
     pub dirty_parent: Option<Hash>,
     pub dirty_fetch: FetchState,
     pub state: PendingState,
-    /// VM pause state observed at the last persisted milestone (true while
-    /// the FC is paused inside the capture boundary).
+    /// Conservative generation release fence: true while the VM has not
+    /// completed the required checked resume + bounded guest release
+    /// (DRAIN GO/GO_ACK when the capture used a drained guest). Cleared only
+    /// after that complete fence.
     pub vm_paused: bool,
     pub resumed_at_ns: Option<u64>,
     /// True when a retained-capture resume gate blocked subsequent
@@ -1662,6 +1679,18 @@ pub struct PendingCheckpointRecord {
     /// True while the owning runtime still holds the deferred capture child
     /// (process-local; false after a restart).
     pub capture_retained: bool,
+    /// Quiesce protocol/sequence that parked or drained the guest when the
+    /// capture was taken; needed by same-id land retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiesce: Option<PendingQuiesce>,
+    /// True after the checked VM resume completed (persisted separately from
+    /// guest release so a resumed VM with an unacknowledged GO is visible).
+    #[serde(default)]
+    pub vm_resumed: bool,
+    /// True once the Runtime has no remaining guest-release duty: a DRAIN
+    /// guest acknowledged GO, or a parked ATVERB guest needs no Runtime GO.
+    #[serde(default)]
+    pub guest_released: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -1714,6 +1743,13 @@ impl PendingCheckpointRecord {
             return Err(RuntimeError::InvalidRequest {
                 reason: "pending checkpoint vmstate and store paths must be non-empty".into(),
             });
+        }
+        if let Some(quiesce) = &self.quiesce {
+            if quiesce.seq == 0 {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: "pending checkpoint quiesce seq must be non-zero".into(),
+                });
+            }
         }
         match &self.shape {
             PendingManifestShape::RootDense | PendingManifestShape::DiffDenseFlatten => {
@@ -3354,6 +3390,24 @@ pub enum PendingLossReason {
     OperationMismatch,
 }
 
+/// Backend-truth classification of a pending capture artifact during
+/// recovery. Recoverability is never inferred from cached metadata alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingArtifactState {
+    /// The backend still holds a live runtime with the matching retained
+    /// capture and its processes running.
+    LiveRetainedCapture,
+    /// The captured manifest is present in the store and validates exactly
+    /// against the persisted expectation.
+    ValidatedLandedManifest,
+    /// The captured manifest/artifact is absent from the store.
+    MissingArtifact,
+    /// The captured artifact exists but is corrupt, invalidated, or marked
+    /// lost.
+    Lost,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingRecoveryOutcome {
@@ -3397,7 +3451,11 @@ fn find_committed_artifact<'a>(
     })
 }
 
-fn pending_recovery_outcome(cas: &CasTruth, pending: &PendingCapture) -> PendingRecoveryOutcome {
+fn pending_recovery_outcome(
+    cas: &CasTruth,
+    pending: &PendingCapture,
+    pending_artifact: Option<PendingArtifactState>,
+) -> PendingRecoveryOutcome {
     if let Some(artifact) = &pending.captured {
         if let Some(committed) = find_committed_artifact(cas, artifact) {
             return PendingRecoveryOutcome::Committed {
@@ -3407,9 +3465,24 @@ fn pending_recovery_outcome(cas: &CasTruth, pending: &PendingCapture) -> Pending
         }
     }
     if let Some(artifact) = pending.retained_capture() {
-        return PendingRecoveryOutcome::Retryable {
-            operation_id: pending.operation_id.clone(),
-            artifact: artifact.clone(),
+        return match pending_artifact {
+            Some(PendingArtifactState::LiveRetainedCapture)
+            | Some(PendingArtifactState::ValidatedLandedManifest) => {
+                PendingRecoveryOutcome::Retryable {
+                    operation_id: pending.operation_id.clone(),
+                    artifact: artifact.clone(),
+                }
+            }
+            Some(PendingArtifactState::Lost) => {
+                PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
+                    reason: PendingLossReason::Lost,
+                }
+            }
+            Some(PendingArtifactState::MissingArtifact) | None => {
+                PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
+                    reason: PendingLossReason::MissingArtifact,
+                }
+            }
         };
     }
     let reason = match pending.state {
@@ -3421,7 +3494,7 @@ fn pending_recovery_outcome(cas: &CasTruth, pending: &PendingCapture) -> Pending
                 Some(artifact) if artifact.operation_id != pending.operation_id => {
                     PendingLossReason::OperationMismatch
                 }
-                Some(_) => PendingLossReason::OperationMismatch,
+                Some(_) => PendingLossReason::Lost,
             }
         }
     };
@@ -3492,7 +3565,11 @@ fn cached_receipt_mismatches(cache: &RuntimeCacheState, cas: &CasTruth) -> bool 
 /// every mismatch; recovery never fabricates publication or advances lineage.
 /// Full published records (tree/manifest/depth/snapshot ref/compat) and cached
 /// receipt metadata are compared, not just head/commit hashes.
-pub fn reconcile_recovery(cas: &CasTruth, cache: &RuntimeCacheState) -> RecoveryReport {
+pub fn reconcile_recovery(
+    cas: &CasTruth,
+    cache: &RuntimeCacheState,
+    pending_artifact: Option<PendingArtifactState>,
+) -> RecoveryReport {
     let cas_commits: BTreeSet<Hash> = cas.published.iter().map(|c| c.commit).collect();
     let mut cache_commits: BTreeSet<Hash> =
         cache.cached_checkpoints.iter().map(|c| c.commit).collect();
@@ -3514,7 +3591,7 @@ pub fn reconcile_recovery(cas: &CasTruth, cache: &RuntimeCacheState) -> Recovery
     let receipt_mismatch = cached_receipt_mismatches(cache, cas);
     let cache_rebuilt = cache.cached_head != cas.head || !records_match || receipt_mismatch;
     let pending = match &cache.pending {
-        Some(pending) => pending_recovery_outcome(cas, pending),
+        Some(pending) => pending_recovery_outcome(cas, pending, pending_artifact),
         None => PendingRecoveryOutcome::None,
     };
     RecoveryReport {

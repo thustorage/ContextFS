@@ -1490,6 +1490,9 @@ fn force_land_planning_and_pending_record_validation() {
         resumed_at_ns: None,
         blocked_subsequent_boundaries: false,
         capture_retained: true,
+        quiesce: None,
+        vm_resumed: false,
+        guest_released: false,
         detail: None,
     };
     record.validate().unwrap();

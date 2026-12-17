@@ -4,9 +4,9 @@ use std::time::Duration;
 use agentvfs::hash::Hash;
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{RuntimeService, RuntimeServiceConfig};
 use agentvfs::sandbox_runtime::{
-    CasTruth, CaptureMode, CheckpointRef, CheckpointWatermark, OperationBody, PendingLossReason,
-    PendingRecoveryOutcome, PendingState, PublishedCheckpoint, Receipt, ResumeMode, RuntimeError,
-    SandboxState, TruthAuthority,
+    CasTruth, CaptureMode, CheckpointRef, CheckpointWatermark, OperationBody,
+    PendingArtifactState, PendingLossReason, PendingRecoveryOutcome, PendingState,
+    PublishedCheckpoint, Receipt, ResumeMode, RuntimeError, SandboxState, TruthAuthority,
 };
 use serde_json::Value;
 
@@ -866,6 +866,7 @@ fn live_restart_pending_reconciles_with_cas_truth() {
     assert!(matches!(error, RuntimeError::PostFetchUncertain { .. }));
     drop(service_a);
     let backend_b = Arc::new(TestBackend::new());
+    backend_b.set_pending_artifact_recovery(Some(PendingArtifactState::ValidatedLandedManifest));
     backend_b.set_cas_truth(CasTruth {
         branch: "main".into(),
         head: Some(base_commit),
@@ -1319,6 +1320,7 @@ fn live_land_from_stopped_after_restart_recover_keeps_stopped_and_publishes() {
     drop(service_a);
 
     let backend_b = Arc::new(TestBackend::new());
+    backend_b.set_pending_artifact_recovery(Some(PendingArtifactState::ValidatedLandedManifest));
     backend_b.set_cas_truth(CasTruth {
         branch: "main".into(),
         head: Some(root_commit),
@@ -1371,4 +1373,99 @@ fn live_land_from_stopped_after_restart_recover_keeps_stopped_and_publishes() {
         status.last_published.as_ref().unwrap().commit,
         land.commit.unwrap()
     );
+}
+
+#[test]
+fn live_recover_artifact_truth_classification_and_live_capture_preservation() {
+    let _guard = serial_guard();
+
+    // --- Absent artifact metadata must not be classified Retryable --------
+    let dir = TestDir::new("lrecovmissing");
+    let config = live_deferred_config(&dir);
+    let backend_a = Arc::new(TestBackend::new());
+    let service_a = open_service(&dir, backend_a.clone());
+    let sb = handle("sb-live-recov-missing", 1);
+    expect_ok(service_a.handle_request(create_request("rm-create", &sb, &config)));
+    expect_ok(service_a.handle_request(request("rm-start", &sb, OperationBody::Start)));
+    backend_a.inject_live(LiveInjection::PostFetchPending { blocked: false });
+    let error = expect_error(service_a.handle_request(request(
+        "rm-pending",
+        &sb,
+        OperationBody::Checkpoint,
+    )));
+    assert!(matches!(error, RuntimeError::PostFetchUncertain { .. }), "{error:?}");
+    drop(service_a);
+    let backend_b = Arc::new(TestBackend::new());
+    let service_b = open_service(&dir, backend_b);
+    let report = expect_recovery(expect_ok(service_b.handle_request(request(
+        "rm-recover",
+        &sb,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(
+        report.pending,
+        PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
+            reason: PendingLossReason::MissingArtifact,
+        }
+    );
+    let status = expect_status(expect_ok(service_b.handle_request(request(
+        "rm-status",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Stopped);
+    let pending = status.pending.expect("pending recorded as Lost");
+    assert_eq!(pending.state, PendingState::Lost);
+    let artifact = pending.captured.expect("artifact metadata");
+    let error = expect_error(service_b.handle_request(request(
+        "rm-pending",
+        &sb,
+        OperationBody::Land {
+            artifact,
+        },
+    )));
+    assert!(matches!(error, RuntimeError::InvalidState { .. }), "{error:?}");
+
+    // --- Live retained capture stays Retryable and preserves release state
+    let dir2 = TestDir::new("lrecovlive");
+    let config2 = live_deferred_config(&dir2);
+    let backend_c = Arc::new(TestBackend::new());
+    let service_c = open_service(&dir2, backend_c.clone());
+    let sb2 = handle("sb-live-recov-live", 1);
+    expect_ok(service_c.handle_request(create_request("rlv-create", &sb2, &config2)));
+    expect_ok(service_c.handle_request(request("rlv-start", &sb2, OperationBody::Start)));
+    backend_c.inject_live(LiveInjection::PostFetchPending { blocked: false });
+    let error = expect_error(service_c.handle_request(request(
+        "rlv-pending",
+        &sb2,
+        OperationBody::Checkpoint,
+    )));
+    assert!(matches!(error, RuntimeError::PostFetchUncertain { .. }), "{error:?}");
+    drop(service_c);
+    let backend_d = Arc::new(TestBackend::new());
+    backend_d.set_pending_artifact_recovery(Some(PendingArtifactState::LiveRetainedCapture));
+    let service_d = open_service(&dir2, backend_d);
+    let report = expect_recovery(expect_ok(service_d.handle_request(request(
+        "rlv-recover",
+        &sb2,
+        OperationBody::Recover,
+    ))));
+    assert!(matches!(
+        report.pending,
+        PendingRecoveryOutcome::Retryable { ref operation_id, .. }
+            if operation_id.as_str() == "rlv-pending"
+    ));
+    let status = expect_status(expect_ok(service_d.handle_request(request(
+        "rlv-status",
+        &sb2,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Stopped);
+    let pending = status.pending.expect("retryable pending");
+    assert_eq!(pending.state, PendingState::Uncertain);
+    let cache = read_state_cache(&dir2.join("state"));
+    assert_eq!(cache["pending"]["capture_retained"], serde_json::json!(true));
+    assert_eq!(cache["pending"]["vm_paused"], serde_json::json!(true));
+    assert_eq!(cache["pending"]["vm_resumed"], serde_json::json!(false));
+    assert_eq!(cache["pending"]["guest_released"], serde_json::json!(false));
 }

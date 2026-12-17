@@ -10,6 +10,7 @@ V=/mnt/vfs
 exec 3< /dev/ttyS0
 echo FC1_GUEST_READY
 counter=0
+drain_reject_go=0
 while true; do
   line=""
   if ! IFS= read -r line <&3; then
@@ -39,22 +40,42 @@ while true; do
         echo "READ_ACK $path <missing>"
       fi
       ;;
+    DRAIN_REJECT_GO)
+      drain_reject_go="$2"
+      echo "DRAIN_REJECT_GO_ACK $drain_reject_go"
+      ;;
     DRAIN)
       seq="$2"
       sync
       counter=$((counter+1))
       echo "RBDRAIN_SYNCED seq=$seq n=$counter"
-      goline=""
-      if IFS= read -r -t 30 goline <&3; then
-        set -- $goline
-        if [ "${1:-}" = "GO" ] && [ "${2:-}" = "$seq" ]; then
-          echo "GO_ACK seq=$seq lin=${4:-}"
+      while true; do
+        goline=""
+        if IFS= read -r -t 30 goline <&3; then
+          set -- $goline
+          if [ "${1:-}" = "GO" ] && [ "${2:-}" = "$seq" ]; then
+            if [ "${drain_reject_go:-0}" -gt 0 ]; then
+              drain_reject_go=$((drain_reject_go - 1))
+              echo "GO_BAD seq=$seq line=$goline"
+              continue
+            fi
+            echo "GO_ACK seq=$seq lin=${4:-}"
+            break
+          else
+            echo "GO_BAD seq=$seq line=$goline"
+            break
+          fi
         else
-          echo "GO_BAD seq=$seq line=$goline"
+          echo "RBDRAIN_WATCHDOG fired=1 seq=$seq"
+          break
         fi
-      else
-        echo "RBDRAIN_WATCHDOG fired=1 seq=$seq"
-      fi
+      done
+      ;;
+    PARK)
+      seq="$2"
+      echo "ATVERB $seq checkpoint {\"seq\": $seq, \"verb\": \"checkpoint\", \"label\": \"park$seq\"}"
+      goline=""
+      IFS= read -r goline <&3 || true
       ;;
     RAM_SET)
       ram_name="$2"; shift 2; ram_value="$*"

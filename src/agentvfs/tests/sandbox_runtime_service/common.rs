@@ -15,10 +15,10 @@ use agentvfs::sandbox_runtime::sandbox_runtime_service::{
 };
 use agentvfs::sandbox_runtime::{
     parse_v1_config_value, CasTruth, CheckpointRef, CheckpointTimings, DirtyMode, FetchState,
-    LifecycleReceipt, OperationBody, OperationId, PendingCheckpointRecord, PendingManifestShape,
-    PendingState, PublishedCheckpoint, Receipt, RecoveryTimings, ResumeToken, RootProofPhase,
-    RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxId,
-    StoreConsistent, SwapProofFailure, RUNTIME_PROTOCOL_VERSION,
+    LifecycleReceipt, OperationBody, OperationId, PendingArtifactState, PendingCheckpointRecord,
+    PendingManifestShape, PendingState, PublishedCheckpoint, Receipt, RecoveryTimings, ResumeToken,
+    RootProofPhase, RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle,
+    SandboxId, StoreConsistent, SwapProofFailure, RUNTIME_PROTOCOL_VERSION,
 };
 use agentvfs::sandbox_runtime_process::{process_identity, ProcessRecord};
 use serde_json::json;
@@ -394,6 +394,7 @@ struct TestBackendState {
     land_injection: Option<LandInjection>,
     restore_failure: Option<RuntimeError>,
     live_after_observer_gate: Option<BlockGate>,
+    pending_artifact_override: Option<PendingArtifactState>,
 }
 
 pub struct TestBackend {
@@ -424,6 +425,7 @@ impl TestBackend {
                 land_injection: None,
                 restore_failure: None,
                 live_after_observer_gate: None,
+                pending_artifact_override: None,
             }),
         }
     }
@@ -500,6 +502,10 @@ impl TestBackend {
         let gate = BlockGate::default();
         lock(&self.state).live_after_observer_gate = Some(gate.clone());
         gate
+    }
+
+    pub fn set_pending_artifact_recovery(&self, state: Option<PendingArtifactState>) {
+        lock(&self.state).pending_artifact_override = state;
     }
 
     fn key(call: &BackendCall<'_>) -> (String, u64) {
@@ -759,6 +765,9 @@ impl SandboxBackend for TestBackend {
                 resumed_at_ns: if vm_paused { None } else { Some(1) },
                 blocked_subsequent_boundaries: blocked,
                 capture_retained,
+                quiesce: None,
+                vm_resumed: !vm_paused,
+                guest_released: !vm_paused,
                 detail: None,
             }
         };
@@ -895,6 +904,8 @@ impl SandboxBackend for TestBackend {
                 record.state = PendingState::Landed;
                 record.capture_retained = false;
                 record.vm_paused = false;
+                record.vm_resumed = true;
+                record.guest_released = true;
                 observer.pending_updated(&record)?;
                 return Err(RuntimeError::PublishConflict {
                     expected_old: pending.expected_old,
@@ -906,6 +917,8 @@ impl SandboxBackend for TestBackend {
                 record.state = PendingState::Lost;
                 record.capture_retained = false;
                 record.vm_paused = false;
+                record.vm_resumed = true;
+                record.guest_released = true;
                 record.detail = Some("injected land failure".into());
                 observer.pending_updated(&record)?;
                 return Err(RuntimeError::LandFailed {
@@ -918,6 +931,8 @@ impl SandboxBackend for TestBackend {
         record.state = PendingState::Landed;
         record.capture_retained = false;
         record.vm_paused = false;
+        record.vm_resumed = true;
+        record.guest_released = true;
         record.resumed_at_ns = record.resumed_at_ns.or(Some(1));
         observer.pending_updated(&record)?;
         let compat = test_live_compat(call.config);
@@ -1016,15 +1031,29 @@ impl SandboxBackend for TestBackend {
         })
     }
 
-    fn recover(&self, call: &BackendCall<'_>) -> Result<BackendRecoverOutcome, RuntimeError> {
+    fn recover(
+        &self,
+        call: &BackendCall<'_>,
+        pending: Option<&PendingCheckpointRecord>,
+    ) -> Result<BackendRecoverOutcome, RuntimeError> {
         self.enter(CallKind::Recover, call, None)?;
         let key = Self::key(call);
         let state = lock(&self.state);
         let processes = state.processes.clone();
+        let pending_artifact = pending.map(|record| {
+            if let Some(override_state) = state.pending_artifact_override {
+                return override_state;
+            }
+            match record.state {
+                PendingState::Lost | PendingState::Invalidated => PendingArtifactState::Lost,
+                _ => PendingArtifactState::MissingArtifact,
+            }
+        });
         if let Some(cas) = &state.cas_override {
             return Ok(BackendRecoverOutcome {
                 cas: cas.clone(),
                 processes,
+                pending_artifact,
             });
         }
         Ok(BackendRecoverOutcome {
@@ -1035,6 +1064,7 @@ impl SandboxBackend for TestBackend {
                 durable_manifests: Vec::new(),
             },
             processes,
+            pending_artifact,
         })
     }
 }

@@ -69,9 +69,10 @@ use crate::sandbox_runtime::sandbox_runtime_service::{
 use crate::sandbox_runtime::{
     CaptureMode, CapturedArtifactRef, CasTruth, CheckpointRef, CheckpointTimings, CleanupContext,
     CleanupPolicy, DerivedSockets, DirtyMode, FcProcessIdentity, FetchState,
-    PendingCheckpointRecord, PendingManifestShape, PendingState, PrefaultMode,
-    PublishedCheckpoint, RecoveryTimings, ResumeToken, RuntimeConfigV1, RuntimeError,
-    StoreConsistent, DEFAULT_FLATTEN_EVERY, MAX_PARENT_CHAIN_DEPTH, MAX_UNIX_SOCKET_PATH_BYTES,
+    PendingArtifactState, PendingCheckpointRecord, PendingManifestShape, PendingQuiesce,
+    PendingQuiesceKind, PendingState, PrefaultMode, PublishedCheckpoint, RecoveryTimings,
+    ResumeToken, RuntimeConfigV1, RuntimeError, StoreConsistent, DEFAULT_FLATTEN_EVERY,
+    MAX_PARENT_CHAIN_DEPTH, MAX_UNIX_SOCKET_PATH_BYTES,
 };
 use crate::sandbox_runtime_capture::{
     apply_prefault_outcome, capture_diff_live, capture_root_live, fetch_guest_dirty_log,
@@ -1421,6 +1422,35 @@ fn pending_expectation(record: &PendingCheckpointRecord) -> ManifestExpectation 
     }
 }
 
+/// Classify a pending capture from backend truth (store manifest + closure
+/// validation), never from cached metadata alone. Missing manifests are
+/// `MissingArtifact`; present-but-invalid or pending-marked lost artifacts are
+/// `Lost`.
+fn classify_pending_recovery_artifact(record: &PendingCheckpointRecord) -> PendingArtifactState {
+    if matches!(
+        record.state,
+        PendingState::Lost | PendingState::Invalidated
+    ) {
+        return PendingArtifactState::Lost;
+    }
+    if record.artifact_ref().validate().is_err() {
+        return PendingArtifactState::Lost;
+    }
+    let expectation = pending_expectation(record);
+    if validate_landed_manifest(&record.store, &expectation).is_ok() {
+        return PendingArtifactState::ValidatedLandedManifest;
+    }
+    let manifest_present = MemStore::open(&record.store)
+        .ok()
+        .and_then(|store| manifest_head(&store, &record.manifest).ok())
+        .is_some();
+    if manifest_present {
+        PendingArtifactState::Lost
+    } else {
+        PendingArtifactState::MissingArtifact
+    }
+}
+
 fn manifest_depth_from_store(
     store_root: &Path,
     manifest: &Hash,
@@ -1563,6 +1593,14 @@ impl GuestLogReader {
     }
 
     fn poll_lines(&mut self) -> Result<Vec<String>, RuntimeError> {
+        Ok(self
+            .poll_lines_with_offsets()?
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect())
+    }
+
+    fn poll_lines_with_offsets(&mut self) -> Result<Vec<(String, u64)>, RuntimeError> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1588,12 +1626,17 @@ impl GuestLogReader {
         self.pending.extend_from_slice(&bytes);
         let mut lines = Vec::new();
         while let Some(position) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let line_end_offset =
+                self.offset - self.pending.len() as u64 + position as u64 + 1;
             let mut line: Vec<u8> = self.pending.drain(..=position).collect();
             line.pop();
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            lines.push(String::from_utf8_lossy(&line).trim().to_string());
+            lines.push((
+                String::from_utf8_lossy(&line).trim().to_string(),
+                line_end_offset,
+            ));
         }
         Ok(lines)
     }
@@ -1608,6 +1651,14 @@ fn line_matches_marker_seq(line: &str, marker: &str, seq: u64) -> bool {
     tokens.any(|token| token == want)
 }
 
+fn line_matches_watchdog_seq(line: &str, seq: u64) -> bool {
+    if !line.contains(RBDRAIN_WATCHDOG_MARKER) {
+        return false;
+    }
+    let want = format!("seq={seq}");
+    line.split_whitespace().any(|token| token == want)
+}
+
 fn parse_atverb_checkpoint_line(line: &str) -> Option<u64> {
     let mut tokens = line.split_whitespace();
     if tokens.next() != Some("ATVERB") {
@@ -1620,17 +1671,96 @@ fn parse_atverb_checkpoint_line(line: &str) -> Option<u64> {
     Some(seq)
 }
 
-/// Detect the replay-driver's parked checkpoint boundary: the driver prints
-/// `ATVERB <seq> checkpoint {...}` and blocks for `GO`, so the guest is
-/// already quiescent and must not be drained or released by Runtime.
-fn detect_parked_checkpoint(guest_log: &Path) -> Option<u64> {
-    let tail = read_log_tail(guest_log, 16_384);
-    let line = tail
-        .lines()
+/// Whether the guest produced any output (ignoring host Firecracker/kernel
+/// logger lines that share the serial log file) after `offset`.
+fn guest_output_after_offset(guest_log: &Path, offset: u64) -> Option<String> {
+    let Ok(bytes) = fs::read(guest_log) else {
+        return Some("guest log unreadable".into());
+    };
+    if (bytes.len() as u64) < offset {
+        return Some("guest log truncated".into());
+    }
+    let tail = &bytes[offset as usize..];
+    let text = String::from_utf8_lossy(tail);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("[agentvfs-fc-") || trimmed.starts_with("[ ") || trimmed.starts_with('[') {
+            continue;
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Detect a fresh, unconsumed parked checkpoint boundary from guest output
+/// read since the last guest-log cursor. A historical ATVERB already
+/// consumed/released by a previous transaction is never reused; only an
+/// unconsumed boundary claimed by the same operation on the same VM (a
+/// same-op retry) may be reused while the guest has not produced output
+/// beyond that boundary and the VM identity is unchanged.
+fn detect_fresh_parked_boundary(
+    runtime: &mut SandboxRuntime,
+    op_id: &crate::sandbox_runtime::OperationId,
+) -> Result<Option<GuestQuiesce>, RuntimeError> {
+    let Some(fc_handle) = runtime.firecracker else {
+        return Err(invalid("firecracker process is not running"));
+    };
+    let identity = fc_handle.identity;
+    if let Some(boundary) = runtime.parked_boundary.as_ref() {
+        let guest_moved = guest_output_after_offset(
+            &runtime.guest_reader.path,
+            boundary.log_end_offset,
+        )
+        .is_some();
+        if !boundary.consumed
+            && !boundary.released
+            && !guest_moved
+            && boundary.operation_id == *op_id
+            && boundary.vm_pid == identity.pid
+            && boundary.vm_start_ticks == identity.start_time_ticks
+        {
+            return Ok(Some(GuestQuiesce::ParkedGo {
+                seq: boundary.seq,
+            }));
+        }
+    }
+    let lines = runtime.guest_reader.poll_lines_with_offsets()?;
+    let last = lines
+        .iter()
         .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    parse_atverb_checkpoint_line(line)
+        .find(|(line, _)| !line.trim().is_empty());
+    let mut fresh = None;
+    if let Some((line, end_offset)) = last {
+        if let Some(seq) = parse_atverb_checkpoint_line(line) {
+            let previously_used = runtime.consumed_parked_seqs.contains(&seq)
+                || runtime.parked_boundary.as_ref().is_some_and(|boundary| {
+                    boundary.seq == seq
+                        && (boundary.consumed
+                            || boundary.released
+                            || boundary.log_end_offset == *end_offset)
+                });
+            if !previously_used {
+                fresh = Some((seq, *end_offset));
+            }
+        }
+    }
+    runtime.parked_boundary = None;
+    if let Some((seq, log_end_offset)) = fresh {
+        runtime.parked_boundary = Some(ParkedBoundary {
+            seq,
+            log_end_offset,
+            vm_pid: identity.pid,
+            vm_start_ticks: identity.start_time_ticks,
+            operation_id: op_id.clone(),
+            consumed: false,
+            released: false,
+        });
+        return Ok(Some(GuestQuiesce::ParkedGo { seq }));
+    }
+    Ok(None)
 }
 
 fn file_contains_bytes(path: &Path, needle: &[u8]) -> bool {
@@ -1657,6 +1787,13 @@ impl RetainedLiveCapture {
         match self {
             RetainedLiveCapture::Root(capture) => capture.mark_resumed(resumed_at_ns),
             RetainedLiveCapture::Diff(capture) => capture.mark_vm_resumed(resumed_at_ns),
+        }
+    }
+
+    fn is_resumed(&self) -> bool {
+        match self {
+            RetainedLiveCapture::Root(capture) => capture.is_resumed(),
+            RetainedLiveCapture::Diff(capture) => capture.vm_resumed_at_ns().is_some(),
         }
     }
 
@@ -1731,6 +1868,17 @@ impl RetainedLiveCapture {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParkedBoundary {
+    seq: u64,
+    log_end_offset: u64,
+    vm_pid: u32,
+    vm_start_ticks: u64,
+    operation_id: crate::sandbox_runtime::OperationId,
+    consumed: bool,
+    released: bool,
+}
+
 struct SandboxRuntime {
     supervisor: ProcessSupervisor,
     nydusd: Option<ProcessHandle>,
@@ -1745,6 +1893,8 @@ struct SandboxRuntime {
     retained_capture: Option<RetainedLiveCapture>,
     serve_sockets: Option<(PathBuf, PathBuf)>,
     memory_base: Option<CheckpointMemoryBase>,
+    parked_boundary: Option<ParkedBoundary>,
+    consumed_parked_seqs: BTreeSet<u64>,
 }
 
 impl SandboxRuntime {
@@ -1763,6 +1913,18 @@ impl SandboxRuntime {
             retained_capture: None,
             serve_sockets: None,
             memory_base: None,
+            parked_boundary: None,
+            consumed_parked_seqs: BTreeSet::new(),
+        }
+    }
+
+    fn mark_parked_boundary_used(&mut self, seq: u64) {
+        self.consumed_parked_seqs.insert(seq);
+        if let Some(boundary) = self.parked_boundary.as_mut() {
+            if boundary.seq == seq {
+                boundary.consumed = true;
+                boundary.released = true;
+            }
         }
     }
 
@@ -1859,7 +2021,7 @@ impl SandboxRuntime {
             self.ensure_firecracker_alive()?;
             let lines = self.guest_reader.poll_lines()?;
             for line in lines {
-                if line.contains(RBDRAIN_WATCHDOG_MARKER) {
+                if line_matches_watchdog_seq(&line, seq) {
                     return Err(RuntimeError::GuestQuiesceFailed {
                         detail: format!(
                             "guest drain watchdog fired inside the ack->GO window for seq {seq}: {line}"
@@ -2094,6 +2256,7 @@ fn kill_live_runtime_processes(
 ) -> Option<RuntimeError> {
     let mut cleanup_error: Option<RuntimeError> = None;
     runtime.vm_paused = false;
+    runtime.parked_boundary = None;
     if let Some(mut capture) = runtime.retained_capture.take() {
         capture.discard_before_land(Some(config.timeouts.quiesce_ms.min(2_000)));
     }
@@ -2737,11 +2900,11 @@ fn fc_identity_of(handle: &ProcessHandle) -> FcProcessIdentity {
 fn quiesce_guest_before_checkpoint(
     runtime: &mut SandboxRuntime,
     config: &RuntimeConfigV1,
-    media: &SandboxMediaPaths,
+    op_id: &crate::sandbox_runtime::OperationId,
 ) -> Result<GuestQuiesce, RuntimeError> {
     runtime.ensure_firecracker_alive()?;
-    if let Some(seq) = detect_parked_checkpoint(&media.guest_log) {
-        return Ok(GuestQuiesce::ParkedGo { seq });
+    if let Some(quiesce) = detect_fresh_parked_boundary(runtime, op_id)? {
+        return Ok(quiesce);
     }
     let timeout_ms = config.timeouts.quiesce_ms;
     let seq = CHECKPOINT_QUIESCE_SEQ;
@@ -2751,15 +2914,12 @@ fn quiesce_guest_before_checkpoint(
         runtime.ensure_firecracker_alive()?;
         let lines = runtime.guest_reader.poll_lines()?;
         for line in lines {
-            if line.contains(RBDRAIN_WATCHDOG_MARKER) {
+            if line_matches_watchdog_seq(&line, seq) {
                 return Err(RuntimeError::GuestQuiesceFailed {
                     detail: format!(
                         "guest drain watchdog fired before checkpoint quiesce ack: {line}"
                     ),
                 });
-            }
-            if let Some(atverb_seq) = parse_atverb_checkpoint_line(&line) {
-                return Ok(GuestQuiesce::ParkedGo { seq: atverb_seq });
             }
             if line_matches_marker_seq(&line, GUEST_GO_BAD_MARKER, seq) {
                 return Err(RuntimeError::GuestQuiesceFailed {
@@ -2782,6 +2942,31 @@ fn quiesce_guest_before_checkpoint(
     }
 }
 
+fn guest_quiesce_to_pending(quiesce: GuestQuiesce) -> PendingQuiesce {
+    let (kind, seq) = match quiesce {
+        GuestQuiesce::Drain { seq } => (PendingQuiesceKind::Drain, seq),
+        GuestQuiesce::ParkedGo { seq } => (PendingQuiesceKind::ParkedGo, seq),
+    };
+    PendingQuiesce { kind, seq }
+}
+
+fn pending_quiesce_to_guest(quiesce: PendingQuiesce) -> GuestQuiesce {
+    match quiesce.kind {
+        PendingQuiesceKind::Drain => GuestQuiesce::Drain { seq: quiesce.seq },
+        PendingQuiesceKind::ParkedGo => GuestQuiesce::ParkedGo { seq: quiesce.seq },
+    }
+}
+
+fn resolve_record_quiesce(
+    record: &PendingCheckpointRecord,
+    config: &RuntimeConfigV1,
+) -> Result<Option<GuestQuiesce>, RuntimeError> {
+    if let Some(quiesce) = record.quiesce {
+        return Ok(Some(pending_quiesce_to_guest(quiesce)));
+    }
+    read_quiesce_sidecar(config, &record.manifest)
+}
+
 fn release_guest_after_resume(
     runtime: &mut SandboxRuntime,
     config: &RuntimeConfigV1,
@@ -2791,6 +2976,158 @@ fn release_guest_after_resume(
     if let Some(GuestQuiesce::Drain { seq }) = quiesce {
         let token = format!("GO {seq} - lin:{lineage}");
         runtime.release_guest_go(seq, &token, config.timeouts.quiesce_ms)?;
+    }
+    Ok(())
+}
+
+fn checked_resume_with_record(
+    runtime: &mut SandboxRuntime,
+    config: &RuntimeConfigV1,
+    paths: &SandboxPaths,
+    record: &mut PendingCheckpointRecord,
+    observer: &mut dyn LiveTransactionObserver,
+    progress: &mut LiveTxProgress,
+    phase: &str,
+) -> Result<(), RuntimeError> {
+    let resume_timeout = config.timeouts.quiesce_ms.clamp(100, 5_000);
+    fc_call_empty(
+        &paths.firecracker_api_socket,
+        "PATCH",
+        "/vm",
+        Some(&json!({"state": "Resumed"})),
+        resume_timeout,
+        phase,
+    )?;
+    runtime.vm_paused = false;
+    record.vm_resumed = true;
+    record.vm_paused = true;
+    record.guest_released = false;
+    let mut capture_marked = false;
+    if let Some(capture) = progress.capture.as_mut() {
+        if !capture.is_resumed() {
+            let resumed_at = monotonic_now_ns();
+            capture
+                .mark_resumed(resumed_at)
+                .map_err(|error| error.to_runtime_error())?;
+            record.resumed_at_ns = Some(resumed_at);
+            capture_marked = true;
+        }
+    }
+    if !capture_marked {
+        if let Some(capture) = runtime.retained_capture.as_mut() {
+            if !capture.is_resumed() {
+                let resumed_at = monotonic_now_ns();
+                capture
+                    .mark_resumed(resumed_at)
+                    .map_err(|error| error.to_runtime_error())?;
+                record.resumed_at_ns = Some(resumed_at);
+            }
+        }
+    }
+    persist_pending_record(observer, progress, record)?;
+    Ok(())
+}
+
+fn complete_guest_release(
+    runtime: &mut SandboxRuntime,
+    config: &RuntimeConfigV1,
+    quiesce: Option<GuestQuiesce>,
+    record: &mut PendingCheckpointRecord,
+    observer: &mut dyn LiveTransactionObserver,
+    progress: &mut LiveTxProgress,
+) -> Result<(), RuntimeError> {
+    let lineage = format!(
+        "inplace{}",
+        quiesce
+            .map(GuestQuiesce::seq)
+            .or(record.quiesce.map(|quiesce| quiesce.seq))
+            .unwrap_or(0)
+    );
+    release_guest_after_resume(runtime, config, quiesce, &lineage)?;
+    record.vm_resumed = true;
+    record.guest_released = true;
+    record.vm_paused = false;
+    persist_pending_record(observer, progress, record)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fail_land_release_fence(
+    runtime: &mut SandboxRuntime,
+    config: &RuntimeConfigV1,
+    paths: &SandboxPaths,
+    media: &SandboxMediaPaths,
+    record: &mut PendingCheckpointRecord,
+    observer: &mut dyn LiveTransactionObserver,
+    progress: &mut LiveTxProgress,
+    error: RuntimeError,
+) -> Result<(), RuntimeError> {
+    record.vm_paused = true;
+    record.vm_resumed = !runtime.vm_paused;
+    record.guest_released = false;
+    record.detail = Some(format!("land release fence failed: {error}"));
+    let _ = persist_pending_record(observer, progress, record);
+    observer.resume_fence(false);
+    abort_live_generation(runtime, config, paths, media);
+    Err(error)
+}
+
+fn fence_land_release(
+    runtime: &mut SandboxRuntime,
+    config: &RuntimeConfigV1,
+    paths: &SandboxPaths,
+    media: &SandboxMediaPaths,
+    record: &mut PendingCheckpointRecord,
+    observer: &mut dyn LiveTransactionObserver,
+    progress: &mut LiveTxProgress,
+) -> Result<(), RuntimeError> {
+    let quiesce = resolve_record_quiesce(record, config)?;
+    let capture_unresumed = runtime
+        .retained_capture
+        .as_ref()
+        .is_some_and(|capture| !capture.is_resumed());
+    let needs_release = record.vm_paused
+        || runtime.vm_paused
+        || !record.vm_resumed
+        || !record.guest_released
+        || capture_unresumed;
+    if !needs_release {
+        return Ok(());
+    }
+    if quiesce.is_none() && (record.vm_paused || !record.guest_released) {
+        return fail_land_release_fence(
+            runtime,
+            config,
+            paths,
+            media,
+            record,
+            observer,
+            progress,
+            RuntimeError::GuestQuiesceFailed {
+                detail: "pending record lacks quiesce kind/seq for the land release fence"
+                    .into(),
+            },
+        );
+    }
+    if let Err(error) = checked_resume_with_record(
+        runtime,
+        config,
+        paths,
+        record,
+        observer,
+        progress,
+        "firecracker-resume-fence",
+    ) {
+        return fail_land_release_fence(
+            runtime, config, paths, media, record, observer, progress, error,
+        );
+    }
+    if let Err(error) =
+        complete_guest_release(runtime, config, quiesce, record, observer, progress)
+    {
+        return fail_land_release_fence(
+            runtime, config, paths, media, record, observer, progress, error,
+        );
     }
     Ok(())
 }
@@ -2856,7 +3193,7 @@ fn pending_record_from_meta(
     config: &RuntimeConfigV1,
     dirty_fetch: FetchState,
     dirty_parent: Option<Hash>,
-    vm_paused: bool,
+    quiesce: GuestQuiesce,
 ) -> PendingCheckpointRecord {
     PendingCheckpointRecord {
         operation_id: operation_id.clone(),
@@ -2873,10 +3210,13 @@ fn pending_record_from_meta(
         dirty_parent,
         dirty_fetch,
         state: PendingState::Captured,
-        vm_paused,
+        vm_paused: true,
         resumed_at_ns: None,
         blocked_subsequent_boundaries: false,
         capture_retained: true,
+        quiesce: Some(guest_quiesce_to_pending(quiesce)),
+        vm_resumed: false,
+        guest_released: false,
         detail: None,
     }
 }
@@ -3000,7 +3340,7 @@ fn run_live_checkpoint(
     let mut progress = LiveTxProgress::new();
 
     let quiesce_started = Instant::now();
-    let quiesce = match quiesce_guest_before_checkpoint(runtime, config, &media) {
+    let quiesce = match quiesce_guest_before_checkpoint(runtime, config, call.op_id) {
         Ok(quiesce) => quiesce,
         Err(error) => {
             abort_live_generation(runtime, config, paths, &media);
@@ -3094,7 +3434,7 @@ fn run_live_checkpoint(
                 config,
                 FetchState::NotIssued,
                 None,
-                true,
+                quiesce,
             );
             persist_pending_record(observer, &mut progress, &record)?;
             progress.capture = Some(RetainedLiveCapture::Root(Box::new(verified)));
@@ -3147,33 +3487,26 @@ fn run_live_checkpoint(
                             .expect("capture set")
                             .resume_gate_retained_capture_after_dirty_failure()
                             .map_err(|error| error.to_runtime_error())?;
-                        if fc_call_empty(
-                            &fc_api,
-                            "PATCH",
-                            "/vm",
-                            Some(&json!({"state": "Resumed"})),
-                            operation_timeout,
+                        if checked_resume_with_record(
+                            runtime,
+                            config,
+                            paths,
+                            &mut updated,
+                            observer,
+                            &mut progress,
                             "firecracker-resume-retained",
                         )
                         .is_ok()
                         {
-                            let resumed_at = monotonic_now_ns();
-                            runtime.vm_paused = false;
-                            progress
-                                .capture
-                                .as_mut()
-                                .expect("capture set")
-                                .mark_resumed(resumed_at)
-                                .map_err(|error| error.to_runtime_error())?;
-                            updated.vm_paused = false;
-                            updated.resumed_at_ns = Some(resumed_at);
-                            persist_pending_record(observer, &mut progress, &updated)?;
+                            complete_guest_release(
+                                runtime,
+                                config,
+                                Some(quiesce),
+                                &mut updated,
+                                observer,
+                                &mut progress,
+                            )?;
                             progress.vm_resumed = true;
-                            let lineage = format!(
-                                "inplace{}",
-                                quiesce.seq()
-                            );
-                            release_guest_after_resume(runtime, config, Some(quiesce), &lineage)?;
                         }
                         return Err(mapped);
                     }
@@ -3303,7 +3636,7 @@ fn run_live_checkpoint(
                 config,
                 dirty_fetch,
                 Some(base.manifest),
-                true,
+                quiesce,
             );
             persist_pending_record(observer, &mut progress, &record)?;
             progress.capture = Some(RetainedLiveCapture::Diff(Box::new(capture)));
@@ -3318,28 +3651,24 @@ fn run_live_checkpoint(
             .resume_gate()
             .map_err(|error| error.to_runtime_error())?;
         let resume_started = Instant::now();
-        fc_call_empty(
-            &fc_api,
-            "PATCH",
-            "/vm",
-            Some(&json!({"state": "Resumed"})),
-            operation_timeout,
+        let mut record = progress.pending.clone().expect("pending set");
+        checked_resume_with_record(
+            runtime,
+            config,
+            paths,
+            &mut record,
+            observer,
+            &mut progress,
             "firecracker-resume",
         )?;
-        let resumed_at = monotonic_now_ns();
-        runtime.vm_paused = false;
-        progress
-            .capture
-            .as_mut()
-            .expect("capture set")
-            .mark_resumed(resumed_at)
-            .map_err(|error| error.to_runtime_error())?;
-        let mut record = progress.pending.clone().expect("pending set");
-        record.vm_paused = false;
-        record.resumed_at_ns = Some(resumed_at);
-        persist_pending_record(observer, &mut progress, &record)?;
-        let lineage = format!("inplace{}", quiesce.seq());
-        release_guest_after_resume(runtime, config, Some(quiesce), &lineage)?;
+        complete_guest_release(
+            runtime,
+            config,
+            Some(quiesce),
+            &mut record,
+            observer,
+            &mut progress,
+        )?;
         timings.resume_us = elapsed_us(resume_started);
         progress.vm_resumed = true;
 
@@ -3428,6 +3757,9 @@ fn run_live_checkpoint(
 
     match result {
         Ok(outcome) => {
+            if let Some(GuestQuiesce::ParkedGo { seq }) = progress.quiesce {
+                runtime.mark_parked_boundary_used(seq);
+            }
             runtime.memory_base = Some(CheckpointMemoryBase {
                 manifest: outcome.manifest,
                 depth: outcome.manifest_depth,
@@ -3466,7 +3798,13 @@ fn run_land_pending(
     let land_timeout = config.timeouts.land_ms;
     let artifact = pending.artifact_ref();
     let expectation = pending_expectation(pending);
+    let media = sandbox_media_paths(config);
     let mut record = pending.clone();
+    if record.quiesce.is_none() {
+        if let Some(quiesce) = read_quiesce_sidecar(config, &record.manifest)? {
+            record.quiesce = Some(guest_quiesce_to_pending(quiesce));
+        }
+    }
     let mut progress = LiveTxProgress::new();
     progress.dirty_fetch = pending.dirty_fetch;
     progress.pending = Some(pending.clone());
@@ -3480,11 +3818,19 @@ fn run_land_pending(
         let manifest_already_valid = matches!(record.state, PendingState::Uncertain)
             && validate_landed_manifest(&record.store, &expectation).is_ok();
         if manifest_already_valid {
+            fence_land_release(
+                runtime,
+                config,
+                paths,
+                &media,
+                &mut record,
+                observer,
+                &mut progress,
+            )?;
             runtime.retained_capture.take();
             record.state = PendingState::Landed;
             record.capture_retained = false;
             record.detail = None;
-            record.vm_paused = false;
             persist_pending_record(observer, &mut progress, &record)?;
         } else if runtime.retained_capture.is_some() {
             if runtime
@@ -3499,26 +3845,23 @@ fn run_land_pending(
                         .into(),
                 });
             }
-            if record.vm_paused {
-                fc_call_empty(
-                    &paths.firecracker_api_socket,
-                    "PATCH",
-                    "/vm",
-                    Some(&json!({"state": "Resumed"})),
-                    operation_timeout,
-                    "firecracker-resume-fence",
-                )?;
-                let resumed_at = monotonic_now_ns();
-                runtime.vm_paused = false;
-                runtime
-                    .retained_capture
-                    .as_mut()
-                    .expect("capture retained")
-                    .mark_resumed(resumed_at)
-                    .map_err(|error| error.to_runtime_error())?;
-                record.vm_paused = false;
-                record.resumed_at_ns = Some(resumed_at);
-                persist_pending_record(observer, &mut progress, &record)?;
+            fence_land_release(
+                runtime,
+                config,
+                paths,
+                &media,
+                &mut record,
+                observer,
+                &mut progress,
+            )?;
+            if runtime
+                .retained_capture
+                .as_ref()
+                .is_some_and(|capture| !capture.is_resumed())
+            {
+                return Err(invalid(
+                    "retained capture is not marked resumed after the land release fence",
+                ));
             }
             let land_started = Instant::now();
             let landed = runtime
@@ -3554,21 +3897,30 @@ fn run_land_pending(
         } else {
             match validate_landed_manifest(&record.store, &expectation) {
                 Ok(_) => {
+                    fence_land_release(
+                        runtime,
+                        config,
+                        paths,
+                        &media,
+                        &mut record,
+                        observer,
+                        &mut progress,
+                    )?;
                     record.state = PendingState::Landed;
                     record.capture_retained = false;
                     record.detail = None;
-                    record.vm_paused = false;
                     persist_pending_record(observer, &mut progress, &record)?;
                 }
                 Err(_) => {
                     record.state = PendingState::Lost;
                     record.capture_retained = false;
-                    record.vm_paused = false;
                     record.detail = Some(
                         "pending capture artifact is not landed in the store and no retained capture exists"
                             .into(),
                     );
                     let _ = persist_pending_record(observer, &mut progress, &record);
+                    observer.resume_fence(false);
+                    abort_live_generation(runtime, config, paths, &media);
                     return Err(RuntimeError::LandFailed {
                         store_consistent: StoreConsistent,
                     });
@@ -3581,17 +3933,26 @@ fn run_land_pending(
             record.capture_retained = false;
             record.detail = Some(error.to_string());
             let _ = persist_pending_record(observer, &mut progress, &record);
+            observer.resume_fence(false);
+            abort_live_generation(runtime, config, paths, &media);
             return Err(error.to_runtime_error());
         }
+        fence_land_release(
+            runtime,
+            config,
+            paths,
+            &media,
+            &mut record,
+            observer,
+            &mut progress,
+        )?;
         record.capture_retained = false;
-        record.vm_paused = false;
         persist_pending_record(observer, &mut progress, &record)?;
     } else {
         return Err(RuntimeError::InvalidRequest {
             reason: "pending capture artifact is invalidated, lost, or missing; stop and restore the last published checkpoint or start a new swap-safe root".into(),
         });
     }
-
     let publish_started = Instant::now();
     let compat = runtime_compat_for_config(config)?;
     let prepared = PreparedRuntimeFs {
@@ -3632,6 +3993,11 @@ fn run_land_pending(
             checkpoint.commit == published.commit
                 && checkpoint.manifest == Some(record.manifest)
         });
+    if let Some(quiesce) = record.quiesce {
+        if quiesce.kind == PendingQuiesceKind::ParkedGo {
+            runtime.mark_parked_boundary_used(quiesce.seq);
+        }
+    }
     runtime.memory_base = Some(CheckpointMemoryBase {
         manifest: record.manifest,
         depth: record.manifest_depth,
@@ -3683,14 +4049,12 @@ fn run_land_pending_runtime_less(
                 Ok(_) => {
                     record.state = PendingState::Landed;
                     record.capture_retained = false;
-                    record.vm_paused = false;
                     record.detail = None;
                     persist_pending_record(observer, &mut progress, &record)?;
                 }
                 Err(_) => {
                     record.state = PendingState::Lost;
                     record.capture_retained = false;
-                    record.vm_paused = false;
                     record.detail = Some(
                         "pending capture artifact is not landed in the store and no retained capture exists"
                             .into(),
@@ -3706,8 +4070,7 @@ fn run_land_pending_runtime_less(
             if validate_landed_manifest(&record.store, &expectation).is_err() {
                 record.state = PendingState::Lost;
                 record.capture_retained = false;
-                record.vm_paused = false;
-                record.detail = Some(
+                    record.detail = Some(
                     "landed pending manifest failed validation after restart".into(),
                 );
                 let _ = persist_pending_record(observer, &mut progress, &record);
@@ -3716,7 +4079,6 @@ fn run_land_pending_runtime_less(
                 });
             }
             record.capture_retained = false;
-            record.vm_paused = false;
             persist_pending_record(observer, &mut progress, &record)?;
         }
         PendingState::Invalidated | PendingState::Lost => {
@@ -5505,17 +5867,58 @@ impl SandboxBackend for FirecrackerBackend {
         Ok(BackendStopOutcome { processes: records })
     }
 
-    fn recover(&self, call: &BackendCall<'_>) -> Result<BackendRecoverOutcome, RuntimeError> {
+    fn recover(
+        &self,
+        call: &BackendCall<'_>,
+        pending: Option<&PendingCheckpointRecord>,
+    ) -> Result<BackendRecoverOutcome, RuntimeError> {
         let config = call.config;
         validate_backend_config(config)?;
         let paths = call.paths;
         let media = sandbox_media_paths(config);
         let kill_grace_ms = config.kill_escalation.kill_grace_ms;
+
+        // A live runtime whose retained capture matches the pending artifact
+        // is recoverable without teardown: preserve the generation (and the
+        // persisted VM/guest release state) for a same-id Land retry.
+        if let (Some(pending_record), Some(runtime_arc)) =
+            (pending, self.runtime(call.handle))
+        {
+            let live_retained = {
+                let mut runtime = lock_unpoisoned(&runtime_arc);
+                let matches = matches!(
+                    pending_record.state,
+                    PendingState::Captured | PendingState::Uncertain
+                ) && runtime.retained_capture.as_ref().is_some_and(|capture| {
+                    capture.artifact_ref() == pending_record.artifact_ref()
+                });
+                if matches {
+                    let (running, processes) = runtime.process_records(paths)?;
+                    if running {
+                        Some(processes)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(processes) = live_retained {
+                let cas = read_cas_truth(&config.store, &config.branch)?;
+                return Ok(BackendRecoverOutcome {
+                    cas,
+                    processes,
+                    pending_artifact: Some(PendingArtifactState::LiveRetainedCapture),
+                });
+            }
+        }
+
         let mut in_memory_records: Vec<ProcessRecord> = Vec::new();
         if let Some(runtime_arc) = self.remove_runtime(call.handle) {
             let mut runtime = lock_unpoisoned(&runtime_arc);
             runtime.fifo.take();
             runtime.vm_paused = false;
+            runtime.parked_boundary = None;
             runtime.retained_capture.take();
             let mut nydusd_record = None;
             let mut fc_record = None;
@@ -5567,9 +5970,13 @@ impl SandboxBackend for FirecrackerBackend {
         } else {
             persisted.iter().map(stopped_from_record).collect()
         };
-        Ok(BackendRecoverOutcome { cas, processes })
+        let pending_artifact = pending.map(classify_pending_recovery_artifact);
+        Ok(BackendRecoverOutcome {
+            cas,
+            processes,
+            pending_artifact,
+        })
     }
-
     fn checkpoint_live(
         &self,
         call: &LiveCheckpointCall<'_>,
@@ -6036,4 +6443,610 @@ mod tests {
             }
         }
     }
+
+    fn helper_temp_dir(name: &str) -> PathBuf {
+        let counter = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "avt-{name}-{}-{counter}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create helper dir");
+        dir
+    }
+
+    fn helper_live_config(dir: &Path, quiesce_ms: u64) -> RuntimeConfigV1 {
+        crate::sandbox_runtime::parse_v1_config_value(json!({
+            "sandbox_dir": dir.join("sb"),
+            "store": dir.join("store"),
+            "branch": "main",
+            "bootstrap": dir.join("boot.rafs"),
+            "nydusd": {"binary": "/bin/sh"},
+            "vmm": "firecracker",
+            "mem": {
+                "capture": "live_deferred",
+                "land": "deferred",
+                "dirty": "union",
+                "prefault": "required",
+                "root_guard": "swap_clean",
+                "sparse": true,
+                "flatten_every": 16
+            },
+            "socket_dir": dir.join("s"),
+            "timeouts": {
+                "ready_ms": 1000,
+                "quiesce_ms": quiesce_ms,
+                "land_ms": 1000,
+                "operation_ms": 1000
+            },
+            "kill_escalation": {
+                "term_grace_ms": 100,
+                "kill_grace_ms": 300
+            }
+        }))
+        .expect("helper config valid")
+    }
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        updates: Vec<PendingCheckpointRecord>,
+        dirty_fetch: Option<FetchState>,
+        resume_fence: Option<bool>,
+    }
+
+    impl LiveTransactionObserver for RecordingObserver {
+        fn pending_updated(
+            &mut self,
+            record: &PendingCheckpointRecord,
+        ) -> Result<(), RuntimeError> {
+            self.updates.push(record.clone());
+            Ok(())
+        }
+
+        fn pending_cleared(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+
+        fn dirty_fetch_updated(&mut self, state: FetchState) {
+            self.dirty_fetch = Some(state);
+        }
+
+        fn resume_fence(&mut self, resumed: bool) {
+            self.resume_fence = Some(resumed);
+        }
+    }
+
+    struct PATCHStub {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+        fail_resume: Arc<std::sync::atomic::AtomicU32>,
+        path: PathBuf,
+    }
+
+    impl PATCHStub {
+        fn start(path: &Path, events: Arc<Mutex<Vec<String>>>) -> Self {
+            let _ = fs::remove_file(path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create stub socket parent");
+            }
+            let listener = UnixListener::bind(path).expect("bind stub fc socket");
+            listener.set_nonblocking(true).expect("stub nonblocking");
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let fail_resume = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let thread_fail = Arc::clone(&fail_resume);
+            let thread = thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut raw = Vec::new();
+                            let mut buffer = [0u8; 4096];
+                            let header_end = loop {
+                                match stream.read(&mut buffer) {
+                                    Ok(0) => break None,
+                                    Ok(read) => {
+                                        raw.extend_from_slice(&buffer[..read]);
+                                        if let Some(position) =
+                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            break Some(position);
+                                        }
+                                    }
+                                    Err(error)
+                                        if error.kind() == io::ErrorKind::Interrupted =>
+                                    {
+                                        continue
+                                    }
+                                    Err(_) => break None,
+                                }
+                            };
+                            let Some(header_end) = header_end else { continue };
+                            let head =
+                                String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                            let mut content_length = 0usize;
+                            for line in head.lines().skip(1) {
+                                if let Some((name, value)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            while raw.len() < header_end + 4 + content_length {
+                                match stream.read(&mut buffer) {
+                                    Ok(0) => break,
+                                    Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                                    Err(_) => break,
+                                }
+                            }
+                            let body =
+                                String::from_utf8_lossy(&raw[header_end + 4..]).into_owned();
+                            let request_line =
+                                head.lines().next().unwrap_or("").to_string();
+                            if request_line.starts_with("PATCH /vm")
+                                && body.contains("\"Paused\"")
+                            {
+                                events.lock().unwrap().push("PATCH Paused".into());
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            } else if request_line.starts_with("PATCH /vm")
+                                && body.contains("\"Resumed\"")
+                            {
+                                let events_for_resume = events.lock().unwrap().len();
+                                let _ = events_for_resume;
+                                let failure = thread_fail.load(Ordering::SeqCst) > 0;
+                                if failure {
+                                    thread_fail.fetch_sub(1, Ordering::SeqCst);
+                                    events.lock().unwrap().push("PATCH Resumed fail".into());
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                } else {
+                                    events.lock().unwrap().push("PATCH Resumed".into());
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                }
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+                fail_resume,
+                path: path.to_path_buf(),
+            }
+        }
+    }
+
+    impl Drop for PATCHStub {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    struct GuestFifoThread {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl GuestFifoThread {
+        fn start(
+            fifo: &Path,
+            guest_log: &Path,
+            events: Arc<Mutex<Vec<String>>>,
+            ack: bool,
+        ) -> Self {
+            let fifo_path = fifo.to_path_buf();
+            let guest_log = guest_log.to_path_buf();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = thread::spawn(move || {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo_path)
+                    .expect("open helper fifo read");
+                let mut pending = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match file.read(&mut chunk) {
+                        Ok(0) => std::thread::sleep(Duration::from_millis(5)),
+                        Ok(read) => {
+                            pending.extend_from_slice(&chunk[..read]);
+                            while let Some(position) =
+                                pending.iter().position(|&byte| byte == b'\n')
+                            {
+                                let line: Vec<u8> = pending.drain(..=position).collect();
+                                let text = String::from_utf8_lossy(&line[..line.len() - 1])
+                                    .trim()
+                                    .to_string();
+                                let Some(seq) = text
+                                    .strip_prefix("GO ")
+                                    .and_then(|rest| rest.split_whitespace().next())
+                                    .and_then(|seq| seq.parse::<u64>().ok())
+                                else {
+                                    continue;
+                                };
+                                events.lock().unwrap().push(format!("GO {seq}"));
+                                if ack {
+                                    let mut log = OpenOptions::new()
+                                        .append(true)
+                                        .open(&guest_log)
+                                        .expect("append guest ack");
+                                    writeln!(log, "GO_ACK seq={seq} lin=test")
+                                        .expect("write guest ack");
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for GuestFifoThread {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn helper_runtime(
+        dir: &Path,
+        config: &RuntimeConfigV1,
+    ) -> (SandboxRuntime, SandboxPaths, SandboxMediaPaths) {
+        let media = sandbox_media_paths(config);
+        fs::create_dir_all(&config.sandbox_dir).expect("create helper sandbox dir");
+        fs::create_dir_all(&config.socket_dir).expect("create helper socket dir");
+        fs::create_dir_all(dir.join("state")).expect("create helper state dir");
+        fs::write(&media.guest_log, b"FC1_GUEST_READY\n").expect("write helper guest log");
+        ensure_fifo(&media.fifo).expect("create helper fifo");
+        let mut runtime = SandboxRuntime::new(media.guest_log.clone());
+        runtime.guest_reader = GuestLogReader::new(media.guest_log.clone());
+        runtime.guest_reader.skip_to_end();
+        let spec = ProcessSpec::new("/bin/sleep")
+            .arg("30")
+            .stdin(StdioSpec::Null)
+            .stdout(StdioSpec::Null)
+            .stderr(StdioSpec::Null);
+        let handle = runtime.supervisor.spawn(&spec).expect("spawn helper vmm");
+        runtime.firecracker = Some(handle);
+        runtime.started = true;
+        runtime.fifo = Some(open_fifo_nonblocking(&media.fifo).expect("open helper fifo"));
+        let paths = derive_sandbox_paths(config, &dir.join("state")).expect("derive paths");
+        (runtime, paths, media)
+    }
+
+    fn helper_pending_record(
+        config: &RuntimeConfigV1,
+        quiesce: GuestQuiesce,
+        state: PendingState,
+        vm_paused: bool,
+        vm_resumed: bool,
+        guest_released: bool,
+    ) -> PendingCheckpointRecord {
+        PendingCheckpointRecord {
+            operation_id: crate::sandbox_runtime::OperationId::new("op-helper").unwrap(),
+            is_root: true,
+            tree: hash(0x10),
+            expected_old: Some(hash(0x01)),
+            manifest: hash(0x22),
+            manifest_depth: 0,
+            shape: PendingManifestShape::RootDense,
+            mem_size: 4096,
+            tail_hash: hash(0x33),
+            vmstate: config.sandbox_dir.join("vmstate-helper.bin"),
+            store: config.store.clone(),
+            dirty_parent: None,
+            dirty_fetch: FetchState::Issued,
+            state,
+            vm_paused,
+            resumed_at_ns: None,
+            blocked_subsequent_boundaries: false,
+            capture_retained: false,
+            quiesce: Some(guest_quiesce_to_pending(quiesce)),
+            vm_resumed,
+            guest_released,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn fence_land_release_drain_orders_resume_before_go_and_ack() {
+        let dir = helper_temp_dir("fence-drain");
+        let config = helper_live_config(&dir, 400);
+        let (mut runtime, paths, media) = helper_runtime(&dir, &config);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stub = PATCHStub::start(&paths.firecracker_api_socket, Arc::clone(&events));
+        let _guest = GuestFifoThread::start(&media.fifo, &media.guest_log, Arc::clone(&events), true);
+        runtime.vm_paused = true;
+        let mut record = helper_pending_record(
+            &config,
+            GuestQuiesce::Drain { seq: 700_000_001 },
+            PendingState::Uncertain,
+            true,
+            false,
+            false,
+        );
+        let mut observer = RecordingObserver::default();
+        let mut progress = LiveTxProgress::new();
+        progress.pending = Some(record.clone());
+        fence_land_release(
+            &mut runtime,
+            &config,
+            &paths,
+            &media,
+            &mut record,
+            &mut observer,
+            &mut progress,
+        )
+        .expect("fence succeeds");
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec!["PATCH Resumed".to_string(), "GO 700000001".to_string()]
+        );
+        assert!(!record.vm_paused);
+        assert!(record.vm_resumed);
+        assert!(record.guest_released);
+        assert!(!runtime.vm_paused);
+        assert_eq!(observer.updates.len(), 2);
+        assert_eq!(observer.updates[0].vm_paused, true);
+        assert_eq!(observer.updates[0].vm_resumed, true);
+        assert_eq!(observer.updates[0].guest_released, false);
+        assert_eq!(observer.updates[1].vm_paused, false);
+        assert_eq!(observer.updates[1].guest_released, true);
+        drop(stub);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fence_land_release_parked_go_resumes_without_go_and_skips_released() {
+        let dir = helper_temp_dir("fence-parked");
+        let config = helper_live_config(&dir, 400);
+        let (mut runtime, paths, media) = helper_runtime(&dir, &config);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _stub = PATCHStub::start(&paths.firecracker_api_socket, Arc::clone(&events));
+        let _guest = GuestFifoThread::start(&media.fifo, &media.guest_log, Arc::clone(&events), true);
+        runtime.vm_paused = true;
+        let mut record = helper_pending_record(
+            &config,
+            GuestQuiesce::ParkedGo { seq: 41 },
+            PendingState::Uncertain,
+            true,
+            false,
+            false,
+        );
+        let mut observer = RecordingObserver::default();
+        let mut progress = LiveTxProgress::new();
+        progress.pending = Some(record.clone());
+        fence_land_release(
+            &mut runtime,
+            &config,
+            &paths,
+            &media,
+            &mut record,
+            &mut observer,
+            &mut progress,
+        )
+        .expect("parked fence succeeds");
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec!["PATCH Resumed".to_string()]
+        );
+        assert!(!record.vm_paused);
+        assert!(record.vm_resumed);
+        assert!(record.guest_released);
+        // Already released records skip the fence entirely.
+        events.lock().unwrap().clear();
+        let before_updates = observer.updates.len();
+        fence_land_release(
+            &mut runtime,
+            &config,
+            &paths,
+            &media,
+            &mut record,
+            &mut observer,
+            &mut progress,
+        )
+        .expect("released fence skips");
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(observer.updates.len(), before_updates);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fence_land_release_failures_tear_down_and_keep_flags_conservative() {
+        // Resume HTTP failure.
+        let dir = helper_temp_dir("fence-resume-fail");
+        let config = helper_live_config(&dir, 200);
+        let (mut runtime, paths, media) = helper_runtime(&dir, &config);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stub = PATCHStub::start(&paths.firecracker_api_socket, Arc::clone(&events));
+        stub.fail_resume.store(1, Ordering::SeqCst);
+        let _guest = GuestFifoThread::start(&media.fifo, &media.guest_log, Arc::clone(&events), true);
+        runtime.vm_paused = true;
+        let mut record = helper_pending_record(
+            &config,
+            GuestQuiesce::Drain { seq: 700_000_001 },
+            PendingState::Captured,
+            true,
+            false,
+            false,
+        );
+        let mut observer = RecordingObserver::default();
+        let mut progress = LiveTxProgress::new();
+        progress.pending = Some(record.clone());
+        let error = fence_land_release(
+            &mut runtime,
+            &config,
+            &paths,
+            &media,
+            &mut record,
+            &mut observer,
+            &mut progress,
+        )
+        .expect_err("resume failure must fail fence");
+        assert!(matches!(error, RuntimeError::InvalidRequest { .. }), "{error:?}");
+        assert!(record.vm_paused);
+        assert!(!record.vm_resumed);
+        assert!(!record.guest_released);
+        assert_eq!(observer.resume_fence, Some(false));
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec!["PATCH Resumed fail".to_string()]
+        );
+        assert!(runtime.firecracker.is_none() || runtime.nydusd.is_none());
+        drop(stub);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Resume succeeds but GO never acknowledges: tear down, keep guest
+        // unreleased and vm_paused conservative.
+        let dir = helper_temp_dir("fence-go-fail");
+        let config = helper_live_config(&dir, 150);
+        let (mut runtime, paths, media) = helper_runtime(&dir, &config);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stub = PATCHStub::start(&paths.firecracker_api_socket, Arc::clone(&events));
+        let _guest = GuestFifoThread::start(&media.fifo, &media.guest_log, Arc::clone(&events), false);
+        runtime.vm_paused = true;
+        let mut record = helper_pending_record(
+            &config,
+            GuestQuiesce::Drain { seq: 700_000_001 },
+            PendingState::Uncertain,
+            true,
+            false,
+            false,
+        );
+        let mut observer = RecordingObserver::default();
+        let mut progress = LiveTxProgress::new();
+        progress.pending = Some(record.clone());
+        let error = fence_land_release(
+            &mut runtime,
+            &config,
+            &paths,
+            &media,
+            &mut record,
+            &mut observer,
+            &mut progress,
+        )
+        .expect_err("GO failure must fail fence");
+        assert!(matches!(error, RuntimeError::GuestQuiesceFailed { .. }), "{error:?}");
+        assert!(record.vm_paused);
+        assert!(record.vm_resumed);
+        assert!(!record.guest_released);
+        assert_eq!(observer.resume_fence, Some(false));
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec!["PATCH Resumed".to_string(), "GO 700000001".to_string()]
+        );
+        drop(stub);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parked_boundary_detection_is_fresh_consumed_and_vm_bound() {
+        let dir = helper_temp_dir("parked-detect");
+        let config = helper_live_config(&dir, 200);
+        let (mut runtime, _paths, media) = helper_runtime(&dir, &config);
+        let op_a = crate::sandbox_runtime::OperationId::new("op-a").unwrap();
+        let op_b = crate::sandbox_runtime::OperationId::new("op-b").unwrap();
+        let append = |text: &str| {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&media.guest_log)
+                .unwrap();
+            write!(file, "{text}\n").unwrap();
+        };
+        append("PARK 41");
+        append("ATVERB 41 checkpoint {\"seq\": 41, \"verb\": \"checkpoint\"}");
+        let detected = detect_fresh_parked_boundary(&mut runtime, &op_a)
+            .unwrap()
+            .expect("fresh ATVERB detected");
+        assert_eq!(detected, GuestQuiesce::ParkedGo { seq: 41 });
+        let boundary = runtime.parked_boundary.clone().expect("boundary claimed");
+        assert_eq!(boundary.seq, 41);
+        assert_eq!(boundary.log_end_offset, fs::metadata(&media.guest_log).unwrap().len());
+        assert_eq!(boundary.operation_id, op_a);
+        // Host Firecracker logger lines share guest.log but are not guest
+        // output, so a same-operation retry may still reuse the boundary.
+        append("2026-12-17T00:00:00Z [agentvfs-fc-test:main] host log");
+        assert_eq!(
+            detect_fresh_parked_boundary(&mut runtime, &op_a).unwrap(),
+            Some(GuestQuiesce::ParkedGo { seq: 41 })
+        );
+        // A consumed/released boundary is never reused even with no new output
+        // and even for the same operation id.
+        runtime.mark_parked_boundary_used(41);
+        assert_eq!(detect_fresh_parked_boundary(&mut runtime, &op_a).unwrap(), None);
+        assert_eq!(detect_fresh_parked_boundary(&mut runtime, &op_b).unwrap(), None);
+        // New non-ATVERB output does not turn anything historical into parked.
+        append("STEP {\"idx\": 1}");
+        assert_eq!(detect_fresh_parked_boundary(&mut runtime, &op_b).unwrap(), None);
+        // Even a re-printed/reused consumed sequence at a new offset is rejected.
+        append("ATVERB 41 checkpoint {\"seq\": 41, \"verb\": \"checkpoint\"}");
+        assert_eq!(detect_fresh_parked_boundary(&mut runtime, &op_b).unwrap(), None);
+        // A fresh ATVERB at a new offset is accepted, then a different
+        // operation may not reinterpret that still-claimed boundary.
+        append("ATVERB 42 checkpoint {\"seq\": 42, \"verb\": \"checkpoint\"}");
+        assert_eq!(
+            detect_fresh_parked_boundary(&mut runtime, &op_b).unwrap(),
+            Some(GuestQuiesce::ParkedGo { seq: 42 })
+        );
+        assert_eq!(detect_fresh_parked_boundary(&mut runtime, &op_a).unwrap(), None);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_artifact_classifier_uses_store_truth() {
+        let dir = helper_temp_dir("recover-classify");
+        let config = helper_live_config(&dir, 200);
+        let mut record = helper_pending_record(
+            &config,
+            GuestQuiesce::Drain { seq: 700_000_001 },
+            PendingState::Captured,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            classify_pending_recovery_artifact(&record),
+            PendingArtifactState::MissingArtifact
+        );
+        record.state = PendingState::Lost;
+        assert_eq!(
+            classify_pending_recovery_artifact(&record),
+            PendingArtifactState::Lost
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

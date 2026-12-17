@@ -1241,7 +1241,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         last_published: None,
         committed_checkpoints: &[],
     };
-    let outcome = backend.recover(&call).expect("recover orphans");
+    let outcome = backend.recover(&call, None).expect("recover orphans");
     assert_eq!(outcome.cas.branch, "main");
     assert!(outcome.cas.head.is_none());
     assert!(outcome.cas.published.is_empty());
@@ -1290,7 +1290,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         committed_checkpoints: &[],
     };
     let error = backend
-        .recover(&reused_call)
+        .recover(&reused_call, None)
         .expect_err("reused identity must fail cleanup");
     assert!(
         matches!(error, RuntimeError::InvalidRequest { ref reason } if reason.contains("reused")),
@@ -1325,14 +1325,14 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
     };
     let backend = FirecrackerBackend::new();
     let error = backend
-        .recover(&call)
+        .recover(&call, None)
         .expect_err("writer lock must block recover");
     assert!(
         matches!(error, RuntimeError::WriterLeaseHeld { .. }),
         "expected WriterLeaseHeld, got {error:?}"
     );
     drop(writer);
-    let outcome = backend.recover(&call).expect("recover after lock release");
+    let outcome = backend.recover(&call, None).expect("recover after lock release");
     assert!(outcome.cas.head.is_none());
     assert!(outcome.cas.published.is_empty());
 
@@ -1425,7 +1425,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         committed_checkpoints: &[],
     };
     let backend = FirecrackerBackend::new();
-    let outcome = backend.recover(&call).expect("recover cas truth");
+    let outcome = backend.recover(&call, None).expect("recover cas truth");
     assert_eq!(outcome.cas.branch, "main");
     assert_eq!(outcome.cas.head, Some(commits[1]));
     assert_eq!(outcome.cas.published.len(), 2);

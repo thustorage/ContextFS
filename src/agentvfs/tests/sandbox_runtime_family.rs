@@ -111,6 +111,37 @@ fn handle(id: &str, generation: u64) -> SandboxHandle {
     }
 }
 
+fn relative_path_between(base: &Path, target: &Path) -> PathBuf {
+    let base_components: Vec<_> = base.components().collect();
+    let target_components: Vec<_> = target.components().collect();
+    let mut common = 0usize;
+    while common < base_components.len()
+        && common < target_components.len()
+        && base_components[common] == target_components[common]
+    {
+        common += 1;
+    }
+    let mut relative = PathBuf::new();
+    for component in &base_components[common..] {
+        if matches!(component, std::path::Component::Normal(_)) {
+            relative.push("..");
+        }
+    }
+    for component in &target_components[common..] {
+        relative.push(component.as_os_str());
+    }
+    relative
+}
+
+fn assert_absolute_store_rejected(error: RuntimeError) {
+    assert!(
+        matches!(&error, RuntimeError::InvalidRequest { .. }),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("must be absolute"), "{text}");
+}
+
 fn pair_for(dir: &TestDir, child: usize) -> ChildSocketPair {
     let child_dir = dir.join(&format!("c{child}"));
     ChildSocketPair {
@@ -1175,6 +1206,117 @@ fn plan_bounds_children_handles_generations_and_socket_collisions() {
     )
     .unwrap_err();
     assert!(matches!(err, RuntimeError::InvalidRequest { .. }));
+}
+
+#[test]
+fn relative_store_paths_are_rejected_at_validation_plan_spec_and_spawn() {
+    let _guard = serial_guard();
+    let baseline = snapshot_fds();
+    let fixture = store_fixture("relative-store");
+    let checkpoint = validate_landed_fork_checkpoint(&fixture.store, &fixture.root_checkpoint)
+        .expect("validate absolute root checkpoint");
+    let pairs = make_pairs(&fixture.dir, 1);
+    let children = vec![handle("sb-rel-child", 1)];
+    let parent = handle("sb-parent", 1);
+    let committed = vec![fixture.root_checkpoint.clone()];
+
+    // A relative store that resolves to the valid fixture store from the
+    // Runtime's cwd: it must still be rejected at the validation boundary.
+    let runtime_cwd = std::env::current_dir().expect("current dir");
+    let relative_store = relative_path_between(&runtime_cwd, &fixture.store);
+    assert!(!relative_store.is_absolute());
+    assert_eq!(
+        runtime_cwd
+            .join(&relative_store)
+            .canonicalize()
+            .expect("relative path resolves"),
+        fixture.store.canonicalize().expect("store canonicalizes")
+    );
+    let err = validate_landed_fork_checkpoint(&relative_store, &fixture.root_checkpoint)
+        .expect_err("relative store must be rejected before store access");
+    assert_absolute_store_rejected(err);
+
+    let relative_request = ForkFamilyRequest {
+        op_id: &op_id(),
+        parent: &parent,
+        store: &relative_store,
+        parent_store: None,
+        state: SandboxState::Running,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: None,
+        committed_checkpoints: &committed,
+        boundaries_blocked: false,
+        busy: false,
+        checkpoint: &checkpoint,
+        children: &children,
+        child_socket_pairs: &pairs,
+    };
+    let err = plan_fork_family(&relative_request).expect_err("relative store must not plan");
+    assert_absolute_store_rejected(err);
+
+    let relative_parent = relative_path_between(&runtime_cwd, fixture.dir.path());
+    assert!(!relative_parent.is_absolute());
+    let relative_parent_request = ForkFamilyRequest {
+        store: &fixture.store,
+        parent_store: Some(&relative_parent),
+        ..relative_request
+    };
+    let err = plan_fork_family(&relative_parent_request)
+        .expect_err("relative parent_store must not plan");
+    assert_absolute_store_rejected(err);
+
+    // A plan carrying a relative store/parent_store is rejected by validate,
+    // spec generation (even with a different serve current_dir) and spawn
+    // before any log/process/socket/store access.
+    let different_cwd = fixture.dir.join("different-serve-cwd");
+    fs::create_dir_all(&different_cwd).expect("create different serve cwd");
+    // A decoy store under the different cwd is the wrong store a relative
+    // argument would target if it were not rejected.
+    let decoy_store = different_cwd.join("decoy-store");
+    fs::create_dir_all(&decoy_store).expect("create decoy store dir");
+    fs::write(decoy_store.join("version"), b"2\n").expect("write decoy version");
+    let log = fixture.dir.join("serve-relative.log");
+    let bin = memsnap_binary();
+
+    let mut plan = plan_for(&fixture, &checkpoint, &children, &pairs, None).expect("plan");
+    plan.store = relative_store.clone();
+    assert_absolute_store_rejected(plan.validate().expect_err("relative plan store"));
+    let err = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(
+        &plan,
+        &bin,
+        &log,
+        Some(&different_cwd),
+    )
+    .expect_err("spec must reject relative store with different cwd");
+    assert_absolute_store_rejected(err);
+    let err = MemsnapFamilyServe::spawn(
+        &plan,
+        serve_config(&bin, &log).with_working_dir(&different_cwd),
+    )
+    .expect_err("spawn must reject relative store with different cwd");
+    assert_absolute_store_rejected(err);
+    assert!(!log.exists(), "rejected spawn must not create a serve log");
+    assert_paths_absent(&plan.socket_paths());
+
+    plan.store = fixture.store.clone();
+    plan.parent_store = Some(relative_parent.clone());
+    assert_absolute_store_rejected(plan.validate().expect_err("relative plan parent_store"));
+    let err = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(
+        &plan,
+        &bin,
+        &log,
+        Some(&different_cwd),
+    )
+    .expect_err("spec must reject relative parent_store with different cwd");
+    assert_absolute_store_rejected(err);
+    let err = MemsnapFamilyServe::spawn(
+        &plan,
+        serve_config(&bin, &log).with_working_dir(&different_cwd),
+    )
+    .expect_err("spawn must reject relative parent_store with different cwd");
+    assert_absolute_store_rejected(err);
+    assert!(!log.exists(), "rejected spawn must not create a serve log");
+    assert_no_fd_leaks(&baseline);
 }
 
 #[test]

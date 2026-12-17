@@ -108,6 +108,16 @@ fn check_store_path(path: &Path, label: &str) -> Result<(), RuntimeError> {
     if bytes.contains(&0) {
         return Err(invalid(format!("{label} must not contain NUL")));
     }
+    // RuntimeConfigV1 requires absolute store/parent_store paths. A relative
+    // path would be resolved against the Runtime process cwd during
+    // validation and against the serve's current_dir after spawn, which may
+    // differ: reject it at every boundary instead of silently retargeting.
+    if !path.is_absolute() {
+        return Err(invalid(format!(
+            "{label} must be absolute (matching RuntimeConfigV1 store paths): {}",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -612,7 +622,9 @@ impl<'a> ForkFamilyRequest<'a> {
 /// consumes to build child configs/processes and the family serve. `store` is
 /// the primary memory store; `parent_store` is an optional parent layer path
 /// forwarded to the serve as `--parent-store` (layered reads are owned by
-/// M36; single-store behavior is unchanged when absent).
+/// M36; single-store behavior is unchanged when absent). Both paths must be
+/// absolute, matching `RuntimeConfigV1`, so validation and serve execution
+/// (which may use a different `current_dir`) always name the same store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ForkFamilyPlan {
     pub op_id: OperationId,
@@ -1107,9 +1119,12 @@ impl FamilyServeConfig {
 /// using the existing repeated `--sock`/`--backend-sock` CLI protocol. Pair
 /// order is exactly the plan child order: for each child i, `--sock front_i
 /// --backend-sock backend_i`; the manifest hash is the validated checkpoint
-/// manifest (also pinned by `plan.identity.manifest`). The child environment
-/// drops `AGENTVFS_MEMSERVE_SOCK` and any inherited serial-serve opt-out so
-/// the family coordinator always runs threaded.
+/// manifest (also pinned by `plan.identity.manifest`). The plan's `store`
+/// and optional `parent_store` are validated absolute paths, so the
+/// generated arguments resolve to the same directories regardless of the
+/// serve `current_dir`. The child environment drops `AGENTVFS_MEMSERVE_SOCK`
+/// and any inherited serial-serve opt-out so the family coordinator always
+/// runs threaded.
 pub fn memsnap_family_serve_spec(
     plan: &ForkFamilyPlan,
     memsnap_binary: &Path,

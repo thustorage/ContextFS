@@ -535,6 +535,46 @@ fn spawn_raw_firecracker(
     command.spawn().expect("spawn raw firecracker")
 }
 
+fn find_live_descendant(pgid: u32) -> Option<ProcessIdentity> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == pgid {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        if fields.len() < 20 {
+            continue;
+        }
+        let state = fields[0].chars().next().unwrap_or('X');
+        let Ok(pgrp) = fields[2].parse::<u32>() else {
+            continue;
+        };
+        let Ok(start_time_ticks) = fields[19].parse::<u64>() else {
+            continue;
+        };
+        if pgrp == pgid && !matches!(state, 'Z' | 'X' | 'x') && start_time_ticks > 0 {
+            return Some(ProcessIdentity {
+                pid,
+                start_time_ticks,
+            });
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1704,4 +1744,355 @@ fn fault_cold_spawn_timeout_cleans_up_without_pool_slot() {
         }),
     );
     assert_no_leaks(&area, baseline_fds, &root_dir, "fault");
+}
+
+
+#[test]
+fn helper_crash_close_driver() {
+    let Ok(spec_path) = std::env::var("AGENTVFS_POOL3_CRASH_DRIVER") else {
+        return;
+    };
+    let spec: Value =
+        serde_json::from_slice(&fs::read(&spec_path).expect("read driver spec"))
+            .expect("parse driver spec");
+    let config: WarmPoolConfig =
+        serde_json::from_value(spec["config"].clone()).expect("driver config");
+    let shape: WarmPoolShape =
+        serde_json::from_value(spec["shape"].clone()).expect("driver shape");
+    let pool = FcWarmPool::open(config).expect("driver open pool");
+    let report = pool.replenish(&shape, 2).expect("driver replenish");
+    assert_eq!(report.spawned, 2);
+    let status = pool.status();
+    let slots: Vec<Value> = status
+        .slots
+        .iter()
+        .map(|slot| {
+            json!({
+                "slot_id": slot.slot_id,
+                "pid": slot.identity.pid,
+                "start_time_ticks": slot.identity.start_time_ticks,
+                "api_socket": slot.api_socket,
+                "slot_dir": slot.slot_dir,
+            })
+        })
+        .collect();
+    let ready_path = std::env::var("AGENTVFS_POOL3_CRASH_READY").expect("ready path");
+    fs::write(
+        &ready_path,
+        serde_json::to_vec(&json!({ "slots": slots })).expect("serialize ready"),
+    )
+    .expect("write ready");
+    // The parent SIGKILLs this process while close is in the TERM grace
+    // window (the slot wrapper ignores SIGTERM, so both FCs remain live).
+    let _ = pool.close();
+}
+
+#[test]
+fn real_crash_in_close_keeps_records_until_cleanup() {
+    let _guard = serial_guard();
+    let mut area = TestArea::new("real-crash-close");
+    let Some(env) = real_env(&mut area) else {
+        return;
+    };
+    let baseline_fds = fd_count();
+    let wrapper = area.dir.join("fc-crash-close.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nid=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--id\" ]; then id=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$id\" in\n  *-2) trap '' TERM ;;\nesac\nexec '{}' \"$@\"\n",
+            env.firecracker.display()
+        ),
+    )
+    .expect("write crash-close wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    let shape = shape_for_binary(
+        &wrapper,
+        &area.kernel(),
+        1,
+        128,
+        "console=ttyS0 reboot=k panic=1 pci=off",
+    );
+    let pool_id = "pool3crash";
+    let config = WarmPoolConfig::new(pool_id, area.dir.join("pool"), area.socket_dir.clone(), 2)
+        .with_timeouts(15_000, 10, 10_000, 5_000);
+    let root_dir = config.root_dir.clone();
+    let spec_path = area.dir.join("driver.json");
+    fs::write(
+        &spec_path,
+        serde_json::to_vec(&json!({ "config": config, "shape": shape }))
+            .expect("serialize driver spec"),
+    )
+    .expect("write driver spec");
+    let ready_path = area.dir.join("driver-ready.json");
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut driver = Command::new(exe)
+        .arg("--exact")
+        .arg("helper_crash_close_driver")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env("AGENTVFS_POOL3_CRASH_DRIVER", &spec_path)
+        .env("AGENTVFS_POOL3_CRASH_READY", &ready_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn crash-close driver");
+    assert!(
+        wait_until(Duration::from_secs(20), || ready_path.is_file()),
+        "crash-close driver never became ready"
+    );
+    let ready: Value =
+        serde_json::from_slice(&fs::read(&ready_path).expect("read driver ready")).expect("parse ready");
+    let slots = ready["slots"].as_array().expect("ready slots").clone();
+    assert_eq!(slots.len(), 2);
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        driver.try_wait().expect("driver try_wait").is_none(),
+        "driver should still be blocked in close TERM grace"
+    );
+    let state = state_snapshot(&root_dir);
+    let recorded = state_processes(&state);
+    assert_eq!(
+        recorded.len(),
+        1,
+        "close must persist exactly the not-yet-cleaned slot record: {state}"
+    );
+    assert_eq!(recorded[0]["key"], "slot-2");
+    let slot1 = &slots[0];
+    let slot2 = &slots[1];
+    assert_eq!(slot1["slot_id"], 1);
+    assert_eq!(slot2["slot_id"], 2);
+    let identity1 = ProcessIdentity {
+        pid: slot1["pid"].as_u64().unwrap() as u32,
+        start_time_ticks: slot1["start_time_ticks"].as_u64().unwrap(),
+    };
+    let identity2 = ProcessIdentity {
+        pid: slot2["pid"].as_u64().unwrap() as u32,
+        start_time_ticks: slot2["start_time_ticks"].as_u64().unwrap(),
+    };
+    assert_eq!(recorded[0]["identity"]["pid"], identity2.pid);
+    assert_eq!(
+        recorded[0]["identity"]["start_time_ticks"],
+        identity2.start_time_ticks
+    );
+    assert!(
+        !matches!(
+            observe_process(&identity1).expect("observe cleaned slot 1"),
+            ProcessObservation::Running { .. }
+        ),
+        "slot 1 must already be dead before its record was removed"
+    );
+    assert!(!Path::new(slot1["api_socket"].as_str().unwrap()).exists());
+    assert!(!Path::new(slot1["slot_dir"].as_str().unwrap()).exists());
+    assert!(
+        matches!(
+            observe_process(&identity2).expect("observe crash-window slot 2"),
+            ProcessObservation::Running { .. }
+        ),
+        "slot 2 must still be live in the crash window"
+    );
+    assert!(socket_live(Path::new(slot2["api_socket"].as_str().unwrap())));
+    driver.kill().expect("SIGKILL crash-close driver");
+    let status = driver.wait().expect("wait crash-close driver");
+    assert!(!status.success());
+
+    let recovered = FcWarmPool::open(config.clone()).expect("open recovers crash-in-close");
+    let recovery = recovered.initial_recovery().clone();
+    assert_eq!(recovery.records_recovered, 1);
+    assert_eq!(recovery.live_orphans_killed, 1, "recovery report {recovery:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            !matches!(
+                observe_process(&identity2).expect("observe recovered slot"),
+                ProcessObservation::Running { .. }
+            )
+        }),
+        "orphan {identity2:?} still running after recovery"
+    );
+    assert!(!Path::new(slot2["api_socket"].as_str().unwrap()).exists());
+    assert!(!Path::new(slot2["slot_dir"].as_str().unwrap()).exists());
+    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
+    recovered.close().expect("close recovered pool");
+    drop(recovered);
+    assert!(wait_until(Duration::from_secs(5), || {
+        processes_mentioning(&root_dir).is_empty()
+            && processes_mentioning(&area.socket_dir).is_empty()
+    }));
+    area.write_evidence(
+        "evidence.json",
+        &json!({
+            "crash_in_close_records_persisted": true,
+            "recovery": recovery,
+        }),
+    );
+    assert_no_leaks(&area, baseline_fds, &root_dir, pool_id);
+}
+
+#[test]
+fn fault_orphan_group_descendants_cleaned_identity_safe() {
+    let _guard = serial_guard();
+    let mut area = TestArea::new("fault-orphan-descendants");
+    let baseline_fds = fd_count();
+    let pool_id = "pool3grp";
+    let root_dir = area.dir.join("pool");
+    fs::create_dir_all(&root_dir).expect("create pool root");
+    let socket_dir = area.socket_dir.clone();
+    let script = area.dir.join("leader-with-descendant.sh");
+    fs::write(&script, "#!/bin/sh\ntrap '' TERM\nsleep 300 &\nwait $!\n")
+        .expect("write descendant leader script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod leader script");
+    let mut command = Command::new(&script);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.process_group(0);
+    let mut leader_child = command.spawn().expect("spawn leader with descendant");
+    let leader_pid = leader_child.id();
+    let leader_identity = process_identity(leader_pid).expect("leader identity");
+    let mut descendant = None;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            descendant = find_live_descendant(leader_pid);
+            descendant.is_some()
+        }),
+        "leader never spawned a descendant in its process group"
+    );
+    let descendant_identity = descendant.expect("descendant identity");
+
+    let slot_id = 9u64;
+    let slot_dir = root_dir.join(format!("slot-{slot_id}"));
+    fs::create_dir_all(&slot_dir).expect("slot dir");
+    let socket =
+        short_socket_path(&socket_dir, &format!("wf-{pool_id}-{slot_id}.sock")).expect("socket");
+    let mut record = ProcessStateRecord::new(format!("fc-warm-pool:{pool_id}"));
+    record.cache = Some(json!({
+        "format": 1,
+        "pool_id": pool_id,
+        "next_slot_seq": 10,
+    }));
+    record.push_process(
+        ProcessRecord::new(
+            format!("slot-{slot_id}"),
+            "firecracker-warm",
+            ProcessStateStatus::Running,
+        )
+        .with_identity(leader_identity)
+        .with_socket(socket.clone())
+        .with_extra(pool_state_extra(slot_id, &slot_dir)),
+    );
+    ProcessStateStore::in_dir(&root_dir)
+        .write(&record)
+        .expect("write orphan group state");
+
+    let config = WarmPoolConfig::new(pool_id, &root_dir, &socket_dir, 2)
+        .with_timeouts(10_000, 10, 500, 2_000);
+    let pool = FcWarmPool::open(config.clone()).expect("recover orphan with descendants");
+    let recovery = pool.initial_recovery().clone();
+    assert_eq!(recovery.records_recovered, 1);
+    assert_eq!(recovery.live_orphans_killed, 1, "recovery report {recovery:?}");
+    assert!(!slot_dir.exists());
+    assert!(!socket.exists());
+    assert!(wait_until(Duration::from_secs(5), || {
+        !matches!(
+            observe_process(&leader_identity).expect("observe leader"),
+            ProcessObservation::Running { .. }
+        )
+    }));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            !matches!(
+                observe_process(&descendant_identity).expect("observe descendant"),
+                ProcessObservation::Running { .. }
+            )
+        }),
+        "descendant in leader group was not cleaned by identity-verified signal"
+    );
+    let _ = leader_child.wait().expect("reap leader");
+    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
+    pool.close().expect("close pool");
+    drop(pool);
+    area.write_evidence(
+        "evidence.json",
+        &json!({
+            "leader": format!("{}:{}", leader_identity.pid, leader_identity.start_time_ticks),
+            "descendant": format!("{}:{}", descendant_identity.pid, descendant_identity.start_time_ticks),
+            "recovery": recovery,
+        }),
+    );
+    assert_no_leaks(&area, baseline_fds, &root_dir, pool_id);
+}
+
+#[test]
+fn fault_trickling_version_response_respects_absolute_ready_deadline() {
+    let _guard = serial_guard();
+    let mut area = TestArea::new("fault-trickle-ready");
+    let baseline_fds = fd_count();
+    let kernel = area.kernel();
+    let marker = area.dir.join("trickle-request-seen");
+    let script = area.dir.join("fc-trickle.py");
+    let body = format!(
+        "#!/usr/bin/env python3\nimport os, socket, sys, time\nmarker = {marker:?}\nsock_path = sys.argv[sys.argv.index('--api-sock') + 1]\ntry:\n    os.unlink(sock_path)\nexcept FileNotFoundError:\n    pass\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(sock_path)\ns.listen(16)\nwhile True:\n    c, _ = s.accept()\n    try:\n        c.recv(4096)\n        with open(marker, 'w') as f:\n            f.write('seen')\n        payload = b'HTTP/1.1 200 OK\\r\\nContent-Length: 40\\r\\n\\r\\n' + b'x' * 40\n        for byte in payload:\n            c.sendall(bytes([byte]))\n            time.sleep(0.05)\n    except Exception:\n        pass\n    finally:\n        c.close()\n",
+        marker = marker.to_string_lossy(),
+    );
+    fs::write(&script, body).expect("write trickle script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod trickle script");
+    let shape = shape_for_binary(&script, &kernel, 1, 128, "console=ttyS0");
+    let config = WarmPoolConfig::new("trickle", area.dir.join("pool"), area.socket_dir.clone(), 1)
+        .with_timeouts(400, 20, 300, 1_000);
+    let root_dir = config.root_dir.clone();
+    let pool = FcWarmPool::open(config.clone()).expect("open pool");
+    let started = Instant::now();
+    let result = pool.replenish(&shape, 1);
+    let elapsed = started.elapsed();
+    match result {
+        Err(WarmPoolError::ReadyTimeout {
+            slot_id: 1,
+            timeout_ms: 400,
+        }) => {}
+        other => panic!("expected bounded ReadyTimeout, got {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(350),
+        "returned too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(3),
+        "trickling /version endpoint escaped the absolute deadline: {elapsed:?}"
+    );
+    assert!(
+        marker.is_file(),
+        "trickling endpoint never saw the /version request"
+    );
+    assert!(pool.status().slots.is_empty());
+    assert!(!root_dir.join("slot-1").exists());
+    assert!(
+        processes_mentioning(&root_dir).is_empty(),
+        "trickle fake FC leaked: {:?}",
+        processes_mentioning(&root_dir)
+    );
+    assert!(
+        processes_with_cwd_under(&root_dir).is_empty(),
+        "trickle fake FC descendant leaked: {:?}",
+        processes_with_cwd_under(&root_dir)
+    );
+    assert!(
+        child_pids_of_self().is_empty(),
+        "trickle fake FC children leaked: {:?}",
+        child_pids_of_self()
+    );
+    let state = state_snapshot(&root_dir);
+    assert!(state_processes(&state).is_empty());
+    assert_eq!(state["cache"]["next_slot_seq"], 2);
+    pool.close().expect("close pool");
+    drop(pool);
+    area.write_evidence(
+        "evidence.json",
+        &json!({
+            "ready_timeout_ms": 400,
+            "elapsed_ms": elapsed.as_millis(),
+            "trickle_request_seen": true,
+        }),
+    );
+    assert_no_leaks(&area, baseline_fds, &root_dir, "trickle");
 }

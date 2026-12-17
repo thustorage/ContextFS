@@ -18,10 +18,11 @@
 //!   [`WarmPoolError::PoolOwned`]), and recovers any crashed predecessor:
 //!   recorded slot processes are classified against `/proc` through
 //!   [`crate::sandbox_runtime_process::recover_process`], alive orphans are
-//!   killed by verified `(pid, start_time_ticks)` identity and process group,
-//!   PID-reused records are never signalled, and stale sockets/FIFOs/slot
-//!   directories are removed. The rebuildable cache reuses the existing
-//!   [`ProcessStateStore`] JSON format.
+//!   killed by verified `(pid, start_time_ticks)` identity, their process
+//!   group members are signalled individually through verified pidfds (never
+//!   a numeric `kill(-pgid)`), PID-reused records are never signalled, and
+//!   stale sockets/FIFOs/slot directories are removed. The rebuildable cache
+//!   reuses the existing [`ProcessStateStore`] JSON format.
 //! - [`FcWarmPool::replenish`] synchronously spawns slots with a matching
 //!   [`WarmPoolShape`] up to a target count and waits for bounded readiness
 //!   (socket file plus a Firecracker `GET /version` response in
@@ -41,11 +42,14 @@
 //!   [`FcWarmPool::claim`]; callers choose whether to fall back.
 //! - [`FcWarmPool::prune`] reaps and removes dead warm slots without claiming
 //!   anything.
-//! - [`FcWarmPool::close`] (also run by `Drop`) stops every remaining slot
-//!   with the configured TERM→KILL escalation and owned process group
-//!   cleanup, removes sockets/FIFOs/slot directories, writes an empty state
-//!   cache that preserves the monotonic slot sequence, and releases the pool
-//!   lease. `close` never touches an already-claimed slot.
+//! - [`FcWarmPool::close`] (also run by `Drop`) stops remaining slots one at
+//!   a time with the configured TERM→KILL escalation and owned process group
+//!   cleanup, removes sockets/FIFOs/slot directories, and only then removes
+//!   and persists each slot record. A crash anywhere in close therefore
+//!   leaves every not-yet-cleaned slot's identity persisted for restart
+//!   recovery. The final state cache keeps the monotonic slot sequence, and
+//!   the pool lease is released last. `close` never touches an already-claimed
+//!   slot.
 //!
 //! Slot ids are monotonic and persisted in the rebuildable cache so a
 //! restart never reissues a slot id or slot directory. Per-slot sockets are
@@ -59,7 +63,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -67,9 +73,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox_runtime::sandbox_runtime_fc::{
-    ensure_fifo, open_fifo_nonblocking, unix_http_request,
-};
+use crate::sandbox_runtime::sandbox_runtime_fc::{ensure_fifo, open_fifo_nonblocking};
 use crate::sandbox_runtime::{FirecrackerSettings, RuntimeError};
 use crate::sandbox_runtime_process::{
     ensure_socket_dir, observe_process, open_verified_pidfd, probe_unix_socket, recover_process,
@@ -101,8 +105,9 @@ pub const WARM_SLOT_FIRECRACKER_LOG_FILE: &str = "fc.log";
 const SLOT_DIR_PREFIX: &str = "slot-";
 const POOL_STATE_CACHE_FORMAT: u32 = 1;
 const SLOT_EXTRA_FORMAT: u32 = 1;
-const READY_PROBE_TIMEOUT_MS: u64 = 250;
 const CLAIM_PROBE_TIMEOUT_MS: u64 = 250;
+const MAX_READY_RESPONSE_BYTES: usize = 4096;
+const READY_READ_CHUNK_BYTES: usize = 256;
 const CLAIMED_CLEANUP_WAIT_MS: u64 = 1_000;
 const CLEANUP_POLL_MS: u64 = 5;
 const DEFAULT_READY_TIMEOUT_MS: u64 = 30_000;
@@ -589,7 +594,6 @@ struct PoolStateCache {
 struct SlotRecord {
     status: ProcessStateStatus,
     identity: Option<ProcessIdentity>,
-    shape: WarmPoolShape,
     slot_dir: PathBuf,
     api_socket: PathBuf,
     fifo_path: PathBuf,
@@ -880,16 +884,14 @@ impl FcWarmPool {
     /// `shape`. On success the slot is removed from the pool and its
     /// persisted record is deleted before returning ownership of its
     /// [`ProcessSupervisor`] and [`ProcessHandle`] inside a
-    /// [`ClaimedFcSlot`]. Dead slots are pruned and never handed out.
+    /// [`ClaimedFcSlot`]. Dead slots are cleaned first and their records are
+    /// removed only after their process is confirmed dead and files cleaned;
+    /// they are never handed out.
     pub fn claim(&self, shape: &WarmPoolShape) -> Result<ClaimedFcSlot, WarmPoolError> {
         shape.validate()?;
         let mut had_matching_dead = false;
         loop {
-            let mut dead_slots: Vec<PoolSlot> = Vec::new();
-            let mut candidate: Option<PoolSlot> = None;
-            let mut persist_error: Option<WarmPoolError> = None;
-            let mut exhaustion: Option<WarmPoolError> = None;
-            {
+            let dead_slots = {
                 let mut inner = lock_unpoisoned(&self.inner);
                 if inner.closed {
                     return Err(WarmPoolError::Closed);
@@ -911,38 +913,62 @@ impl FcWarmPool {
                         dead_ids.push(id);
                     }
                 }
-                if !dead_ids.is_empty() {
-                    for id in dead_ids {
-                        if let Some(slot) = inner.slots.remove(&id) {
-                            if slot.shape == *shape {
-                                had_matching_dead = true;
-                            }
-                            dead_slots.push(slot);
-                        }
-                        if let Some(record) = inner.records.remove(&id) {
-                            if record.shape == *shape {
-                                had_matching_dead = true;
-                            }
-                        }
-                    }
-                    if let Err(error) = self.persist_inner(&inner) {
-                        persist_error = Some(error);
+                let mut dead = Vec::new();
+                for id in dead_ids {
+                    if let Some(slot) = inner.slots.remove(&id) {
+                        dead.push(slot);
                     }
                 }
-                if persist_error.is_none() {
-                    let matching_id = inner
-                        .slots
-                        .iter()
-                        .find(|(_, slot)| slot.shape == *shape)
-                        .map(|(id, _)| *id);
-                    if let Some(id) = matching_id {
-                        if let Some(slot) = inner.slots.remove(&id) {
-                            inner.records.remove(&id);
-                            if let Err(error) = self.persist_inner(&inner) {
-                                persist_error = Some(error);
-                            }
-                            candidate = Some(slot);
+                dead
+            };
+            if !dead_slots.is_empty() {
+                let mut cleaned_ids = Vec::new();
+                let mut cleanup_error = None;
+                for slot in dead_slots {
+                    let slot_id = slot.slot_id;
+                    if slot.shape == *shape {
+                        had_matching_dead = true;
+                    }
+                    match cleanup_pool_slot(slot, &self.config) {
+                        Ok(_) => cleaned_ids.push(slot_id),
+                        Err(error) => {
+                            cleanup_error.get_or_insert(error);
                         }
+                    }
+                }
+                if !cleaned_ids.is_empty() {
+                    let mut inner = lock_unpoisoned(&self.inner);
+                    for slot_id in &cleaned_ids {
+                        inner.records.remove(slot_id);
+                    }
+                    if let Err(error) = self.persist_inner(&inner) {
+                        cleanup_error.get_or_insert(error);
+                    }
+                }
+                if let Some(error) = cleanup_error {
+                    return Err(error);
+                }
+            }
+            let mut candidate: Option<PoolSlot> = None;
+            let mut persist_error: Option<WarmPoolError> = None;
+            let mut exhaustion: Option<WarmPoolError> = None;
+            {
+                let mut inner = lock_unpoisoned(&self.inner);
+                if inner.closed {
+                    return Err(WarmPoolError::Closed);
+                }
+                let matching_id = inner
+                    .slots
+                    .iter()
+                    .find(|(_, slot)| slot.shape == *shape)
+                    .map(|(id, _)| *id);
+                if let Some(id) = matching_id {
+                    if let Some(slot) = inner.slots.remove(&id) {
+                        inner.records.remove(&id);
+                        if let Err(error) = self.persist_inner(&inner) {
+                            persist_error = Some(error);
+                        }
+                        candidate = Some(slot);
                     }
                 }
                 if candidate.is_none() && persist_error.is_none() {
@@ -968,23 +994,16 @@ impl FcWarmPool {
                     };
                 }
             }
-            let mut cleanup_error: Option<WarmPoolError> = None;
-            for slot in dead_slots {
-                if let Err(error) = cleanup_pool_slot(slot, &self.config) {
-                    cleanup_error.get_or_insert(error);
-                }
-            }
             if let Some(error) = persist_error {
                 if let Some(slot) = candidate {
                     let _ = cleanup_pool_slot(slot, &self.config);
                 }
                 return Err(error);
             }
-            if let Some(error) = cleanup_error {
-                return Err(error);
-            }
             if let Some(slot) = candidate {
-                if warm_api_ready(&slot.api_socket, CLAIM_PROBE_TIMEOUT_MS) {
+                let claim_deadline =
+                    Instant::now() + Duration::from_millis(CLAIM_PROBE_TIMEOUT_MS);
+                if warm_api_ready_until(&slot.api_socket, claim_deadline) {
                     return Ok(ClaimedFcSlot::from_pool_slot(slot));
                 }
                 cleanup_pool_slot(slot, &self.config)?;
@@ -1029,12 +1048,15 @@ impl FcWarmPool {
         self.prune_internal()
     }
 
-    /// Stop all warm slots, remove their files and persisted records, keep
-    /// only the monotonic slot sequence in the state cache, and release the
-    /// pool lease. Idempotent; never touches a claimed slot.
+    /// Stop remaining warm slots one at a time, remove their files and
+    /// persisted records only after the process is confirmed dead/reaped and
+    /// its files are cleaned, keep only the monotonic slot sequence in the
+    /// state cache, and release the pool lease last. Idempotent; never touches
+    /// a claimed slot. A crash during close leaves every not-yet-cleaned slot
+    /// identity persisted for restart recovery.
     pub fn close(&self) -> Result<CloseReport, WarmPoolError> {
         let _replenish_guard = lock_unpoisoned(&self.replenish_lock);
-        let (slots, persist_result) = {
+        {
             let mut inner = lock_unpoisoned(&self.inner);
             if inner.closed {
                 return Ok(CloseReport {
@@ -1043,22 +1065,60 @@ impl FcWarmPool {
                 });
             }
             inner.closed = true;
-            let slots: Vec<PoolSlot> = std::mem::take(&mut inner.slots).into_values().collect();
-            inner.records.clear();
-            let persist_result = self.persist_inner(&inner);
-            (slots, persist_result)
-        };
+        }
         let mut failures = Vec::new();
         let mut slots_closed = 0usize;
-        for slot in slots {
+        loop {
+            let slot = {
+                let mut inner = lock_unpoisoned(&self.inner);
+                let Some(slot_id) = inner.slots.keys().next().copied() else {
+                    break;
+                };
+                inner.slots.remove(&slot_id)
+            };
+            let Some(slot) = slot else {
+                break;
+            };
             let slot_id = slot.slot_id;
+            let identity = slot.handle.identity;
             match stop_pool_slot(slot, &self.config) {
-                Ok(_) => slots_closed += 1,
-                Err(error) => failures.push(format!("slot {slot_id}: {error}")),
+                Ok(_) => {}
+                Err(error) => {
+                    failures.push(format!("slot {slot_id}: {error}"));
+                    continue;
+                }
+            }
+            match observe_process(&identity) {
+                Ok(ProcessObservation::Running { .. }) => {
+                    failures.push(format!(
+                        "slot {slot_id}: identity {} still running after stop/cleanup",
+                        identity.pid
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    failures.push(format!(
+                        "slot {slot_id}: observe identity after stop/cleanup failed: {error}"
+                    ));
+                    continue;
+                }
+            }
+            let mut inner = lock_unpoisoned(&self.inner);
+            inner.records.remove(&slot_id);
+            if let Err(error) = self.persist_inner(&inner) {
+                failures.push(format!(
+                    "slot {slot_id}: persist record removal after cleanup: {error}"
+                ));
+            } else {
+                slots_closed += 1;
             }
         }
-        if let Err(error) = persist_result {
-            failures.push(error.to_string());
+        {
+            let inner = lock_unpoisoned(&self.inner);
+            if let Err(error) = self.persist_inner(&inner) {
+                failures.push(format!("persist final state: {error}"));
+            }
         }
         if let Some(lease) = lock_unpoisoned(&self.lease).take() {
             if let Err(error) = lease.release() {
@@ -1094,9 +1154,7 @@ impl FcWarmPool {
     }
 
     fn prune_internal(&self) -> Result<PruneReport, WarmPoolError> {
-        let mut dead = Vec::new();
-        let mut persist_result = Ok(());
-        {
+        let dead = {
             let mut inner = lock_unpoisoned(&self.inner);
             if inner.closed {
                 return Err(WarmPoolError::Closed);
@@ -1115,24 +1173,38 @@ impl FcWarmPool {
                     dead_ids.push(id);
                 }
             }
-            if !dead_ids.is_empty() {
-                for id in dead_ids {
-                    if let Some(slot) = inner.slots.remove(&id) {
-                        dead.push(slot);
-                    }
-                    inner.records.remove(&id);
+            let mut dead = Vec::new();
+            for id in dead_ids {
+                if let Some(slot) = inner.slots.remove(&id) {
+                    dead.push(slot);
                 }
-                persist_result = self.persist_inner(&inner);
             }
+            dead
+        };
+        if dead.is_empty() {
+            return Ok(PruneReport {
+                removed: Vec::new(),
+            });
         }
         let removed: Vec<PrunedWarmSlot> = dead.iter().map(PoolSlot::summary).collect();
+        let mut cleaned_ids = Vec::new();
         let mut failures = Vec::new();
         for slot in dead {
-            if let Err(error) = cleanup_pool_slot(slot, &self.config) {
-                failures.push(error.to_string());
+            let slot_id = slot.slot_id;
+            match cleanup_pool_slot(slot, &self.config) {
+                Ok(_) => cleaned_ids.push(slot_id),
+                Err(error) => failures.push(format!("slot {slot_id}: {error}")),
             }
         }
-        persist_result?;
+        if !cleaned_ids.is_empty() {
+            let mut inner = lock_unpoisoned(&self.inner);
+            for slot_id in &cleaned_ids {
+                inner.records.remove(slot_id);
+            }
+            if let Err(error) = self.persist_inner(&inner) {
+                failures.push(format!("persist pruned record removal: {error}"));
+            }
+        }
         if !failures.is_empty() {
             return Err(WarmPoolError::CleanupIncomplete { failures });
         }
@@ -1222,7 +1294,6 @@ impl FcWarmPool {
         let record = SlotRecord {
             status: ProcessStateStatus::Starting,
             identity: Some(handle.identity),
-            shape: shape.clone(),
             slot_dir: slot_dir.clone(),
             api_socket: api_socket.clone(),
             fifo_path: fifo_path.clone(),
@@ -1251,17 +1322,13 @@ impl FcWarmPool {
         let policy = ReadyPolicy::new(self.config.ready_timeout_ms, "firecracker-warm-ready")
             .with_poll_interval_ms(self.config.poll_interval_ms);
         let probe_socket = api_socket.clone();
+        let ready_deadline = Instant::now() + Duration::from_millis(self.config.ready_timeout_ms);
         let ready_result = supervisor.wait_ready_with(handle, &policy, move |_| {
-            warm_api_ready(&probe_socket, READY_PROBE_TIMEOUT_MS)
+            warm_api_ready_until(&probe_socket, ready_deadline)
         });
         if let Err(error) = ready_result {
             let mapped = map_ready_error(slot_id, error);
             let _ = supervisor.kill(handle, self.config.kill_grace_ms);
-            let record_result = {
-                let mut inner = lock_unpoisoned(&self.inner);
-                inner.records.remove(&slot_id);
-                self.persist_inner(&inner)
-            };
             let files_result = cleanup_slot_files(
                 &self.config.root_dir,
                 Some(slot_id),
@@ -1272,8 +1339,10 @@ impl FcWarmPool {
                 self.config.kill_grace_ms,
             );
             drop(supervisor);
-            record_result?;
             files_result?;
+            let mut inner = lock_unpoisoned(&self.inner);
+            inner.records.remove(&slot_id);
+            self.persist_inner(&inner)?;
             return Err(mapped);
         }
         {
@@ -1626,34 +1695,248 @@ fn warm_fc_process_spec(
         .own_process_group(true)
 }
 
-/// Ready means the API socket exists and answers `GET /version` with a
-/// Firecracker version JSON body within `timeout_ms`; no boot/device config
-/// is ever sent.
-fn warm_api_ready(api_socket: &Path, timeout_ms: u64) -> bool {
-    if !is_socket_file(api_socket) {
+/// Ready means the API socket answers `GET /version` with a bounded
+/// Firecracker-version JSON response before the absolute `deadline`. The
+/// connect, request write and every response read (including trickling
+/// endpoints) are nonblocking and bounded by the same absolute deadline; the
+/// response size is capped. No boot/device config is ever sent.
+fn warm_api_ready_until(api_socket: &Path, deadline: Instant) -> bool {
+    if Instant::now() >= deadline || !is_socket_file(api_socket) {
         return false;
     }
-    let Ok(response) = unix_http_request(
-        api_socket,
-        "GET",
-        "/version",
-        None,
-        timeout_ms.max(1),
-    ) else {
-        return false;
+    probe_unix_get_version(api_socket, deadline).is_ok()
+}
+
+fn probe_unix_get_version(api_socket: &Path, deadline: Instant) -> Result<(), ()> {
+    let path_bytes = api_socket.as_os_str().as_bytes();
+    if path_bytes.is_empty() || path_bytes.contains(&0) || !api_socket.is_absolute() {
+        return Err(());
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return Err(());
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (index, byte) in path_bytes.iter().enumerate() {
+        addr.sun_path[index] = *byte as libc::c_char;
+    }
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
     };
-    if response.status != 200 {
+    if raw_fd < 0 {
+        return Err(());
+    }
+    // SAFETY: raw_fd is a fresh descriptor owned by `fd` until drop.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINPROGRESS) | Some(libc::EAGAIN) => {
+                if !wait_fd_until(fd.as_raw_fd(), libc::POLLOUT, deadline) {
+                    return Err(());
+                }
+                let mut so_error: libc::c_int = 0;
+                let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut so_error as *mut libc::c_int as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                if rc != 0 || so_error != 0 {
+                    return Err(());
+                }
+                break;
+            }
+            _ => return Err(()),
+        }
+    }
+    let request = b"GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    write_all_until(fd.as_raw_fd(), request, deadline)?;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; READY_READ_CHUNK_BYTES];
+    loop {
+        if let Some(verdict) = ready_response_verdict(&raw) {
+            return verdict;
+        }
+        if raw.len() >= MAX_READY_RESPONSE_BYTES || Instant::now() >= deadline {
+            return Err(());
+        }
+        if !wait_fd_until(fd.as_raw_fd(), libc::POLLIN, deadline) {
+            return Err(());
+        }
+        let read = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                chunk.as_mut_ptr() as *mut libc::c_void,
+                chunk.len(),
+                0,
+            )
+        };
+        if read > 0 {
+            let read = read as usize;
+            if raw.len() + read > MAX_READY_RESPONSE_BYTES {
+                return Err(());
+            }
+            raw.extend_from_slice(&chunk[..read]);
+        } else if read == 0 {
+            return match ready_response_verdict(&raw) {
+                Some(verdict) => verdict,
+                None => Err(()),
+            };
+        } else {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) | Some(libc::EAGAIN) => continue,
+                _ => return Err(()),
+            }
+        }
+    }
+}
+
+fn write_all_until(fd: RawFd, bytes: &[u8], deadline: Instant) -> Result<(), ()> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        let sent = unsafe {
+            libc::send(
+                fd,
+                bytes[offset..].as_ptr() as *const libc::c_void,
+                bytes.len() - offset,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent > 0 {
+            offset += sent as usize;
+            continue;
+        }
+        if sent == 0 {
+            return Err(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                if !wait_fd_until(fd, libc::POLLOUT, deadline) {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+fn wait_fd_until(fd: RawFd, events: libc::c_short, deadline: Instant) -> bool {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let millis = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        let timeout_ms = i32::try_from(millis.min(i32::MAX as u64))
+            .unwrap_or(i32::MAX)
+            .max(1);
+        let mut pollfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if rc > 0 {
+            if pollfd.revents & (events | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Instant::now() < deadline;
+            }
+            continue;
+        }
+        if rc == 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         return false;
     }
-    serde_json::from_str::<serde_json::Value>(&response.body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("firecracker_version")
-                .and_then(serde_json::Value::as_str)
-                .map(|version| !version.is_empty())
-        })
-        .unwrap_or(false)
+}
+
+fn ready_response_verdict(raw: &[u8]) -> Option<Result<(), ()>> {
+    let header_end = raw.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
+    let headers = match std::str::from_utf8(&raw[..header_end]) {
+        Ok(headers) => headers,
+        Err(_) => return Some(Err(())),
+    };
+    let mut lines = headers.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut status_parts = status_line.split_whitespace();
+    let _version = status_parts.next();
+    let status = match status_parts.next().and_then(|value| value.parse::<u16>().ok()) {
+        Some(status) => status,
+        None => return Some(Err(())),
+    };
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let Ok(length) = value.trim().parse::<usize>() else {
+                    return Some(Err(()));
+                };
+                if length > MAX_READY_RESPONSE_BYTES {
+                    return Some(Err(()));
+                }
+                content_length = Some(length);
+            }
+        }
+    }
+    let content_length = match content_length {
+        Some(length) => length,
+        None => return Some(Err(())),
+    };
+    let body = &raw[header_end..];
+    if body.len() < content_length {
+        return None;
+    }
+    if status != 200 {
+        return Some(Err(()));
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body[..content_length]) else {
+        return Some(Err(()));
+    };
+    let ok = value
+        .get("firecracker_version")
+        .and_then(serde_json::Value::as_str)
+        .map(|version| !version.is_empty())
+        .unwrap_or(false);
+    Some(if ok { Ok(()) } else { Err(()) })
 }
 
 fn map_ready_error(slot_id: u64, error: ProcessError) -> WarmPoolError {
@@ -2132,11 +2415,226 @@ enum OrphanOutcome {
     PidReusedUntouched,
 }
 
+/// One `/proc/<pid>/stat` snapshot needed for identity-safe group checks:
+/// state, process-group id and start-time ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcGroupStat {
+    state: char,
+    pgrp: u32,
+    start_time_ticks: u64,
+}
+
+/// Narrow process-observation seam for identity-safe orphan group cleanup.
+/// The real implementation reads `/proc` and signals only verified pidfds;
+/// unit tests can inject dynamic leader exit/PID-reuse transitions.
+trait OrphanGroupOps {
+    fn observe(&self, identity: &ProcessIdentity) -> Result<ProcessObservation, ProcessError>;
+    fn stat(&self, pid: u32) -> Option<ProcGroupStat>;
+    fn live_members(&self, pgid: u32, exclude_pid: u32) -> io::Result<Vec<(u32, u64)>>;
+    fn open_verified(&self, identity: &ProcessIdentity) -> Result<OwnedFd, ProcessError>;
+    fn send_signal(
+        &self,
+        slot_id: Option<u64>,
+        identity: &ProcessIdentity,
+        pidfd: &OwnedFd,
+        signal: i32,
+    ) -> Result<(), WarmPoolError>;
+}
+
+struct RealOrphanGroupOps;
+
+impl OrphanGroupOps for RealOrphanGroupOps {
+    fn observe(&self, identity: &ProcessIdentity) -> Result<ProcessObservation, ProcessError> {
+        observe_process(identity)
+    }
+
+    fn stat(&self, pid: u32) -> Option<ProcGroupStat> {
+        read_proc_group_stat(pid)
+    }
+
+    fn live_members(&self, pgid: u32, exclude_pid: u32) -> io::Result<Vec<(u32, u64)>> {
+        read_group_live_members(pgid, exclude_pid)
+    }
+
+    fn open_verified(&self, identity: &ProcessIdentity) -> Result<OwnedFd, ProcessError> {
+        open_verified_pidfd(identity)
+    }
+
+    fn send_signal(
+        &self,
+        slot_id: Option<u64>,
+        identity: &ProcessIdentity,
+        pidfd: &OwnedFd,
+        signal: i32,
+    ) -> Result<(), WarmPoolError> {
+        send_pidfd_signal(slot_id, identity.pid, pidfd, signal)
+    }
+}
+
+fn read_proc_group_stat(pid: u32) -> Option<ProcGroupStat> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // Trailing fields start at field 3 (state); pgrp is field 5 and
+    // starttime is field 22.
+    if fields.len() < 20 {
+        return None;
+    }
+    let state = fields[0].chars().next()?;
+    let pgrp = fields[2].parse::<u32>().ok()?;
+    let start_time_ticks = fields[19].parse::<u64>().ok()?;
+    Some(ProcGroupStat {
+        state,
+        pgrp,
+        start_time_ticks,
+    })
+}
+
+fn read_group_live_members(pgid: u32, exclude_pid: u32) -> io::Result<Vec<(u32, u64)>> {
+    let mut members = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        let Some(stat) = read_proc_group_stat(pid) else {
+            continue;
+        };
+        if stat.pgrp == pgid && !matches!(stat.state, 'Z' | 'X' | 'x') {
+            members.push((pid, stat.start_time_ticks));
+        }
+    }
+    Ok(members)
+}
+
+/// True only while the recorded leader identity is still observable
+/// (Running or Zombie with the exact recorded start time) and its pgrp is
+/// still its own pid. A Gone/PID-reused leader never authorizes any group
+/// member signal.
+fn leader_group_verified<O: OrphanGroupOps>(
+    ops: &O,
+    slot_id: Option<u64>,
+    identity: &ProcessIdentity,
+) -> Result<bool, WarmPoolError> {
+    let observation = ops
+        .observe(identity)
+        .map_err(|error| WarmPoolError::OrphanCleanup {
+            slot_id,
+            pid: Some(identity.pid),
+            reason: error.to_string(),
+        })?;
+    match observation {
+        ProcessObservation::Running { .. } | ProcessObservation::Zombie { .. } => {}
+        ProcessObservation::Gone | ProcessObservation::PidReused { .. } => return Ok(false),
+    }
+    let Some(stat) = ops.stat(identity.pid) else {
+        return Ok(false);
+    };
+    Ok(stat.start_time_ticks == identity.start_time_ticks && stat.pgrp == identity.pid)
+}
+
+/// Clean live descendants of an orphaned process group without ever issuing
+/// a numeric `kill(-pgid)`: each member is enumerated only while the recorded
+/// leader identity still verifies its group, its own `(pid, start_time_ticks)`
+/// is verified through `open_verified_pidfd`, its pgrp/state/start time are
+/// re-checked after the pidfd is open, and the signal goes through that exact
+/// pidfd. If the leader becomes Gone or PID-reused at any point, cleanup stops
+/// immediately without touching the replacement process or its descendants.
+fn cleanup_orphan_group_verified<O: OrphanGroupOps>(
+    ops: &O,
+    slot_id: Option<u64>,
+    identity: &ProcessIdentity,
+    deadline: Instant,
+) -> Result<(), WarmPoolError> {
+    loop {
+        if !leader_group_verified(ops, slot_id, identity)? {
+            return Ok(());
+        }
+        let members = ops
+            .live_members(identity.pid, identity.pid)
+            .map_err(|error| WarmPoolError::OrphanCleanup {
+                slot_id,
+                pid: Some(identity.pid),
+                reason: format!("scan process group {}: {error}", identity.pid),
+            })?;
+        if members.is_empty() {
+            return Ok(());
+        }
+        for (member_pid, start_time_ticks) in members {
+            if !leader_group_verified(ops, slot_id, identity)? {
+                return Ok(());
+            }
+            let member_identity = ProcessIdentity {
+                pid: member_pid,
+                start_time_ticks,
+            };
+            let pidfd = match ops.open_verified(&member_identity) {
+                Ok(pidfd) => pidfd,
+                Err(ProcessError::ProcUnavailable { .. } | ProcessError::PidReused { .. }) => {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(WarmPoolError::OrphanCleanup {
+                        slot_id,
+                        pid: Some(member_pid),
+                        reason: format!("open verified member pidfd: {error}"),
+                    });
+                }
+            };
+            if !leader_group_verified(ops, slot_id, identity)? {
+                return Ok(());
+            }
+            let Some(stat) = ops.stat(member_pid) else {
+                continue;
+            };
+            if stat.start_time_ticks != start_time_ticks
+                || stat.pgrp != identity.pid
+                || matches!(stat.state, 'Z' | 'X' | 'x')
+            {
+                continue;
+            }
+            ops.send_signal(slot_id, &member_identity, &pidfd, libc::SIGKILL)?;
+        }
+        if !leader_group_verified(ops, slot_id, identity)? {
+            return Ok(());
+        }
+        let remaining = ops
+            .live_members(identity.pid, identity.pid)
+            .map_err(|error| WarmPoolError::OrphanCleanup {
+                slot_id,
+                pid: Some(identity.pid),
+                reason: format!("rescan process group {}: {error}", identity.pid),
+            })?;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(WarmPoolError::OrphanCleanup {
+                slot_id,
+                pid: Some(identity.pid),
+                reason: format!(
+                    "process group {} still has live descendants after identity-verified SIGKILL",
+                    identity.pid
+                ),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(CLEANUP_POLL_MS));
+    }
+}
+
 fn kill_orphan_identity(
     slot_id: Option<u64>,
     identity: &ProcessIdentity,
     kill_grace_ms: u64,
 ) -> Result<OrphanOutcome, WarmPoolError> {
+    let ops = RealOrphanGroupOps;
     let deadline = Instant::now() + Duration::from_millis(kill_grace_ms.max(1));
     match observe_process(identity).map_err(|error| WarmPoolError::OrphanCleanup {
         slot_id,
@@ -2146,13 +2644,18 @@ fn kill_orphan_identity(
         ProcessObservation::Gone => Ok(OrphanOutcome::AlreadyGone),
         ProcessObservation::PidReused { .. } => Ok(OrphanOutcome::PidReusedUntouched),
         ProcessObservation::Zombie { .. } => {
-            if proc_pgrp(identity.pid) == Some(identity.pid) {
-                cleanup_orphan_group(slot_id, identity, deadline)?;
+            cleanup_orphan_group_verified(&ops, slot_id, identity, deadline)?;
+            match observe_process(identity).map_err(|error| WarmPoolError::OrphanCleanup {
+                slot_id,
+                pid: Some(identity.pid),
+                reason: error.to_string(),
+            })? {
+                ProcessObservation::PidReused { .. } => Ok(OrphanOutcome::PidReusedUntouched),
+                _ => Ok(OrphanOutcome::ZombieCleaned),
             }
-            Ok(OrphanOutcome::ZombieCleaned)
         }
         ProcessObservation::Running { .. } => {
-            let pidfd = match open_verified_pidfd(identity) {
+            let pidfd = match ops.open_verified(identity) {
                 Ok(pidfd) => pidfd,
                 Err(ProcessError::ProcUnavailable { .. } | ProcessError::PidReused { .. }) => {
                     return match observe_process(identity).map_err(|error| {
@@ -2184,21 +2687,22 @@ fn kill_orphan_identity(
                     })
                 }
             };
-            let own_group = proc_pgrp(identity.pid) == Some(identity.pid);
-            if own_group {
-                // SAFETY: negative pid targets the verified process group.
-                let _ = unsafe { libc::kill(-(identity.pid as libc::pid_t), libc::SIGKILL) };
-            }
+            // Descendants/group members are signalled first through verified
+            // pidfds while the leader identity still authorizes the group;
+            // never fall back to a numeric group signal.
+            cleanup_orphan_group_verified(&ops, slot_id, identity, deadline)?;
             send_pidfd_signal(slot_id, identity.pid, &pidfd, libc::SIGKILL)?;
-            loop {
-                match observe_process(identity).map_err(|error| WarmPoolError::OrphanCleanup {
-                    slot_id,
-                    pid: Some(identity.pid),
-                    reason: error.to_string(),
-                })? {
+            let final_observation = loop {
+                let observation =
+                    observe_process(identity).map_err(|error| WarmPoolError::OrphanCleanup {
+                        slot_id,
+                        pid: Some(identity.pid),
+                        reason: error.to_string(),
+                    })?;
+                match observation {
                     ProcessObservation::Gone
                     | ProcessObservation::PidReused { .. }
-                    | ProcessObservation::Zombie { .. } => break,
+                    | ProcessObservation::Zombie { .. } => break observation,
                     ProcessObservation::Running { .. } => {
                         if Instant::now() >= deadline {
                             return Err(WarmPoolError::OrphanCleanup {
@@ -2210,11 +2714,11 @@ fn kill_orphan_identity(
                         std::thread::sleep(Duration::from_millis(CLEANUP_POLL_MS));
                     }
                 }
-            }
-            if own_group {
-                cleanup_orphan_group(slot_id, identity, deadline)?;
-            }
-            Ok(OrphanOutcome::Killed)
+            };
+            Ok(match final_observation {
+                ProcessObservation::PidReused { .. } => OrphanOutcome::PidReusedUntouched,
+                _ => OrphanOutcome::Killed,
+            })
         }
     }
 }
@@ -2225,7 +2729,7 @@ fn send_pidfd_signal(
     pidfd: &OwnedFd,
     signal: i32,
 ) -> Result<(), WarmPoolError> {
-    // SAFETY: pidfd is an open pidfd for the verified process.
+    // SAFETY: pidfd is an open pidfd for a verified process identity.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
@@ -2249,95 +2753,251 @@ fn send_pidfd_signal(
     Ok(())
 }
 
-fn cleanup_orphan_group(
-    slot_id: Option<u64>,
-    identity: &ProcessIdentity,
-    deadline: Instant,
-) -> Result<(), WarmPoolError> {
-    loop {
-        if !group_has_live_other_members(identity.pid, identity.pid).map_err(|error| {
-            WarmPoolError::OrphanCleanup {
-                slot_id,
-                pid: Some(identity.pid),
-                reason: error.to_string(),
-            }
-        })? {
-            return Ok(());
-        }
-        // SAFETY: pgid equals the verified leader pid while the identity is
-        // pinned by /proc (alive or unreaped zombie); no reused pid is ever
-        // signalled.
-        let rc = unsafe { libc::kill(-(identity.pid as libc::pid_t), libc::SIGKILL) };
-        if rc != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(());
-            }
-            if error.raw_os_error() != Some(libc::EPERM) {
-                return Err(WarmPoolError::OrphanCleanup {
-                    slot_id,
-                    pid: Some(identity.pid),
-                    reason: format!("kill(-{}, SIGKILL): {error}", identity.pid),
-                });
-            }
-        }
-        if !group_has_live_other_members(identity.pid, identity.pid).map_err(|error| {
-            WarmPoolError::OrphanCleanup {
-                slot_id,
-                pid: Some(identity.pid),
-                reason: error.to_string(),
-            }
-        })? {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(WarmPoolError::OrphanCleanup {
-                slot_id,
-                pid: Some(identity.pid),
-                reason: format!("process group {} still alive", identity.pid),
-            });
-        }
-        std::thread::sleep(Duration::from_millis(CLEANUP_POLL_MS));
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
 
-fn group_has_live_other_members(pgid: u32, exclude_pid: u32) -> io::Result<bool> {
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if pid == exclude_pid {
-            continue;
-        }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        let Some(close) = stat.rfind(')') else {
-            continue;
-        };
-        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-        if fields.len() < 3 {
-            continue;
-        }
-        let state = fields[0].chars().next().unwrap_or('X');
-        if matches!(state, 'Z' | 'X' | 'x') {
-            continue;
-        }
-        if fields[2].parse::<u32>().ok() == Some(pgid) {
-            return Ok(true);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FakeLeaderMode {
+        Running,
+        Gone,
+        Reused,
+    }
+
+    struct FakeOrphanGroupOps {
+        leader: ProcessIdentity,
+        mode: Cell<FakeLeaderMode>,
+        members: RefCell<Vec<(u32, u64)>>,
+        replacement_members: Vec<(u32, u64)>,
+        signals: RefCell<Vec<u32>>,
+        leader_checks: Cell<usize>,
+        transition_after_leader_checks: Option<usize>,
+        transition_mode: Cell<FakeLeaderMode>,
+        transition_after_signal: bool,
+        member_scans: Cell<usize>,
+    }
+
+    impl FakeOrphanGroupOps {
+        fn new(leader: ProcessIdentity, members: Vec<(u32, u64)>) -> Self {
+            Self {
+                leader,
+                mode: Cell::new(FakeLeaderMode::Running),
+                members: RefCell::new(members),
+                replacement_members: Vec::new(),
+                signals: RefCell::new(Vec::new()),
+                leader_checks: Cell::new(0),
+                transition_after_leader_checks: None,
+                transition_mode: Cell::new(FakeLeaderMode::Reused),
+                transition_after_signal: false,
+                member_scans: Cell::new(0),
+            }
         }
     }
-    Ok(false)
-}
 
-fn proc_pgrp(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-    fields.get(2).and_then(|value| value.parse::<u32>().ok())
+    impl OrphanGroupOps for FakeOrphanGroupOps {
+        fn observe(
+            &self,
+            identity: &ProcessIdentity,
+        ) -> Result<ProcessObservation, ProcessError> {
+            if identity != &self.leader {
+                return Ok(ProcessObservation::Gone);
+            }
+            let checks = self.leader_checks.get() + 1;
+            self.leader_checks.set(checks);
+            if self
+                .transition_after_leader_checks
+                .is_some_and(|after| checks >= after)
+            {
+                self.mode.set(self.transition_mode.get());
+            }
+            Ok(match self.mode.get() {
+                FakeLeaderMode::Running => ProcessObservation::Running { identity: *identity },
+                FakeLeaderMode::Gone => ProcessObservation::Gone,
+                FakeLeaderMode::Reused => ProcessObservation::PidReused {
+                    recorded: *identity,
+                    observed_start_time_ticks: identity.start_time_ticks + 1,
+                },
+            })
+        }
+
+        fn stat(&self, pid: u32) -> Option<ProcGroupStat> {
+            if pid == self.leader.pid {
+                return match self.mode.get() {
+                    FakeLeaderMode::Running => Some(ProcGroupStat {
+                        state: 'R',
+                        pgrp: self.leader.pid,
+                        start_time_ticks: self.leader.start_time_ticks,
+                    }),
+                    FakeLeaderMode::Gone => None,
+                    FakeLeaderMode::Reused => Some(ProcGroupStat {
+                        state: 'R',
+                        pgrp: self.leader.pid,
+                        start_time_ticks: self.leader.start_time_ticks + 1,
+                    }),
+                };
+            }
+            self.members
+                .borrow()
+                .iter()
+                .find(|(member_pid, _)| *member_pid == pid)
+                .map(|(_, start)| ProcGroupStat {
+                    state: 'R',
+                    pgrp: self.leader.pid,
+                    start_time_ticks: *start,
+                })
+        }
+
+        fn live_members(&self, pgid: u32, exclude_pid: u32) -> io::Result<Vec<(u32, u64)>> {
+            self.member_scans.set(self.member_scans.get() + 1);
+            if pgid != self.leader.pid {
+                return Ok(Vec::new());
+            }
+            Ok(self
+                .members
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|(pid, _)| *pid != exclude_pid)
+                .collect())
+        }
+
+        fn open_verified(
+            &self,
+            identity: &ProcessIdentity,
+        ) -> Result<OwnedFd, ProcessError> {
+            if self
+                .members
+                .borrow()
+                .iter()
+                .any(|(pid, start)| *pid == identity.pid && *start == identity.start_time_ticks)
+            {
+                Ok(File::open("/dev/null")
+                    .expect("open /dev/null")
+                    .into())
+            } else {
+                Err(ProcessError::PidReused {
+                    recorded: *identity,
+                    observed_start_time_ticks: identity.start_time_ticks + 1,
+                })
+            }
+        }
+
+        fn send_signal(
+            &self,
+            _slot_id: Option<u64>,
+            identity: &ProcessIdentity,
+            _pidfd: &OwnedFd,
+            _signal: i32,
+        ) -> Result<(), WarmPoolError> {
+            self.signals.borrow_mut().push(identity.pid);
+            if self.transition_after_signal {
+                self.mode.set(FakeLeaderMode::Reused);
+                *self.members.borrow_mut() = self.replacement_members.clone();
+            } else {
+                self.members
+                    .borrow_mut()
+                    .retain(|(pid, _)| *pid != identity.pid);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn orphan_group_cleanup_stops_on_dynamic_leader_exit_and_pid_reuse_with_descendants() {
+        let leader = ProcessIdentity {
+            pid: 4000,
+            start_time_ticks: 100,
+        };
+        let old_descendant = (4100u32, 200u64);
+        let reused_descendant = (4200u32, 300u64);
+        let mut ops = FakeOrphanGroupOps::new(leader, vec![old_descendant]);
+        ops.replacement_members = vec![reused_descendant];
+        ops.transition_after_signal = true;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        cleanup_orphan_group_verified(&ops, Some(1), &leader, deadline)
+            .expect("cleanup returns once leader identity changes");
+        assert_eq!(*ops.signals.borrow(), vec![old_descendant.0]);
+        assert!(
+            !ops.signals.borrow().contains(&reused_descendant.0),
+            "reused pid's descendant must never be signalled"
+        );
+        assert!(
+            !ops.signals.borrow().contains(&leader.pid),
+            "leader is signalled only through its own verified pidfd path"
+        );
+    }
+
+    #[test]
+    fn orphan_group_cleanup_stops_when_leader_goes_gone_before_member_signal() {
+        let leader = ProcessIdentity {
+            pid: 5000,
+            start_time_ticks: 100,
+        };
+        let descendant = (5100u32, 200u64);
+        let mut ops = FakeOrphanGroupOps::new(leader, vec![descendant]);
+        // First leader check passes; the member's pre-signal re-check sees Gone.
+        ops.transition_after_leader_checks = Some(2);
+        ops.transition_mode.set(FakeLeaderMode::Gone);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        cleanup_orphan_group_verified(&ops, Some(1), &leader, deadline).expect("cleanup stops");
+        assert!(ops.signals.borrow().is_empty());
+    }
+
+    #[test]
+    fn orphan_group_cleanup_never_scans_or_signals_for_reused_leader() {
+        let leader = ProcessIdentity {
+            pid: 6000,
+            start_time_ticks: 100,
+        };
+        let replacement_descendant = (6200u32, 300u64);
+        let ops = FakeOrphanGroupOps::new(leader, vec![replacement_descendant]);
+        ops.mode.set(FakeLeaderMode::Reused);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        cleanup_orphan_group_verified(&ops, Some(1), &leader, deadline).expect("cleanup stops");
+        assert_eq!(ops.member_scans.get(), 0);
+        assert!(ops.signals.borrow().is_empty());
+    }
+
+    #[test]
+    fn ready_response_verdict_bounds_size_and_requires_version_json() {
+        let version_body = r#"{"firecracker_version":"1.0.0"}"#;
+        let ok_response = format!(
+            "HTTP/1.1 200 \r\nContent-Length: {}\r\n\r\n{}",
+            version_body.len(),
+            version_body
+        );
+        assert_eq!(ready_response_verdict(ok_response.as_bytes()), Some(Ok(())));
+
+        let oversized = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_READY_RESPONSE_BYTES + 1
+        );
+        assert_eq!(ready_response_verdict(oversized.as_bytes()), Some(Err(())));
+
+        let incomplete = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{{\"fire",
+            version_body.len()
+        );
+        assert_eq!(ready_response_verdict(incomplete.as_bytes()), None);
+
+        let wrong_status = "HTTP/1.1 500 Err\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(ready_response_verdict(wrong_status.as_bytes()), Some(Err(())));
+
+        let missing_version = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(ready_response_verdict(missing_version.as_bytes()), Some(Err(())));
+    }
+
+    #[test]
+    fn orphan_group_cleanup_signals_verified_descendant_then_finishes() {
+        let leader = ProcessIdentity {
+            pid: 7000,
+            start_time_ticks: 100,
+        };
+        let descendant = (7100u32, 200u64);
+        let ops = FakeOrphanGroupOps::new(leader, vec![descendant]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        cleanup_orphan_group_verified(&ops, Some(1), &leader, deadline).expect("cleanup");
+        assert_eq!(*ops.signals.borrow(), vec![descendant.0]);
+    }
 }

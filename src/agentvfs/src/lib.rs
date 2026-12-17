@@ -49,6 +49,7 @@ pub mod resource;
 pub mod retention;
 pub mod sandbox_runtime;
 pub mod sandbox_runtime_capture;
+pub mod sandbox_runtime_family;
 pub mod sandbox_runtime_process;
 pub mod session_state;
 pub mod structured_merge;

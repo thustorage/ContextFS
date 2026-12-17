@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 use agentvfs::hash::{object_hash, Hash};
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{
@@ -366,6 +367,7 @@ struct TestBackendState {
     rendezvous: Option<(CallKind, usize, Rendezvous)>,
     cas_override: Option<CasTruth>,
     processes: Vec<ProcessRecord>,
+    status_outcome: Option<(bool, Vec<ProcessRecord>)>,
 }
 
 pub struct TestBackend {
@@ -391,6 +393,7 @@ impl TestBackend {
                 rendezvous: None,
                 cas_override: None,
                 processes: Vec::new(),
+                status_outcome: None,
             }),
         }
     }
@@ -445,6 +448,10 @@ impl TestBackend {
 
     pub fn set_cas_truth(&self, cas: CasTruth) {
         lock(&self.state).cas_override = Some(cas);
+    }
+
+    pub fn set_status_outcome(&self, processes_running: bool, processes: Vec<ProcessRecord>) {
+        lock(&self.state).status_outcome = Some((processes_running, processes));
     }
 
     fn key(call: &BackendCall<'_>) -> (String, u64) {
@@ -534,10 +541,18 @@ impl SandboxBackend for TestBackend {
 
     fn status(&self, call: &BackendCall<'_>) -> Result<BackendStatusOutcome, RuntimeError> {
         self.enter(CallKind::Status, call, None)?;
-        Ok(BackendStatusOutcome {
-            processes_running: true,
-            processes: self.processes(),
-        })
+        let state = lock(&self.state);
+        if let Some((processes_running, processes)) = &state.status_outcome {
+            Ok(BackendStatusOutcome {
+                processes_running: *processes_running,
+                processes: processes.clone(),
+            })
+        } else {
+            Ok(BackendStatusOutcome {
+                processes_running: true,
+                processes: state.processes.clone(),
+            })
+        }
     }
 
     fn checkpoint(&self, call: &BackendCall<'_>) -> Result<BackendCheckpointOutcome, RuntimeError> {
@@ -630,4 +645,81 @@ impl SandboxBackend for TestBackend {
             processes,
         })
     }
+}
+
+pub fn mock_checkpoint_commit(sandbox_id: &str, generation: u64, counter: u64) -> Hash {
+    let seed = format!("{sandbox_id}:{generation}:{counter}");
+    object_hash(b"test-commit", seed.as_bytes())
+}
+
+pub fn find_process_state_files(state_dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(state_dir).expect("read state dir") {
+        let entry = entry.expect("entry");
+        if entry.file_type().unwrap().is_dir() {
+            let candidate = entry.path().join("process-state.json");
+            if candidate.exists() {
+                files.push(candidate);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+pub fn find_single_process_state_file(state_dir: &Path) -> PathBuf {
+    let files = find_process_state_files(state_dir);
+    assert_eq!(files.len(), 1, "expected one sandbox state file: {files:?}");
+    files.into_iter().next().unwrap()
+}
+
+pub fn ops_files_for_state_file(state_file: &Path) -> Vec<PathBuf> {
+    let ops_dir = state_file.parent().unwrap().join("ops");
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&ops_dir) {
+        for entry in entries {
+            let entry = entry.expect("ops entry");
+            if entry.file_type().unwrap().is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with('.') {
+                    files.push(entry.path());
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+pub fn dir_non_hidden_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries {
+            let entry = entry.expect("entry");
+            if entry.file_type().unwrap().is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with('.') {
+                    total += entry.metadata().expect("metadata").len();
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Make the next M19 state writes fail by replacing the state file with a
+/// directory; returns the backup path holding the previous state file.
+pub fn block_state_writes(state_file: &Path) -> PathBuf {
+    let backup = state_file.with_file_name("process-state.json.bak");
+    std::fs::rename(state_file, &backup).expect("backup state file");
+    std::fs::create_dir(state_file).expect("create blocking directory");
+    backup
+}
+
+pub fn restore_state_writes(state_file: &Path, backup: &Path) {
+    let metadata = std::fs::metadata(state_file).expect("blocked state path");
+    if metadata.is_dir() {
+        std::fs::remove_dir(state_file).expect("remove blocking directory");
+    }
+    std::fs::rename(backup, state_file).expect("restore state file");
 }

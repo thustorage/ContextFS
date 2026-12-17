@@ -62,12 +62,14 @@ fn per_sandbox_operation_lock_returns_busy_and_serializes() {
         "checkpoint did not reach backend"
     );
 
-    let in_flight = expect_status(expect_ok(service.handle_request(request(
-        "busy-status",
-        &sb,
-        OperationBody::Status,
-    ))));
-    assert_eq!(in_flight.state, SandboxState::Checkpointing);
+    let busy_status =
+        expect_error(service.handle_request(request("busy-status", &sb, OperationBody::Status)));
+    assert_eq!(
+        busy_status,
+        RuntimeError::Busy {
+            state: SandboxState::Checkpointing
+        }
+    );
 
     let busy = expect_error(service.handle_request(request("busy-stop", &sb, OperationBody::Stop)));
     assert_eq!(

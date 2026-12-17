@@ -160,7 +160,10 @@ fn restart_classifies_active_state_failed_and_recovers_from_cas() {
     assert_eq!(report.head, Some(commit));
     assert_eq!(report.checkpoints.len(), 1);
     assert_eq!(report.checkpoints[0].commit, commit);
-    assert!(!report.cache_rebuilt);
+    assert!(
+        report.cache_rebuilt,
+        "checkpoint catalog is rebuilt from CAS after restart, not persisted in the capped record"
+    );
     assert!(report.orphaned_commits.is_empty());
     assert!(matches!(
         report.pending,

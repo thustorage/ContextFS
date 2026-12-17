@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -328,6 +329,42 @@ fn fixed_worker_pool_serves_other_sandboxes_and_does_not_leak_threads_or_fds() {
         baseline.fds,
         after.fds
     );
+}
+
+#[test]
+fn injected_accept_error_exits_outer_serve_loop_and_cleans_up() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("err");
+    let backend = Arc::new(TestBackend::new());
+    let service = open_service(&dir, backend);
+    let socket = dir.join("c.sock");
+    let server = RuntimeServer::bind(RuntimeServerConfig::new(&socket, 2), service).expect("bind");
+    let injector = server.accept_error_injector();
+    let flag = server.shutdown_flag();
+    let (tx, rx) = mpsc::channel();
+    let serve_thread = thread::spawn(move || {
+        let result = server.serve();
+        let _ = tx.send(result);
+    });
+    assert!(wait_until(Duration::from_secs(3), || {
+        probe_unix_socket(&socket).unwrap() == SocketProbe::Live
+    }));
+
+    injector.trigger();
+    let result = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("fatal accept error must break the outer serve loop promptly");
+    let error = result.expect_err("serve must return the injected accept error");
+    match error {
+        ProcessError::SocketIo { path, reason } => {
+            assert_eq!(path, socket.display().to_string());
+            assert!(reason.contains("accept"), "unexpected reason: {reason}");
+        }
+        other => panic!("unexpected serve error: {other:?}"),
+    }
+    serve_thread.join().expect("serve thread joins");
+    assert_eq!(probe_unix_socket(&socket).unwrap(), SocketProbe::Absent);
+    assert!(!flag.is_signaled());
 }
 
 #[test]

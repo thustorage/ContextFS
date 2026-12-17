@@ -22,13 +22,13 @@
 //! per-sandbox supervisor thread is introduced.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
@@ -64,6 +64,10 @@ const FALLBACK_OPERATION_ID: &str = "invalid-request";
 const SOCKET_IO_TIMEOUT_MS: u64 = 30_000;
 const POLL_TIMEOUT_MS: i32 = 100;
 const READ_CHUNK_BYTES: usize = 8192;
+const OPERATIONS_DIR_NAME: &str = "ops";
+const MAX_OPERATION_RECORD_BYTES: u64 = 4 << 20;
+
+static OPERATION_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default fixed worker pool size: available parallelism capped at 16.
 pub fn default_worker_count() -> usize {
@@ -192,12 +196,14 @@ pub struct BackendRecoverOutcome {
 
 /// Synchronous backend boundary for the Firecracker `fs_only` lifecycle.
 ///
-/// Implementations must be `Send + Sync` because the fixed worker pool may
-/// call into the backend concurrently for different sandboxes; the service
-/// serializes calls for one sandbox through its per-sandbox operation lock.
-/// Methods receive no `RuntimeService` state handles: process supervision
-/// (for example the Phase 1 `ProcessSupervisor`) is owned by the backend and
-/// returned as rebuildable [`ProcessRecord`] entries.
+/// Implementations must be `Send + Sync`: the fixed worker pool may call the
+/// backend concurrently for different sandboxes, while every call for one
+/// sandbox — including [`SandboxBackend::status`] — is serialized through
+/// that sandbox's operation lock. A concurrent request for a busy sandbox
+/// returns `Busy(state)` without entering the backend. Methods receive no
+/// `RuntimeService` state handles: process supervision (for example the
+/// Phase 1 `ProcessSupervisor`) is owned by the backend and returned as
+/// rebuildable [`ProcessRecord`] entries.
 pub trait SandboxBackend: Send + Sync {
     fn create(&self, call: &BackendCall<'_>) -> Result<BackendCreateOutcome, RuntimeError>;
     fn start(&self, call: &BackendCall<'_>) -> Result<BackendStartOutcome, RuntimeError>;
@@ -348,13 +354,19 @@ struct PersistedSandbox {
     state: SandboxState,
     config: RuntimeConfigV1,
     last_published: Option<CheckpointRef>,
-    committed_checkpoints: Vec<CheckpointRef>,
     cached_head: Option<Hash>,
-    cached_checkpoints: Vec<PublishedCheckpoint>,
     cached_receipt: Option<CheckpointReceipt>,
-    recorded_operations: Vec<RecordedOperation>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedOperations {
+    format: u32,
+    op_id: String,
+    records: Vec<RecordedOperation>,
+}
+
+#[derive(Clone)]
 struct SandboxInner {
     state: SandboxState,
     config: Option<RuntimeConfigV1>,
@@ -364,7 +376,6 @@ struct SandboxInner {
     cached_head: Option<Hash>,
     cached_checkpoints: Vec<PublishedCheckpoint>,
     cached_receipt: Option<CheckpointReceipt>,
-    recorded_operations: Vec<RecordedOperation>,
     processes: Vec<ProcessRecord>,
 }
 
@@ -379,7 +390,6 @@ impl SandboxInner {
             cached_head: None,
             cached_checkpoints: Vec::new(),
             cached_receipt: None,
-            recorded_operations: Vec::new(),
             processes: Vec::new(),
         }
     }
@@ -421,6 +431,19 @@ fn classify_restart_state(state: SandboxState) -> SandboxState {
     }
 }
 
+fn status_requires_healthy_processes(state: SandboxState) -> bool {
+    matches!(
+        state,
+        SandboxState::Preparing
+            | SandboxState::Running
+            | SandboxState::Checkpointing
+            | SandboxState::CapturedPending
+            | SandboxState::CapturedLanded
+            | SandboxState::Restoring
+            | SandboxState::Forking
+    )
+}
+
 fn persist_slot(slot: &SandboxSlot, inner: &SandboxInner) -> Result<(), ProcessError> {
     let Some(config) = &inner.config else {
         return Ok(());
@@ -432,11 +455,8 @@ fn persist_slot(slot: &SandboxSlot, inner: &SandboxInner) -> Result<(), ProcessE
         state: inner.state,
         config: config.clone(),
         last_published: inner.last_published.clone(),
-        committed_checkpoints: inner.committed_checkpoints.clone(),
         cached_head: inner.cached_head,
-        cached_checkpoints: inner.cached_checkpoints.clone(),
         cached_receipt: inner.cached_receipt.clone(),
-        recorded_operations: inner.recorded_operations.clone(),
     };
     let cache = serde_json::to_value(&persisted).map_err(|error| ProcessError::StateIo {
         path: state_path.clone(),
@@ -454,21 +474,248 @@ fn persist_slot(slot: &SandboxSlot, inner: &SandboxInner) -> Result<(), ProcessE
     slot.store.write(&record)
 }
 
+fn operation_record_path(slot: &SandboxSlot, op_id: &OperationId) -> PathBuf {
+    let digest = blake3::hash(op_id.as_str().as_bytes()).to_hex();
+    slot.slot_dir
+        .join(OPERATIONS_DIR_NAME)
+        .join(format!("op-{}.json", digest.as_str()))
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), ProcessError> {
+    let path_display = path.display().to_string();
+    let dir = path.parent().ok_or_else(|| ProcessError::StateIo {
+        path: path_display.clone(),
+        reason: "state path has no parent directory".into(),
+    })?;
+    fs::create_dir_all(dir).map_err(|error| ProcessError::StateIo {
+        path: path_display.clone(),
+        reason: format!("create parent: {error}"),
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let counter = OPERATION_TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = dir.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        counter
+    ));
+    let result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(ProcessError::StateIo {
+            path: path_display,
+            reason: error.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn load_operation_records(
+    slot: &SandboxSlot,
+    op_id: &OperationId,
+) -> Result<Vec<RecordedOperation>, ProcessError> {
+    let path = operation_record_path(slot, op_id);
+    let path_display = path.display().to_string();
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(ProcessError::StateIo {
+                path: path_display,
+                reason: error.to_string(),
+            })
+        }
+    };
+    let metadata = file.metadata().map_err(|error| ProcessError::StateIo {
+        path: path_display.clone(),
+        reason: error.to_string(),
+    })?;
+    if metadata.len() > MAX_OPERATION_RECORD_BYTES {
+        return Err(ProcessError::StateCorrupt {
+            path: path_display,
+            reason: format!(
+                "operation record is {} bytes, over the {MAX_OPERATION_RECORD_BYTES}-byte cap",
+                metadata.len()
+            ),
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_OPERATION_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ProcessError::StateIo {
+            path: path_display.clone(),
+            reason: error.to_string(),
+        })?;
+    if bytes.len() as u64 > MAX_OPERATION_RECORD_BYTES {
+        return Err(ProcessError::StateCorrupt {
+            path: path_display,
+            reason: format!("operation record exceeds {MAX_OPERATION_RECORD_BYTES} bytes"),
+        });
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| ProcessError::StateCorrupt {
+            path: path_display.clone(),
+            reason: format!("malformed operation record JSON: {error}"),
+        })?;
+    let persisted: PersistedOperations =
+        serde_json::from_value(value).map_err(|error| ProcessError::StateCorrupt {
+            path: path_display.clone(),
+            reason: format!("invalid operation record shape: {error}"),
+        })?;
+    if persisted.format != SERVICE_STATE_FORMAT_VERSION {
+        return Err(ProcessError::StateCorrupt {
+            path: path_display,
+            reason: format!("unsupported operation record format {}", persisted.format),
+        });
+    }
+    if persisted.op_id != op_id.as_str() {
+        return Err(ProcessError::StateCorrupt {
+            path: path_display,
+            reason: "operation record op_id does not match its key".into(),
+        });
+    }
+    if persisted
+        .records
+        .iter()
+        .any(|record| record.request.op_id != *op_id)
+    {
+        return Err(ProcessError::StateCorrupt {
+            path: path_display,
+            reason: "operation record contains a mismatched operation id".into(),
+        });
+    }
+    Ok(persisted.records)
+}
+
+struct OperationRecordWrite {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
+}
+
+fn write_operation_record(
+    slot: &SandboxSlot,
+    op_id: &OperationId,
+    records: &[RecordedOperation],
+) -> Result<OperationRecordWrite, ProcessError> {
+    let path = operation_record_path(slot, op_id);
+    let path_display = path.display().to_string();
+    let previous = match fs::read(&path) {
+        Ok(bytes) if bytes.len() as u64 <= MAX_OPERATION_RECORD_BYTES => Some(bytes),
+        Ok(_) => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ProcessError::StateIo {
+                path: path_display,
+                reason: error.to_string(),
+            })
+        }
+    };
+    let persisted = PersistedOperations {
+        format: SERVICE_STATE_FORMAT_VERSION,
+        op_id: op_id.as_str().to_string(),
+        records: records.to_vec(),
+    };
+    let mut bytes = serde_json::to_vec(&persisted).map_err(|error| ProcessError::StateIo {
+        path: path_display.clone(),
+        reason: format!("serialize operation records: {error}"),
+    })?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_OPERATION_RECORD_BYTES {
+        return Err(ProcessError::StateIo {
+            path: path_display,
+            reason: format!(
+                "operation record is {} bytes, over the {MAX_OPERATION_RECORD_BYTES}-byte cap",
+                bytes.len()
+            ),
+        });
+    }
+    write_atomic_file(&path, &bytes)?;
+    Ok(OperationRecordWrite { path, previous })
+}
+
+fn restore_operation_record(write: OperationRecordWrite) {
+    match write.previous {
+        Some(bytes) => {
+            let _ = write_atomic_file(&write.path, &bytes);
+        }
+        None => {
+            let _ = fs::remove_file(&write.path);
+        }
+    }
+}
+
 fn mark_failed(slot: &SandboxSlot) {
     let mut inner = lock_unpoisoned(&slot.inner);
     inner.state = SandboxState::Failed;
     let _ = persist_slot(slot, &inner);
 }
 
-fn commit_inner(slot: &SandboxSlot, inner: &mut SandboxInner) -> Result<(), RuntimeError> {
-    match persist_slot(slot, inner) {
-        Ok(()) => Ok(()),
+fn rollback_inner(slot: &SandboxSlot, before: &SandboxInner) {
+    let mut inner = lock_unpoisoned(&slot.inner);
+    *inner = before.clone();
+    let _ = persist_slot(slot, &inner);
+}
+
+fn apply_transition_state(
+    slot: &SandboxSlot,
+    before: &SandboxInner,
+    mutate: impl FnOnce(&mut SandboxInner),
+) -> Result<(), RuntimeError> {
+    let mut inner = lock_unpoisoned(&slot.inner);
+    let mut next = before.clone();
+    mutate(&mut next);
+    match persist_slot(slot, &next) {
+        Ok(()) => {
+            *inner = next;
+            Ok(())
+        }
         Err(error) => {
-            inner.state = SandboxState::Failed;
-            let _ = persist_slot(slot, inner);
+            *inner = before.clone();
+            let _ = persist_slot(slot, &inner);
             Err(RuntimeError::from(error))
         }
     }
+}
+
+fn commit_operation(
+    slot: &SandboxSlot,
+    before: &SandboxInner,
+    next: SandboxInner,
+    op_id: &OperationId,
+    existing_records: &[RecordedOperation],
+    record: RecordedOperation,
+) -> Result<(), RuntimeError> {
+    let mut records = existing_records.to_vec();
+    records.push(record);
+    let op_write = match write_operation_record(slot, op_id, &records) {
+        Ok(write) => write,
+        Err(error) => {
+            rollback_inner(slot, before);
+            return Err(RuntimeError::from(error));
+        }
+    };
+    if let Err(error) = persist_slot(slot, &next) {
+        restore_operation_record(op_write);
+        rollback_inner(slot, before);
+        return Err(RuntimeError::from(error));
+    }
+    let mut inner = lock_unpoisoned(&slot.inner);
+    *inner = next;
+    Ok(())
 }
 
 /// One host-level synchronous runtime service. All mutable per-sandbox
@@ -569,11 +816,10 @@ impl RuntimeService {
                     config: Some(persisted.config),
                     capture_mode,
                     last_published: persisted.last_published,
-                    committed_checkpoints: persisted.committed_checkpoints,
+                    committed_checkpoints: Vec::new(),
                     cached_head: persisted.cached_head,
-                    cached_checkpoints: persisted.cached_checkpoints,
+                    cached_checkpoints: Vec::new(),
                     cached_receipt: persisted.cached_receipt,
-                    recorded_operations: persisted.recorded_operations,
                     processes: record.processes,
                 }),
             });
@@ -687,20 +933,6 @@ impl RuntimeService {
             request.sandbox.sandbox_id.as_str().to_string(),
             request.sandbox.generation,
         );
-        if kind == OperationKind::Status {
-            let slot = {
-                let table = lock_unpoisoned(&self.sandboxes);
-                table.get(&key).cloned()
-            };
-            let Some(slot) = slot else {
-                return Err(RuntimeError::InvalidState {
-                    state: SandboxState::Created,
-                    operation: OperationKind::Status,
-                    reason: "unknown sandbox handle; create the sandbox first".into(),
-                });
-            };
-            return self.status_request(&slot, request);
-        }
         let slot = {
             let mut table = lock_unpoisoned(&self.sandboxes);
             if let Some(slot) = table.get(&key) {
@@ -726,38 +958,55 @@ impl RuntimeService {
             }
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
-        let plan = {
+        let recorded = load_operation_records(&slot, &request.op_id).map_err(RuntimeError::from)?;
+        let (state, capture_mode, committed) = {
             let inner = lock_unpoisoned(&slot.inner);
-            let ctx = OperationContext {
-                state: inner.state,
-                capture_mode: inner.capture_mode,
-                pending: None,
-                committed_checkpoints: &inner.committed_checkpoints,
-                recorded_operations: &inner.recorded_operations,
-                busy: false,
-            };
-            plan_operation(&ctx, request)
+            (
+                inner.state,
+                inner.capture_mode,
+                inner.committed_checkpoints.clone(),
+            )
         };
-        let transition = match plan? {
+        let ctx = OperationContext {
+            state,
+            capture_mode,
+            pending: None,
+            committed_checkpoints: &committed,
+            recorded_operations: &recorded,
+            busy: false,
+        };
+        let transition = match plan_operation(&ctx, request)? {
             OperationPlan::Replay { receipt, .. } => return Ok(*receipt),
             OperationPlan::Apply(transition) => transition,
         };
         match &request.body {
-            OperationBody::Create { config } => self.apply_create(&slot, request, config),
-            OperationBody::Start => self.apply_start(&slot, request, transition.to),
-            OperationBody::Checkpoint => self.apply_checkpoint(&slot, request, transition.to),
+            OperationBody::Status => self.status_request(&slot, request),
+            OperationBody::Create { config } => {
+                self.apply_create(&slot, request, config, &recorded)
+            }
+            OperationBody::Start => self.apply_start(&slot, request, transition.to, &recorded),
+            OperationBody::Checkpoint => {
+                self.apply_checkpoint(&slot, request, transition.to, &recorded)
+            }
             OperationBody::Rollback {
                 target,
                 mode: ResumeMode::Inplace,
-            } => self.apply_rollback_inplace(&slot, request, target, transition.to),
-            OperationBody::Stop => {
-                self.apply_stop(&slot, request, OperationKind::Stop, transition.to)
-            }
-            OperationBody::Kill => {
-                self.apply_stop(&slot, request, OperationKind::Kill, transition.to)
-            }
-            OperationBody::Recover => self.apply_recover(&slot, request, transition.to),
-            OperationBody::Status => unreachable!("status handled before mutation planning"),
+            } => self.apply_rollback_inplace(&slot, request, target, transition.to, &recorded),
+            OperationBody::Stop => self.apply_stop(
+                &slot,
+                request,
+                OperationKind::Stop,
+                transition.to,
+                &recorded,
+            ),
+            OperationBody::Kill => self.apply_stop(
+                &slot,
+                request,
+                OperationKind::Kill,
+                transition.to,
+                &recorded,
+            ),
+            OperationBody::Recover => self.apply_recover(&slot, request, transition.to, &recorded),
             OperationBody::Land { .. }
             | OperationBody::Restore { .. }
             | OperationBody::Fork { .. }
@@ -797,32 +1046,10 @@ impl RuntimeService {
         slot: &SandboxSlot,
         request: &RuntimeRequest,
     ) -> Result<Receipt, RuntimeError> {
-        let (state, capture_mode, config, last_published, committed, recorded) = {
-            let inner = lock_unpoisoned(&slot.inner);
-            (
-                inner.state,
-                inner.capture_mode,
-                inner.config.clone(),
-                inner.last_published.clone(),
-                inner.committed_checkpoints.clone(),
-                inner.recorded_operations.clone(),
-            )
-        };
-        let ctx = OperationContext {
-            state,
-            capture_mode,
-            pending: None,
-            committed_checkpoints: &committed,
-            recorded_operations: &recorded,
-            busy: false,
-        };
-        match plan_operation(&ctx, request)? {
-            OperationPlan::Replay { receipt, .. } => return Ok(*receipt),
-            OperationPlan::Apply(_) => {}
-        }
-        let Some(config) = config else {
+        let before = lock_unpoisoned(&slot.inner).clone();
+        let Some(config) = before.config.clone() else {
             return Err(RuntimeError::InvalidState {
-                state,
+                state: before.state,
                 operation: OperationKind::Status,
                 reason: "sandbox has no configuration".into(),
             });
@@ -838,14 +1065,27 @@ impl RuntimeService {
             handle: &slot.handle,
             config: &config,
             paths: &paths,
-            last_published: last_published.as_ref(),
-            committed_checkpoints: &committed,
+            last_published: before.last_published.as_ref(),
+            committed_checkpoints: &before.committed_checkpoints,
         };
-        self.backend.status(&call)?;
+        let outcome = self.backend.status(&call)?;
+        let processes_running = outcome.processes_running;
+        let mut next = before.clone();
+        next.processes = outcome.processes;
+        if !processes_running && status_requires_healthy_processes(before.state) {
+            next.state = SandboxState::Failed;
+        }
+        if let Err(error) = persist_slot(slot, &next) {
+            return Err(RuntimeError::from(error));
+        }
+        let state = next.state;
+        let last_published = next.last_published.clone();
+        let mut inner = lock_unpoisoned(&slot.inner);
+        *inner = next;
         Ok(Receipt::Status(StatusReceipt {
             sandbox: slot.handle.clone(),
             state,
-            capture_mode,
+            capture_mode: before.capture_mode,
             last_published,
             pending: None,
         }))
@@ -856,6 +1096,7 @@ impl RuntimeService {
         slot: &SandboxSlot,
         request: &RuntimeRequest,
         config: &RuntimeConfigV1,
+        recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
         let sockets = config
             .derived_sockets()
@@ -863,17 +1104,13 @@ impl RuntimeService {
                 reason: error.to_string(),
             })?;
         let paths = SandboxPaths::from_config(&slot.slot_dir, config, sockets);
-        {
-            let mut inner = lock_unpoisoned(&slot.inner);
+        let before = lock_unpoisoned(&slot.inner).clone();
+        let prepared_config = config.clone();
+        apply_transition_state(slot, &before, |inner| {
             inner.state = SandboxState::Preparing;
-            inner.config = Some(config.clone());
+            inner.config = Some(prepared_config);
             inner.capture_mode = config.mem.capture;
-            if let Err(error) = persist_slot(slot, &inner) {
-                inner.state = SandboxState::Failed;
-                let _ = persist_slot(slot, &inner);
-                return Err(RuntimeError::from(error));
-            }
-        }
+        })?;
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
@@ -895,14 +1132,22 @@ impl RuntimeService {
             operation: OperationKind::Create,
             state: SandboxState::Preparing,
         });
-        let mut inner = lock_unpoisoned(&slot.inner);
-        inner.state = SandboxState::Preparing;
-        inner.processes = outcome.processes;
-        inner.recorded_operations.push(RecordedOperation {
-            request: request.clone(),
-            receipt: receipt.clone(),
-        });
-        commit_inner(slot, &mut inner)?;
+        let mut next = before.clone();
+        next.state = SandboxState::Preparing;
+        next.config = Some(config.clone());
+        next.capture_mode = config.mem.capture;
+        next.processes = outcome.processes;
+        commit_operation(
+            slot,
+            &before,
+            next,
+            &request.op_id,
+            recorded,
+            RecordedOperation {
+                request: request.clone(),
+                receipt: receipt.clone(),
+            },
+        )?;
         Ok(receipt)
     }
 
@@ -911,22 +1156,17 @@ impl RuntimeService {
         slot: &SandboxSlot,
         request: &RuntimeRequest,
         final_state: SandboxState,
+        recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
+        let before = lock_unpoisoned(&slot.inner).clone();
         let (config, paths) = self.config_and_paths(slot, OperationKind::Start)?;
-        let (last_published, committed) = {
-            let inner = lock_unpoisoned(&slot.inner);
-            (
-                inner.last_published.clone(),
-                inner.committed_checkpoints.clone(),
-            )
-        };
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
             config: &config,
             paths: &paths,
-            last_published: last_published.as_ref(),
-            committed_checkpoints: &committed,
+            last_published: before.last_published.as_ref(),
+            committed_checkpoints: &before.committed_checkpoints,
         };
         let outcome = match self.backend.start(&call) {
             Ok(outcome) => outcome,
@@ -941,14 +1181,20 @@ impl RuntimeService {
             operation: OperationKind::Start,
             state: final_state,
         });
-        let mut inner = lock_unpoisoned(&slot.inner);
-        inner.state = final_state;
-        inner.processes = outcome.processes;
-        inner.recorded_operations.push(RecordedOperation {
-            request: request.clone(),
-            receipt: receipt.clone(),
-        });
-        commit_inner(slot, &mut inner)?;
+        let mut next = before.clone();
+        next.state = final_state;
+        next.processes = outcome.processes;
+        commit_operation(
+            slot,
+            &before,
+            next,
+            &request.op_id,
+            recorded,
+            RecordedOperation {
+                request: request.clone(),
+                receipt: receipt.clone(),
+            },
+        )?;
         Ok(receipt)
     }
 
@@ -957,27 +1203,18 @@ impl RuntimeService {
         slot: &SandboxSlot,
         request: &RuntimeRequest,
         intermediate: SandboxState,
+        recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
-        {
-            let mut inner = lock_unpoisoned(&slot.inner);
-            inner.state = intermediate;
-            commit_inner(slot, &mut inner)?;
-        }
+        let before = lock_unpoisoned(&slot.inner).clone();
+        apply_transition_state(slot, &before, |inner| inner.state = intermediate)?;
         let (config, paths) = self.config_and_paths(slot, OperationKind::Checkpoint)?;
-        let (last_published, committed) = {
-            let inner = lock_unpoisoned(&slot.inner);
-            (
-                inner.last_published.clone(),
-                inner.committed_checkpoints.clone(),
-            )
-        };
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
             config: &config,
             paths: &paths,
-            last_published: last_published.as_ref(),
-            committed_checkpoints: &committed,
+            last_published: before.last_published.as_ref(),
+            committed_checkpoints: &before.committed_checkpoints,
         };
         let outcome = match self.backend.checkpoint(&call) {
             Ok(outcome) => outcome,
@@ -1022,30 +1259,36 @@ impl RuntimeService {
             runtime_compat: None,
         };
         let receipt = Receipt::Checkpoint(checkpoint_receipt.clone());
-        let mut inner = lock_unpoisoned(&slot.inner);
-        inner.state = SandboxState::Running;
-        if !inner.committed_checkpoints.iter().any(|candidate| {
+        let mut next = before.clone();
+        next.state = SandboxState::Running;
+        if !next.committed_checkpoints.iter().any(|candidate| {
             candidate.commit == checkpoint_ref.commit
                 && candidate.manifest == checkpoint_ref.manifest
         }) {
-            inner.committed_checkpoints.push(checkpoint_ref.clone());
+            next.committed_checkpoints.push(checkpoint_ref.clone());
         }
-        if !inner
+        if !next
             .cached_checkpoints
             .iter()
             .any(|candidate| candidate.commit == published.commit)
         {
-            inner.cached_checkpoints.push(published);
+            next.cached_checkpoints.push(published);
         }
-        inner.cached_head = Some(outcome.commit);
-        inner.cached_receipt = Some(checkpoint_receipt);
-        inner.last_published = Some(checkpoint_ref);
-        inner.processes = outcome.processes;
-        inner.recorded_operations.push(RecordedOperation {
-            request: request.clone(),
-            receipt: receipt.clone(),
-        });
-        commit_inner(slot, &mut inner)?;
+        next.cached_head = Some(outcome.commit);
+        next.cached_receipt = Some(checkpoint_receipt);
+        next.last_published = Some(checkpoint_ref);
+        next.processes = outcome.processes;
+        commit_operation(
+            slot,
+            &before,
+            next,
+            &request.op_id,
+            recorded,
+            RecordedOperation {
+                request: request.clone(),
+                receipt: receipt.clone(),
+            },
+        )?;
         Ok(receipt)
     }
 
@@ -1055,27 +1298,18 @@ impl RuntimeService {
         request: &RuntimeRequest,
         target: &CheckpointRef,
         intermediate: SandboxState,
+        recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
-        {
-            let mut inner = lock_unpoisoned(&slot.inner);
-            inner.state = intermediate;
-            commit_inner(slot, &mut inner)?;
-        }
+        let before = lock_unpoisoned(&slot.inner).clone();
+        apply_transition_state(slot, &before, |inner| inner.state = intermediate)?;
         let (config, paths) = self.config_and_paths(slot, OperationKind::Rollback)?;
-        let (last_published, committed) = {
-            let inner = lock_unpoisoned(&slot.inner);
-            (
-                inner.last_published.clone(),
-                inner.committed_checkpoints.clone(),
-            )
-        };
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
             config: &config,
             paths: &paths,
-            last_published: last_published.as_ref(),
-            committed_checkpoints: &committed,
+            last_published: before.last_published.as_ref(),
+            committed_checkpoints: &before.committed_checkpoints,
         };
         let outcome = match self.backend.rollback_inplace(&call, target) {
             Ok(outcome) => outcome,
@@ -1100,16 +1334,22 @@ impl RuntimeService {
             return Err(error);
         }
         let receipt = Receipt::Rollback(rollback_receipt);
-        let mut inner = lock_unpoisoned(&slot.inner);
-        inner.state = SandboxState::Running;
-        inner.last_published = Some(target.clone());
-        inner.cached_head = Some(target.commit);
-        inner.processes = outcome.processes;
-        inner.recorded_operations.push(RecordedOperation {
-            request: request.clone(),
-            receipt: receipt.clone(),
-        });
-        commit_inner(slot, &mut inner)?;
+        let mut next = before.clone();
+        next.state = SandboxState::Running;
+        next.last_published = Some(target.clone());
+        next.cached_head = Some(target.commit);
+        next.processes = outcome.processes;
+        commit_operation(
+            slot,
+            &before,
+            next,
+            &request.op_id,
+            recorded,
+            RecordedOperation {
+                request: request.clone(),
+                receipt: receipt.clone(),
+            },
+        )?;
         Ok(receipt)
     }
 
@@ -1119,27 +1359,24 @@ impl RuntimeService {
         request: &RuntimeRequest,
         operation: OperationKind,
         intermediate: SandboxState,
+        recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
+        // Stop/kill must always reach backend cleanup even if state
+        // persistence is failing; keep the transitional state in memory only
+        // and persist the terminal result after cleanup.
+        let before = lock_unpoisoned(&slot.inner).clone();
         {
             let mut inner = lock_unpoisoned(&slot.inner);
             inner.state = intermediate;
-            commit_inner(slot, &mut inner)?;
         }
         let (config, paths) = self.config_and_paths(slot, operation)?;
-        let (last_published, committed) = {
-            let inner = lock_unpoisoned(&slot.inner);
-            (
-                inner.last_published.clone(),
-                inner.committed_checkpoints.clone(),
-            )
-        };
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
             config: &config,
             paths: &paths,
-            last_published: last_published.as_ref(),
-            committed_checkpoints: &committed,
+            last_published: before.last_published.as_ref(),
+            committed_checkpoints: &before.committed_checkpoints,
         };
         let outcome = match if operation == OperationKind::Stop {
             self.backend.stop(&call)
@@ -1158,14 +1395,20 @@ impl RuntimeService {
             operation,
             state: SandboxState::Stopped,
         });
-        let mut inner = lock_unpoisoned(&slot.inner);
-        inner.state = SandboxState::Stopped;
-        inner.processes = outcome.processes;
-        inner.recorded_operations.push(RecordedOperation {
-            request: request.clone(),
-            receipt: receipt.clone(),
-        });
-        commit_inner(slot, &mut inner)?;
+        let mut next = before.clone();
+        next.state = SandboxState::Stopped;
+        next.processes = outcome.processes;
+        commit_operation(
+            slot,
+            &before,
+            next,
+            &request.op_id,
+            recorded,
+            RecordedOperation {
+                request: request.clone(),
+                receipt: receipt.clone(),
+            },
+        )?;
         Ok(receipt)
     }
 
@@ -1174,25 +1417,17 @@ impl RuntimeService {
         slot: &SandboxSlot,
         request: &RuntimeRequest,
         final_state: SandboxState,
+        recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
+        let before = lock_unpoisoned(&slot.inner).clone();
         let (config, paths) = self.config_and_paths(slot, OperationKind::Recover)?;
-        let (last_published, committed, cached_head, cached_checkpoints, cached_receipt) = {
-            let inner = lock_unpoisoned(&slot.inner);
-            (
-                inner.last_published.clone(),
-                inner.committed_checkpoints.clone(),
-                inner.cached_head,
-                inner.cached_checkpoints.clone(),
-                inner.cached_receipt.clone(),
-            )
-        };
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
             config: &config,
             paths: &paths,
-            last_published: last_published.as_ref(),
-            committed_checkpoints: &committed,
+            last_published: before.last_published.as_ref(),
+            committed_checkpoints: &before.committed_checkpoints,
         };
         let outcome = match self.backend.recover(&call) {
             Ok(outcome) => outcome,
@@ -1203,9 +1438,9 @@ impl RuntimeService {
         };
         let cache = RuntimeCacheState {
             sandbox: slot.handle.clone(),
-            cached_head,
-            cached_checkpoints,
-            cached_receipt,
+            cached_head: before.cached_head,
+            cached_checkpoints: before.cached_checkpoints.clone(),
+            cached_receipt: before.cached_receipt.clone(),
             pending: None,
         };
         let report = reconcile_recovery(&outcome.cas, &cache);
@@ -1234,21 +1469,27 @@ impl RuntimeService {
         let cached_checkpoints = report.checkpoints.clone();
         let cache_rebuilt = report.cache_rebuilt;
         let receipt = Receipt::Recovery(report);
-        let mut inner = lock_unpoisoned(&slot.inner);
-        inner.state = final_state;
-        inner.cached_head = cached_head;
-        inner.cached_checkpoints = cached_checkpoints;
+        let mut next = before.clone();
+        next.state = final_state;
+        next.cached_head = cached_head;
+        next.cached_checkpoints = cached_checkpoints;
         if cache_rebuilt {
-            inner.cached_receipt = None;
+            next.cached_receipt = None;
         }
-        inner.committed_checkpoints = committed;
-        inner.last_published = last_published;
-        inner.processes = outcome.processes;
-        inner.recorded_operations.push(RecordedOperation {
-            request: request.clone(),
-            receipt: receipt.clone(),
-        });
-        commit_inner(slot, &mut inner)?;
+        next.committed_checkpoints = committed;
+        next.last_published = last_published;
+        next.processes = outcome.processes;
+        commit_operation(
+            slot,
+            &before,
+            next,
+            &request.op_id,
+            recorded,
+            RecordedOperation {
+                request: request.clone(),
+                receipt: receipt.clone(),
+            },
+        )?;
         Ok(receipt)
     }
 }
@@ -1327,6 +1568,27 @@ impl ShutdownFlag {
 
     pub fn is_signaled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+    }
+}
+
+/// Fault-injection handle for accept-loop regression tests. Triggering it
+/// makes the acceptor report a fatal `SocketIo` error and exit its outer
+/// serve loop (draining workers and unlinking the socket) instead of
+/// spinning on a persistent accept failure.
+#[derive(Clone)]
+pub struct AcceptErrorInjector {
+    flag: Arc<AtomicBool>,
+    wake: Option<Weak<OwnedFd>>,
+}
+
+impl AcceptErrorInjector {
+    pub fn trigger(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if let Some(wake) = &self.wake {
+            if let Some(fd) = wake.upgrade() {
+                poke_eventfd(fd.as_raw_fd());
+            }
+        }
     }
 }
 
@@ -1491,6 +1753,7 @@ pub struct RuntimeServer {
     socket_path: PathBuf,
     listener: UnixListener,
     shutdown: ShutdownFlag,
+    accept_error: Arc<AtomicBool>,
     wake: Option<Arc<OwnedFd>>,
     pool: WorkerPool,
 }
@@ -1563,6 +1826,7 @@ impl RuntimeServer {
         }
         let wake = make_wake_eventfd().map(Arc::new);
         let shutdown = ShutdownFlag::new(wake.as_ref().map(Arc::downgrade));
+        let accept_error = Arc::new(AtomicBool::new(false));
         let pool = match WorkerPool::new(config.workers, Arc::clone(&service), wake.clone()) {
             Ok(pool) => pool,
             Err(error) => {
@@ -1574,6 +1838,7 @@ impl RuntimeServer {
             socket_path: config.socket_path,
             listener,
             shutdown,
+            accept_error,
             wake,
             pool,
         })
@@ -1587,16 +1852,31 @@ impl RuntimeServer {
         self.shutdown.clone()
     }
 
+    pub fn accept_error_injector(&self) -> AcceptErrorInjector {
+        AcceptErrorInjector {
+            flag: Arc::clone(&self.accept_error),
+            wake: self.wake.as_ref().map(Arc::downgrade),
+        }
+    }
+
     /// Run the acceptor until the shutdown flag is signalled. On exit all
     /// queued/in-flight requests drain, workers are joined, the listening
-    /// socket is unlinked, and the eventfd is closed.
+    /// socket is unlinked, and the eventfd is closed. Fatal accept errors
+    /// leave the outer loop with a diagnostic `SocketIo` error.
     pub fn serve(mut self) -> Result<(), ProcessError> {
         let mut connections: BTreeMap<usize, PendingConn> = BTreeMap::new();
         let mut next_id = 0usize;
         let mut serve_error: Option<ProcessError> = None;
-        loop {
+        'serve: loop {
             if self.shutdown.is_signaled() {
                 break;
+            }
+            if self.accept_error.load(Ordering::SeqCst) {
+                serve_error = Some(ProcessError::SocketIo {
+                    path: self.socket_path.display().to_string(),
+                    reason: "injected accept error".into(),
+                });
+                break 'serve;
             }
             // Retry any lines restored after a full worker queue. This runs
             // at the top of each poll iteration, which is woken by a worker
@@ -1680,6 +1960,13 @@ impl RuntimeServer {
                         if connections.len() >= MAX_PENDING_CONNECTIONS {
                             break;
                         }
+                        if self.accept_error.load(Ordering::SeqCst) {
+                            serve_error = Some(ProcessError::SocketIo {
+                                path: self.socket_path.display().to_string(),
+                                reason: "injected accept error".into(),
+                            });
+                            break 'serve;
+                        }
                         match self.listener.accept() {
                             Ok((stream, _)) => {
                                 let _ = stream.set_read_timeout(Some(Duration::from_millis(
@@ -1698,12 +1985,13 @@ impl RuntimeServer {
                                 next_id = next_id.wrapping_add(1);
                             }
                             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                             Err(error) => {
                                 serve_error = Some(ProcessError::SocketIo {
                                     path: self.socket_path.display().to_string(),
                                     reason: format!("accept: {error}"),
                                 });
-                                break;
+                                break 'serve;
                             }
                         }
                     },

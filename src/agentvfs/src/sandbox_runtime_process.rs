@@ -363,6 +363,7 @@ pub enum ProcessObservation {
 
 struct ProcStat {
     state: char,
+    pgrp: u32,
     start_time_ticks: u64,
 }
 
@@ -373,21 +374,29 @@ fn parse_proc_stat(bytes: &[u8]) -> Result<ProcStat, String> {
         .ok_or_else(|| "missing comm terminator".to_string())?;
     let rest = std::str::from_utf8(&bytes[close + 1..])
         .map_err(|error| format!("non-UTF-8 trailing stat fields: {error}"))?;
-    let mut fields = rest.split_whitespace();
-    let state = fields
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // Trailing fields start at field 3 (state); pgrp is field 5 and
+    // starttime is field 22.
+    if fields.len() < 20 {
+        return Err(format!(
+            "expected at least 20 trailing stat fields, got {}",
+            fields.len()
+        ));
+    }
+    let state = fields[0]
+        .chars()
         .next()
-        .and_then(|token| token.chars().next())
         .ok_or_else(|| "missing process state".to_string())?;
-    // After the state field (field 3) there are 18 fields before starttime
-    // (field 22).
-    let start_token = fields
-        .nth(18)
-        .ok_or_else(|| "missing starttime field".to_string())?;
+    let pgrp = fields[2]
+        .parse::<u32>()
+        .map_err(|error| format!("invalid pgrp {:?}: {error}", fields[2]))?;
+    let start_token = fields[19];
     let start_time_ticks = start_token
         .parse::<u64>()
         .map_err(|error| format!("invalid starttime {start_token:?}: {error}"))?;
     Ok(ProcStat {
         state,
+        pgrp,
         start_time_ticks,
     })
 }
@@ -470,6 +479,80 @@ pub fn observe_process(identity: &ProcessIdentity) -> Result<ProcessObservation,
             identity: *identity,
         }),
     }
+}
+
+/// Non-reaping exit check for an owned child (`waitid(WNOWAIT|WNOHANG)`):
+/// keeps the leader as an unreaped zombie so its pid (and process-group id)
+/// stays pinned while descendants are cleaned up.
+fn leader_exited_raw(pidfd_raw: i32, pid: u32) -> Result<bool, ProcessError> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                pidfd_raw as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            let seen_pid = unsafe { info.si_pid() };
+            return Ok(seen_pid != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(ProcessError::WaitFailed {
+            child: pid,
+            reason: format!("waitid(pidfd): {error}"),
+        });
+    }
+}
+
+/// True while any process belongs to `pgid`; `EPERM` means it exists.
+fn process_group_exists(pgid: u32) -> Result<bool, ProcessError> {
+    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(ProcessError::WaitFailed {
+            child: pgid,
+            reason: format!("kill(-{pgid}, 0): {error}"),
+        }),
+    }
+}
+
+/// Count live/zombie members of `pgid` other than `exclude_pid`. Used while
+/// the leader is still an unreaped zombie so the pgid cannot be reused.
+fn process_group_other_members(pgid: u32, exclude_pid: u32) -> Result<usize, ProcessError> {
+    let entries = fs::read_dir("/proc").map_err(|error| ProcessError::ProcUnavailable {
+        pid: pgid,
+        reason: format!("read /proc: {error}"),
+    })?;
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        if let Ok(Some(stat)) = read_proc_stat(pid) {
+            if stat.pgrp == pgid && stat.state != 'X' && stat.state != 'x' {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn open_pidfd(pid: u32) -> Result<OwnedFd, ProcessError> {
@@ -910,6 +993,105 @@ struct ManagedProcess {
     identity: ProcessIdentity,
     pidfd: OwnedFd,
     own_process_group: bool,
+    /// Set once the leader has been reaped; the record is kept until an
+    /// owned process group is confirmed ESRCH (no signal is ever sent after
+    /// the leader is reaped, preserving PID-reuse protection).
+    reaped_exit: Option<ExitInfo>,
+}
+
+enum ReapAdvance {
+    Running,
+    PendingGroup,
+    Done(ExitInfo),
+}
+
+impl ManagedProcess {
+    fn leader_exited(&self) -> Result<bool, ProcessError> {
+        if self.reaped_exit.is_some() {
+            return Ok(true);
+        }
+        leader_exited_raw(self.pidfd.as_raw_fd(), self.identity.pid)
+    }
+
+    fn signal_group_while_unreaped(&self, signal: i32) -> Result<bool, ProcessError> {
+        if !self.own_process_group || self.reaped_exit.is_some() {
+            return Ok(false);
+        }
+        match signal_process_group(self.identity.pid, signal) {
+            Ok(()) => Ok(true),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+            Err(error) => Err(ProcessError::SignalFailed {
+                child: self.identity.pid,
+                signal,
+                reason: format!("kill(-{}): {error}", self.identity.pid),
+            }),
+        }
+    }
+
+    fn reap_leader(&mut self) -> Result<ExitInfo, ProcessError> {
+        if let Some(exit) = self.reaped_exit {
+            return Ok(exit);
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                let exit = ExitInfo::from_status(status);
+                self.reaped_exit = Some(exit);
+                Ok(exit)
+            }
+            Ok(None) => Err(ProcessError::WaitFailed {
+                child: self.identity.pid,
+                reason: "waitid reported exit but try_wait found a running child".into(),
+            }),
+            Err(error) => Err(ProcessError::ReapFailed {
+                child: self.identity.pid,
+                reason: error.to_string(),
+            }),
+        }
+    }
+
+    /// One non-blocking progression of the single reaper. An owned process
+    /// group is only considered finished after its other members are gone,
+    /// the leader is reaped, and the process group is ESRCH.
+    fn advance(&mut self) -> Result<ReapAdvance, ProcessError> {
+        if let Some(exit) = self.reaped_exit {
+            if self.own_process_group && process_group_exists(self.identity.pid)? {
+                return Ok(ReapAdvance::PendingGroup);
+            }
+            return Ok(ReapAdvance::Done(exit));
+        }
+        if !leader_exited_raw(self.pidfd.as_raw_fd(), self.identity.pid)? {
+            return Ok(ReapAdvance::Running);
+        }
+        if self.own_process_group {
+            let others = process_group_other_members(self.identity.pid, self.identity.pid)?;
+            if others > 0 {
+                // The unreaped leader zombie pins the pid/pgid, so the group
+                // signal can never hit a reused process group.
+                let _ = self.signal_group_while_unreaped(libc::SIGKILL)?;
+                return Ok(ReapAdvance::PendingGroup);
+            }
+        }
+        let exit = self.reap_leader()?;
+        if self.own_process_group && process_group_exists(self.identity.pid)? {
+            return Ok(ReapAdvance::PendingGroup);
+        }
+        Ok(ReapAdvance::Done(exit))
+    }
+
+    fn leader_exited_and_group_clear(&self) -> Result<bool, ProcessError> {
+        if self.reaped_exit.is_some() {
+            return Ok(!self.own_process_group || !process_group_exists(self.identity.pid)?);
+        }
+        if !leader_exited_raw(self.pidfd.as_raw_fd(), self.identity.pid)? {
+            return Ok(false);
+        }
+        if self.own_process_group
+            && process_group_other_members(self.identity.pid, self.identity.pid)? > 0
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
 }
 
 struct CompletedProcess {
@@ -921,7 +1103,8 @@ struct CompletedProcess {
 /// threads: reaping and exit waiting are synchronous, pull-driven operations
 /// on the caller's thread. All exit observation flows through this single
 /// reaper, so each child is reaped exactly once and status queries are
-/// idempotent.
+/// idempotent. Owned process groups are only forgotten after their
+/// descendants are cleaned up and the group is ESRCH.
 pub struct ProcessSupervisor {
     next_key: u64,
     live: BTreeMap<u64, ManagedProcess>,
@@ -977,6 +1160,7 @@ impl ProcessSupervisor {
                 identity,
                 pidfd,
                 own_process_group: spec.own_process_group,
+                reaped_exit: None,
             },
         );
         Ok(ProcessHandle { key, identity })
@@ -1011,7 +1195,8 @@ impl ProcessSupervisor {
             .unwrap_or(false)
     }
 
-    /// Completed exit status for a handle, if it has been reaped.
+    /// Completed exit status for a handle, if it has been reaped and its
+    /// owned process group (when any) is ESRCH.
     pub fn exit_status(&self, handle: ProcessHandle) -> Option<ExitInfo> {
         self.completed.get(&handle.key).and_then(|completed| {
             (completed.handle.identity == handle.identity).then_some(completed.exit)
@@ -1019,7 +1204,8 @@ impl ProcessSupervisor {
     }
 
     /// The single reaper pass: non-blocking check of every live child.
-    /// Returns each newly reaped exit exactly once.
+    /// Returns each newly reaped exit exactly once, only after an owned
+    /// process group has been cleaned up and is ESRCH.
     pub fn reap_exited(&mut self) -> Result<Vec<ProcessExit>, ProcessError> {
         let keys: Vec<u64> = self.live.keys().copied().collect();
         let mut exits = Vec::new();
@@ -1050,26 +1236,30 @@ impl ProcessSupervisor {
     }
 
     fn try_reap_key(&mut self, key: u64) -> Result<Option<ProcessExit>, ProcessError> {
-        let Some(process) = self.live.get_mut(&key) else {
+        let advance = {
+            let Some(process) = self.live.get_mut(&key) else {
+                return Ok(None);
+            };
+            process.advance()?
+        };
+        let ReapAdvance::Done(exit) = advance else {
             return Ok(None);
         };
-        match process.child.try_wait() {
-            Ok(Some(status)) => {
-                let exit = ExitInfo::from_status(status);
-                let identity = process.identity;
-                let handle = ProcessHandle { key, identity };
-                // Close the pidfd by dropping the removed entry.
-                self.live.remove(&key);
-                self.completed
-                    .insert(key, CompletedProcess { handle, exit });
-                Ok(Some(ProcessExit { handle, exit }))
-            }
-            Ok(None) => Ok(None),
-            Err(error) => Err(ProcessError::ReapFailed {
-                child: process.identity.pid,
-                reason: error.to_string(),
-            }),
-        }
+        let Some(process) = self.live.get(&key) else {
+            return Ok(None);
+        };
+        let identity = process.identity;
+        let handle = ProcessHandle { key, identity };
+        self.live.remove(&key);
+        self.completed
+            .insert(key, CompletedProcess { handle, exit });
+        Ok(Some(ProcessExit { handle, exit }))
+    }
+
+    fn complete_handle(&mut self, handle: ProcessHandle, exit: ExitInfo) {
+        self.live.remove(&handle.key);
+        self.completed
+            .insert(handle.key, CompletedProcess { handle, exit });
     }
 
     fn completed_exit(&self, handle: ProcessHandle) -> Result<Option<ExitInfo>, ProcessError> {
@@ -1104,11 +1294,157 @@ impl ProcessSupervisor {
         Ok(process.pidfd.as_raw_fd())
     }
 
+    fn live_leader_exited(&self, handle: ProcessHandle) -> Result<bool, ProcessError> {
+        if self.completed_exit(handle)?.is_some() {
+            return Ok(true);
+        }
+        let Some(process) = self.live.get(&handle.key) else {
+            return Err(ProcessError::UnknownProcess { key: handle.key });
+        };
+        if process.identity != handle.identity {
+            return Err(ProcessError::IdentityMismatch {
+                expected: handle.identity,
+                actual: process.identity,
+            });
+        }
+        process.leader_exited()
+    }
+
+    /// If the leader has exited, finish owned-group cleanup and reap it
+    /// (bounded); otherwise return `None` without reaping anything.
+    fn exited_and_reaped(
+        &mut self,
+        handle: ProcessHandle,
+        cleanup_grace_ms: u64,
+    ) -> Result<Option<ExitInfo>, ProcessError> {
+        if let Some(exit) = self.completed_exit(handle)? {
+            return Ok(Some(exit));
+        }
+        if !self.live_leader_exited(handle)? {
+            return Ok(None);
+        }
+        match self.drive_until_reaped(
+            handle,
+            Duration::from_millis(cleanup_grace_ms),
+            Some(libc::SIGKILL),
+        )? {
+            Some(exit) => Ok(Some(exit)),
+            None => Err(ProcessError::StopTimeout {
+                child: handle.identity.pid,
+                timeout_ms: cleanup_grace_ms,
+            }),
+        }
+    }
+
+    /// Repeatedly advance one handle until it is reaped and its owned group
+    /// is ESRCH (or `timeout`). `resend_signal` re-sends an escalation signal
+    /// while the leader is still unreaped (pinned pid/pgid).
+    fn drive_until_reaped(
+        &mut self,
+        handle: ProcessHandle,
+        timeout: Duration,
+        resend_signal: Option<i32>,
+    ) -> Result<Option<ExitInfo>, ProcessError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(exit) = self.completed_exit(handle)? {
+                return Ok(Some(exit));
+            }
+            let advance = {
+                let Some(process) = self.live.get_mut(&handle.key) else {
+                    return Err(ProcessError::UnknownProcess { key: handle.key });
+                };
+                if process.identity != handle.identity {
+                    return Err(ProcessError::IdentityMismatch {
+                        expected: handle.identity,
+                        actual: process.identity,
+                    });
+                }
+                process.advance()?
+            };
+            match advance {
+                ReapAdvance::Done(exit) => {
+                    self.complete_handle(handle, exit);
+                    return Ok(Some(exit));
+                }
+                ReapAdvance::Running | ReapAdvance::PendingGroup => {
+                    if let Some(signal) = resend_signal {
+                        let _ = self.send_signal(handle, signal, true)?;
+                    }
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let slice = remaining
+                .min(Duration::from_millis(5))
+                .max(Duration::from_millis(1));
+            std::thread::sleep(slice);
+        }
+    }
+
+    /// Wait without signaling or reaping until the leader has exited and its
+    /// owned group has no other members. Used for the SIGTERM grace period.
+    fn wait_exited_and_group_clear(
+        &mut self,
+        handle: ProcessHandle,
+        timeout: Duration,
+    ) -> Result<bool, ProcessError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.completed_exit(handle)?.is_some() {
+                return Ok(true);
+            }
+            let (leader_exited, group_clear) = {
+                let Some(process) = self.live.get(&handle.key) else {
+                    return Err(ProcessError::UnknownProcess { key: handle.key });
+                };
+                if process.identity != handle.identity {
+                    return Err(ProcessError::IdentityMismatch {
+                        expected: handle.identity,
+                        actual: process.identity,
+                    });
+                }
+                let leader_exited = process.leader_exited()?;
+                let group_clear = if !leader_exited {
+                    false
+                } else if !process.own_process_group {
+                    true
+                } else if process.reaped_exit.is_some() {
+                    !process_group_exists(process.identity.pid)?
+                } else {
+                    process_group_other_members(process.identity.pid, process.identity.pid)? == 0
+                };
+                (leader_exited, group_clear)
+            };
+            if leader_exited && group_clear {
+                return Ok(true);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if leader_exited {
+                let slice = remaining
+                    .min(Duration::from_millis(5))
+                    .max(Duration::from_millis(1));
+                std::thread::sleep(slice);
+            } else {
+                let pidfd_raw = self.live_pidfd_raw(handle)?;
+                self.wait_pidfd_tick(handle, pidfd_raw, remaining.min(Duration::from_millis(20)))?;
+            }
+        }
+    }
+
     /// Wait until `ready()` reports true, the process exits, or the timeout
     /// expires. The process is polled synchronously on its pidfd (no
-    /// per-sandbox thread). On deadline expiry the child is SIGKILLed and
-    /// reaped before returning [`ProcessError::ReadyTimeout`]; on early exit
-    /// it is reaped and [`ProcessError::ChildExited`] is returned.
+    /// per-sandbox thread). On deadline expiry the child and its owned group
+    /// are SIGKILLed and reaped before returning [`ProcessError::ReadyTimeout`];
+    /// on early exit the group is cleaned and reaped before
+    /// [`ProcessError::ChildExited`] is returned.
     pub fn wait_ready<F>(
         &mut self,
         handle: ProcessHandle,
@@ -1138,7 +1474,7 @@ impl ProcessSupervisor {
         let poll_interval = Duration::from_millis(policy.poll_interval_ms.max(1));
         let mut attempts = 0u32;
         loop {
-            if let Some(exit) = self.reap(handle)? {
+            if let Some(exit) = self.exited_and_reaped(handle, DEFAULT_KILL_REAP_WAIT_MS)? {
                 return Err(ProcessError::ChildExited {
                     child: handle.identity.pid,
                     status: exit.status_code(),
@@ -1147,7 +1483,7 @@ impl ProcessSupervisor {
             let pidfd_raw = self.live_pidfd_raw(handle)?;
             attempts = attempts.saturating_add(1);
             if ready(&handle) {
-                if let Some(exit) = self.reap(handle)? {
+                if let Some(exit) = self.exited_and_reaped(handle, DEFAULT_KILL_REAP_WAIT_MS)? {
                     return Err(ProcessError::ChildExited {
                         child: handle.identity.pid,
                         status: exit.status_code(),
@@ -1160,7 +1496,7 @@ impl ProcessSupervisor {
             }
             let now = Instant::now();
             if now >= deadline {
-                if let Some(exit) = self.reap(handle)? {
+                if let Some(exit) = self.exited_and_reaped(handle, DEFAULT_KILL_REAP_WAIT_MS)? {
                     return Err(ProcessError::ChildExited {
                         child: handle.identity.pid,
                         status: exit.status_code(),
@@ -1179,7 +1515,8 @@ impl ProcessSupervisor {
     }
 
     /// Wait for a process to exit up to `timeout`, reaping through the single
-    /// reaper. Returns `None` on timeout (the child stays supervised).
+    /// reaper and waiting for any owned process group to be ESRCH. Returns
+    /// `None` on timeout (the child stays supervised).
     pub fn wait_exit(
         &mut self,
         handle: ProcessHandle,
@@ -1197,9 +1534,16 @@ impl ProcessSupervisor {
             if now >= deadline {
                 return Ok(None);
             }
-            let pidfd_raw = self.live_pidfd_raw(handle)?;
             let remaining = deadline.saturating_duration_since(now);
-            self.wait_pidfd_tick(handle, pidfd_raw, remaining)?;
+            if self.live_leader_exited(handle)? {
+                let slice = remaining
+                    .min(Duration::from_millis(5))
+                    .max(Duration::from_millis(1));
+                std::thread::sleep(slice);
+            } else {
+                let pidfd_raw = self.live_pidfd_raw(handle)?;
+                self.wait_pidfd_tick(handle, pidfd_raw, remaining)?;
+            }
         }
     }
 
@@ -1248,6 +1592,11 @@ impl ProcessSupervisor {
                 expected: handle.identity,
                 actual: process.identity,
             });
+        }
+        // Once the leader has been reaped the numeric pgid could be reused;
+        // never signal it. Only ESRCH waiting is allowed after this point.
+        if process.reaped_exit.is_some() {
+            return Ok(false);
         }
         let identity = process.identity;
         let pid = identity.pid;
@@ -1319,7 +1668,11 @@ impl ProcessSupervisor {
             return Ok(exit);
         }
         let _ = self.send_signal(handle, libc::SIGKILL, true)?;
-        match self.wait_exit(handle, Duration::from_millis(kill_grace_ms))? {
+        match self.drive_until_reaped(
+            handle,
+            Duration::from_millis(kill_grace_ms),
+            Some(libc::SIGKILL),
+        )? {
             Some(exit) => Ok(exit),
             None => Err(ProcessError::StopTimeout {
                 child: handle.identity.pid,
@@ -1329,8 +1682,11 @@ impl ProcessSupervisor {
     }
 
     /// Graceful stop: SIGTERM (process and, when configured, its group),
-    /// wait `term_grace_ms`, then escalate to SIGKILL and wait
-    /// `kill_grace_ms`, reaping through the single reaper.
+    /// wait `term_grace_ms` for both leader exit and owned-group descendants
+    /// to clear, then escalate to SIGKILL on the leader and its owned group
+    /// and wait `kill_grace_ms` until the group is ESRCH; the leader is only
+    /// reaped/deleted after that cleanup. A leader that exited (zombie)
+    /// before the call still has its owned group cleaned.
     pub fn stop(
         &mut self,
         handle: ProcessHandle,
@@ -1346,46 +1702,100 @@ impl ProcessSupervisor {
                 exit,
             });
         }
-        if let Some(exit) = self.reap(handle)? {
-            return Ok(StopOutcome {
+        let (leader_exited_at_entry, group_clear_at_entry) = {
+            let Some(process) = self.live.get(&handle.key) else {
+                return Err(ProcessError::UnknownProcess { key: handle.key });
+            };
+            if process.identity != handle.identity {
+                return Err(ProcessError::IdentityMismatch {
+                    expected: handle.identity,
+                    actual: process.identity,
+                });
+            }
+            let leader_exited = process.leader_exited()?;
+            let group_clear = if leader_exited {
+                process.leader_exited_and_group_clear()?
+            } else {
+                false
+            };
+            (leader_exited, group_clear)
+        };
+        if leader_exited_at_entry && group_clear_at_entry {
+            match self.drive_until_reaped(
                 handle,
-                already_exited: true,
-                term_signal_sent: false,
-                kill_signal_sent: false,
-                escalated: false,
-                exit,
-            });
+                Duration::from_millis(DEFAULT_KILL_REAP_WAIT_MS),
+                None,
+            )? {
+                Some(exit) => {
+                    return Ok(StopOutcome {
+                        handle,
+                        already_exited: true,
+                        term_signal_sent: false,
+                        kill_signal_sent: false,
+                        escalated: false,
+                        exit,
+                    })
+                }
+                None => {
+                    return Err(ProcessError::StopTimeout {
+                        child: handle.identity.pid,
+                        timeout_ms: DEFAULT_KILL_REAP_WAIT_MS,
+                    })
+                }
+            }
         }
         let term_sent = self.send_signal(handle, libc::SIGTERM, policy.signal_process_group)?;
-        if let Some(exit) = self.wait_exit(handle, Duration::from_millis(policy.term_grace_ms))? {
-            return Ok(StopOutcome {
+        let term_done =
+            self.wait_exited_and_group_clear(handle, Duration::from_millis(policy.term_grace_ms))?;
+        if term_done {
+            match self.drive_until_reaped(
                 handle,
-                already_exited: false,
-                term_signal_sent: term_sent,
-                kill_signal_sent: false,
-                escalated: false,
-                exit,
-            });
+                Duration::from_millis(DEFAULT_KILL_REAP_WAIT_MS),
+                None,
+            )? {
+                Some(exit) => {
+                    return Ok(StopOutcome {
+                        handle,
+                        already_exited: false,
+                        term_signal_sent: term_sent,
+                        kill_signal_sent: false,
+                        escalated: false,
+                        exit,
+                    })
+                }
+                None => {
+                    return Err(ProcessError::StopTimeout {
+                        child: handle.identity.pid,
+                        timeout_ms: DEFAULT_KILL_REAP_WAIT_MS,
+                    })
+                }
+            }
         }
-        let kill_sent = self.send_signal(handle, libc::SIGKILL, policy.signal_process_group)?;
-        if let Some(exit) = self.wait_exit(handle, Duration::from_millis(policy.kill_grace_ms))? {
-            return Ok(StopOutcome {
+        // Escalate on the leader and always on the owned process group,
+        // even if the leader exited during the TERM grace period.
+        let kill_sent = self.send_signal(handle, libc::SIGKILL, true)?;
+        match self.drive_until_reaped(
+            handle,
+            Duration::from_millis(policy.kill_grace_ms),
+            Some(libc::SIGKILL),
+        )? {
+            Some(exit) => Ok(StopOutcome {
                 handle,
                 already_exited: false,
                 term_signal_sent: term_sent,
                 kill_signal_sent: kill_sent,
                 escalated: true,
                 exit,
-            });
+            }),
+            None => Err(ProcessError::StopTimeout {
+                child: handle.identity.pid,
+                timeout_ms: policy.kill_grace_ms,
+            }),
         }
-        Err(ProcessError::StopTimeout {
-            child: handle.identity.pid,
-            timeout_ms: policy.kill_grace_ms,
-        })
     }
 
-    /// Immediate SIGKILL (process and own process group if configured),
-    /// bounded wait and reap.
+    /// Immediate SIGKILL on the process and its owned process group, bounded
+    /// wait until the leader is reaped and the group is ESRCH.
     pub fn kill(
         &mut self,
         handle: ProcessHandle,
@@ -1401,18 +1811,54 @@ impl ProcessSupervisor {
                 exit,
             });
         }
-        if let Some(exit) = self.reap(handle)? {
-            return Ok(StopOutcome {
+        let (leader_exited_at_entry, group_clear_at_entry) = {
+            let Some(process) = self.live.get(&handle.key) else {
+                return Err(ProcessError::UnknownProcess { key: handle.key });
+            };
+            if process.identity != handle.identity {
+                return Err(ProcessError::IdentityMismatch {
+                    expected: handle.identity,
+                    actual: process.identity,
+                });
+            }
+            let leader_exited = process.leader_exited()?;
+            let group_clear = if leader_exited {
+                process.leader_exited_and_group_clear()?
+            } else {
+                false
+            };
+            (leader_exited, group_clear)
+        };
+        if leader_exited_at_entry && group_clear_at_entry {
+            match self.drive_until_reaped(
                 handle,
-                already_exited: true,
-                term_signal_sent: false,
-                kill_signal_sent: false,
-                escalated: false,
-                exit,
-            });
+                Duration::from_millis(kill_grace_ms.max(1)),
+                None,
+            )? {
+                Some(exit) => {
+                    return Ok(StopOutcome {
+                        handle,
+                        already_exited: true,
+                        term_signal_sent: false,
+                        kill_signal_sent: false,
+                        escalated: false,
+                        exit,
+                    })
+                }
+                None => {
+                    return Err(ProcessError::StopTimeout {
+                        child: handle.identity.pid,
+                        timeout_ms: kill_grace_ms,
+                    })
+                }
+            }
         }
         let kill_sent = self.send_signal(handle, libc::SIGKILL, true)?;
-        match self.wait_exit(handle, Duration::from_millis(kill_grace_ms))? {
+        match self.drive_until_reaped(
+            handle,
+            Duration::from_millis(kill_grace_ms),
+            Some(libc::SIGKILL),
+        )? {
             Some(exit) => Ok(StopOutcome {
                 handle,
                 already_exited: false,
@@ -1433,35 +1879,67 @@ impl Drop for ProcessSupervisor {
     fn drop(&mut self) {
         let entries = std::mem::take(&mut self.live);
         for (_, mut process) in entries {
-            if let Ok(Some(_)) = process.child.try_wait() {
-                continue;
-            }
-            match observe_process(&process.identity) {
-                Ok(ProcessObservation::Running { .. }) | Ok(ProcessObservation::Zombie { .. }) => {
-                    if process.own_process_group {
-                        let _ = signal_process_group(process.identity.pid, libc::SIGKILL);
+            let pid = process.identity.pid;
+            let deadline = Instant::now() + Duration::from_millis(DEFAULT_KILL_REAP_WAIT_MS);
+            if process.reaped_exit.is_none() {
+                // The pidfd refers to the exact spawned process; group
+                // signals are only sent while the unreaped leader pins the
+                // pgid and the recorded identity still matches /proc.
+                let _ = pidfd_send_signal_fd(process.pidfd.as_raw_fd(), libc::SIGKILL);
+                if process.own_process_group {
+                    match observe_process(&process.identity) {
+                        Ok(ProcessObservation::Running { .. })
+                        | Ok(ProcessObservation::Zombie { .. }) => {
+                            let _ = process.signal_group_while_unreaped(libc::SIGKILL);
+                        }
+                        Ok(ProcessObservation::Gone) | Ok(ProcessObservation::PidReused { .. }) => {
+                        }
+                        Err(_) => {}
                     }
-                    let _ = pidfd_send_signal_fd(process.pidfd.as_raw_fd(), libc::SIGKILL);
-                }
-                Ok(ProcessObservation::Gone) | Ok(ProcessObservation::PidReused { .. }) => {}
-                Err(_) => {
-                    let _ = pidfd_send_signal_fd(process.pidfd.as_raw_fd(), libc::SIGKILL);
                 }
             }
-            let deadline = Instant::now() + Duration::from_millis(500);
             loop {
-                match process.child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            let _ = process.child.kill();
-                            let _ = process.child.wait();
+                let leader_exited = process.leader_exited().unwrap_or(false);
+                if leader_exited {
+                    let others = if !process.own_process_group {
+                        0
+                    } else if process.reaped_exit.is_some() {
+                        if process_group_exists(pid).unwrap_or(false) {
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        process_group_other_members(pid, pid).unwrap_or(0)
+                    };
+                    if others > 0 {
+                        if process.reaped_exit.is_none() {
+                            let _ = process.signal_group_while_unreaped(libc::SIGKILL);
+                        }
+                    } else {
+                        if process.reaped_exit.is_none() {
+                            let _ = process.reap_leader();
+                        }
+                        let group_gone = !process.own_process_group
+                            || !process_group_exists(pid).unwrap_or(false);
+                        if group_gone {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                } else {
+                    let _ = pidfd_send_signal_fd(process.pidfd.as_raw_fd(), libc::SIGKILL);
+                    if process.own_process_group && process.reaped_exit.is_none() {
+                        let _ = process.signal_group_while_unreaped(libc::SIGKILL);
+                    }
                 }
+                if Instant::now() >= deadline {
+                    if process.reaped_exit.is_none() {
+                        let _ = process.child.kill();
+                        let _ = process.child.wait();
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
@@ -2050,11 +2528,14 @@ impl ProcessStateRecovery {
     }
 }
 
-/// Per-process recovery classification. `Stopped` covers a terminal cached
-/// status (`Exited`/`Failed`/`Stopped`) or an entry without an identity;
-/// `Alive`/`Zombie`/`Exited`/`PidReused` come from observing the recorded
-/// `(pid, start_time_ticks)` against `/proc`. PID reuse (same pid, different
-/// start tick) is reported and never signalled.
+/// Per-process recovery classification. Any entry with an identity is
+/// always checked against `/proc`, even when the cached status is terminal
+/// (`Exited`/`Failed`/`Stopped`): only a missing identity or a Gone process
+/// with a terminal status maps to `Stopped`; `Alive`/`Zombie`/`Exited`/
+/// `PidReused` expose the real observation. A terminal cached status that
+/// disagrees with a live/zombie/reused process is marked `needs_rebuild`.
+/// PID reuse (same pid, different start tick) is reported and never
+/// signalled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessRecovery {
     Stopped {
@@ -2098,14 +2579,17 @@ impl ProcessRecovery {
     }
 
     /// True when the cached entry cannot be trusted as a running process and
-    /// must be rebuilt/cleared before a new generation is recorded.
+    /// must be rebuilt/cleared before a new generation is recorded. This
+    /// includes a terminal cached status that still refers to a live
+    /// process (`Alive` + terminal status is inconsistent with `/proc`).
     pub fn needs_rebuild(&self) -> bool {
-        matches!(
-            self,
+        match self {
             ProcessRecovery::Exited { .. }
-                | ProcessRecovery::Zombie { .. }
-                | ProcessRecovery::PidReused { .. }
-        )
+            | ProcessRecovery::Zombie { .. }
+            | ProcessRecovery::PidReused { .. } => true,
+            ProcessRecovery::Alive { record, .. } => is_terminal_status(record.status),
+            ProcessRecovery::Stopped { .. } => false,
+        }
     }
 }
 
@@ -2148,20 +2632,22 @@ impl ProcessRecoveryReport {
     }
 }
 
-fn classify_process_record(record: &ProcessRecord) -> Result<ProcessRecovery, ProcessError> {
-    if matches!(
-        record.status,
+fn is_terminal_status(status: ProcessStateStatus) -> bool {
+    matches!(
+        status,
         ProcessStateStatus::Exited | ProcessStateStatus::Failed | ProcessStateStatus::Stopped
-    ) {
-        return Ok(ProcessRecovery::Stopped {
-            record: record.clone(),
-        });
-    }
+    )
+}
+
+fn classify_process_record(record: &ProcessRecord) -> Result<ProcessRecovery, ProcessError> {
+    let terminal = is_terminal_status(record.status);
     let Some(identity) = record.identity else {
         return Ok(ProcessRecovery::Stopped {
             record: record.clone(),
         });
     };
+    // The cache is never truth: always observe the recorded identity, even
+    // when the cached status claims a terminal state.
     match observe_process(&identity)? {
         ProcessObservation::Running { identity } => Ok(ProcessRecovery::Alive {
             record: record.clone(),
@@ -2171,9 +2657,17 @@ fn classify_process_record(record: &ProcessRecord) -> Result<ProcessRecovery, Pr
             record: record.clone(),
             identity,
         }),
-        ProcessObservation::Gone => Ok(ProcessRecovery::Exited {
-            record: record.clone(),
-        }),
+        ProcessObservation::Gone => {
+            if terminal {
+                Ok(ProcessRecovery::Stopped {
+                    record: record.clone(),
+                })
+            } else {
+                Ok(ProcessRecovery::Exited {
+                    record: record.clone(),
+                })
+            }
+        }
         ProcessObservation::PidReused {
             recorded,
             observed_start_time_ticks,

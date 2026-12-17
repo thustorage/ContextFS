@@ -358,32 +358,83 @@ fn recovery_classifies_stopped_exited_zombie_alive_and_pid_reuse() {
         other => panic!("expected Zombie, got {other:?}"),
     }
     assert!(report.needs_rebuild());
+    // A terminal cached status must not hide a real zombie either.
+    let terminal_zombie_record = ProcessStateRecord::new("sb").with_process(
+        ProcessRecord::new("firecracker", "firecracker", ProcessStateStatus::Exited)
+            .with_identity(zombie.identity),
+    );
+    store
+        .write(&terminal_zombie_record)
+        .expect("write terminal zombie state");
+    let report = recover_process(&store).expect("recover terminal zombie");
+    match &report.processes[0] {
+        ProcessRecovery::Zombie { identity, .. } => assert_eq!(*identity, zombie.identity),
+        other => panic!("expected Zombie for terminal cache, got {other:?}"),
+    }
+    assert!(report.needs_rebuild());
     assert_eq!(supervisor.reap_exited().expect("reap zombie").len(), 1);
 
-    // Terminal cached status maps to Stopped and never touches the process.
+    // Terminal cached statuses must still be checked against /proc: a live
+    // identity is exposed as Alive, keeps any_alive() true, and marks the
+    // cache inconsistent (needs_rebuild).
     let (terminal, _) = spawn_ready_dummy(&mut supervisor, &dir, &ready_script, "term");
     identities.push(terminal.identity);
     groups.push(terminal.identity.pid);
-    let terminal_record = ProcessStateRecord::new("sb")
-        .with_process(
-            ProcessRecord::new("fc", "firecracker", ProcessStateStatus::Exited)
-                .with_identity(terminal.identity),
-        )
+    for status in [
+        ProcessStateStatus::Exited,
+        ProcessStateStatus::Failed,
+        ProcessStateStatus::Stopped,
+    ] {
+        let terminal_record = ProcessStateRecord::new("sb").with_process(
+            ProcessRecord::new("fc", "firecracker", status).with_identity(terminal.identity),
+        );
+        store
+            .write(&terminal_record)
+            .expect("write terminal live state");
+        let report = recover_process(&store).expect("recover terminal live");
+        match &report.processes[0] {
+            ProcessRecovery::Alive { record, identity } => {
+                assert_eq!(record.status, status);
+                assert_eq!(*identity, terminal.identity);
+            }
+            other => panic!("expected Alive for terminal cached {status:?}, got {other:?}"),
+        }
+        assert!(
+            report.any_alive(),
+            "terminal cached {status:?} with live identity must report alive"
+        );
+        assert!(
+            report.needs_rebuild(),
+            "terminal cached {status:?} with live identity must need rebuild"
+        );
+        assert!(matches!(
+            observe_process(&terminal.identity).expect("observe terminal"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+    // Terminal cached status without an identity legitimately maps to
+    // Stopped and needs no rebuild.
+    let no_identity_terminal = ProcessStateRecord::new("sb")
+        .with_process(ProcessRecord::new(
+            "fc",
+            "firecracker",
+            ProcessStateStatus::Exited,
+        ))
         .with_process(ProcessRecord::new(
             "nydusd",
             "nydusd",
-            ProcessStateStatus::Starting,
+            ProcessStateStatus::Stopped,
         ));
-    store.write(&terminal_record).expect("write terminal state");
-    let report = recover_process(&store).expect("recover terminal");
+    store
+        .write(&no_identity_terminal)
+        .expect("write no-identity terminal state");
+    let report = recover_process(&store).expect("recover no-identity terminal");
     assert!(report
         .processes
         .iter()
         .all(|recovery| matches!(recovery, ProcessRecovery::Stopped { .. })));
-    assert!(matches!(
-        observe_process(&terminal.identity).expect("observe terminal"),
-        ProcessObservation::Running { .. }
-    ));
+    assert!(!report.any_alive());
+    assert!(!report.needs_rebuild());
     supervisor
         .stop(
             terminal,
@@ -392,6 +443,21 @@ fn recovery_classifies_stopped_exited_zombie_alive_and_pid_reuse() {
                 .with_kill_grace_ms(1_000),
         )
         .expect("stop terminal dummy");
+    // Terminal cached status + actually Gone maps to Stopped, no rebuild.
+    let terminal_gone_record = ProcessStateRecord::new("sb").with_process(
+        ProcessRecord::new("fc", "firecracker", ProcessStateStatus::Exited)
+            .with_identity(terminal.identity),
+    );
+    store
+        .write(&terminal_gone_record)
+        .expect("write terminal gone state");
+    let report = recover_process(&store).expect("recover terminal gone");
+    assert!(matches!(
+        report.processes[0],
+        ProcessRecovery::Stopped { .. }
+    ));
+    assert!(!report.any_alive());
+    assert!(!report.needs_rebuild());
 
     // PID reuse: same pid, different start_time_ticks (plus a live entry in
     // the same multi-process record). The unrelated process must survive
@@ -415,12 +481,24 @@ fn recovery_classifies_stopped_exited_zombie_alive_and_pid_reuse() {
         .with_process(
             ProcessRecord::new("stale", "nydusd", ProcessStateStatus::Running)
                 .with_identity(stale_identity),
+        )
+        .with_process(
+            ProcessRecord::new("live_terminal", "firecracker", ProcessStateStatus::Exited)
+                .with_identity(live.identity),
+        )
+        .with_process(
+            ProcessRecord::new("stale_terminal", "nydusd", ProcessStateStatus::Failed)
+                .with_identity(stale_identity),
         );
     store.write(&reuse_record).expect("write reuse state");
     let report = recover_process(&store).expect("recover pid reuse");
-    assert_eq!(report.processes.len(), 2);
+    assert_eq!(report.processes.len(), 4);
     assert!(matches!(
         report.process("live"),
+        Some(ProcessRecovery::Alive { .. })
+    ));
+    assert!(matches!(
+        report.process("live_terminal"),
         Some(ProcessRecovery::Alive { .. })
     ));
     match report.process("stale").expect("stale entry") {
@@ -435,6 +513,22 @@ fn recovery_classifies_stopped_exited_zombie_alive_and_pid_reuse() {
         }
         other => panic!("expected PidReused, got {other:?}"),
     }
+    match report
+        .process("stale_terminal")
+        .expect("stale terminal entry")
+    {
+        ProcessRecovery::PidReused {
+            record,
+            recorded,
+            observed_start_time_ticks,
+        } => {
+            assert_eq!(record.key, "stale_terminal");
+            assert_eq!(*recorded, stale_identity);
+            assert_eq!(*observed_start_time_ticks, live.identity.start_time_ticks);
+        }
+        other => panic!("expected PidReused for terminal cache, got {other:?}"),
+    }
+    assert!(report.any_alive());
     assert!(report.needs_rebuild());
     // The live process behind the reused pid was not signalled or altered.
     assert_eq!(
@@ -453,6 +547,76 @@ fn recovery_classifies_stopped_exited_zombie_alive_and_pid_reuse() {
         .expect("stop live dummy");
 
     assert_leak_free(&baseline, test_root().as_path(), &identities, &groups);
+}
+
+#[test]
+fn terminal_cached_status_with_live_identity_is_inconsistent_and_needs_rebuild() {
+    let _guard = serial_guard();
+    let baseline = snapshot_process();
+    let dir = TestDir::new("termlive");
+    let store = ProcessStateStore::in_dir(dir.path());
+    let ready_script = dir.write_script("ready.sh", ": > \"$READY_FILE\"\nexec sleep 300");
+    let mut supervisor = ProcessSupervisor::new();
+    let (handle, _) = spawn_ready_dummy(&mut supervisor, &dir, &ready_script, "tl");
+
+    for status in [
+        ProcessStateStatus::Exited,
+        ProcessStateStatus::Failed,
+        ProcessStateStatus::Stopped,
+    ] {
+        let record = ProcessStateRecord::new("sb").with_process(
+            ProcessRecord::new("firecracker", "firecracker", status).with_identity(handle.identity),
+        );
+        store.write(&record).expect("write terminal cached status");
+        let report = recover_process(&store).expect("recover terminal cached status");
+        match &report.processes[0] {
+            ProcessRecovery::Alive { record, identity } => {
+                assert_eq!(record.status, status);
+                assert_eq!(*identity, handle.identity);
+            }
+            other => panic!("terminal {status:?} + live identity must expose Alive, got {other:?}"),
+        }
+        assert!(!matches!(
+            report.processes[0],
+            ProcessRecovery::Stopped { .. }
+        ));
+        assert!(report.any_alive());
+        assert!(report.needs_rebuild());
+        // Classification is read-only: the live process is untouched.
+        assert_eq!(
+            observe_process(&handle.identity).expect("observe"),
+            ProcessObservation::Running {
+                identity: handle.identity
+            }
+        );
+    }
+
+    supervisor
+        .stop(
+            handle,
+            &agentvfs::sandbox_runtime_process::StopPolicy::default()
+                .with_term_grace_ms(1_000)
+                .with_kill_grace_ms(1_000),
+        )
+        .expect("stop dummy");
+    let record = ProcessStateRecord::new("sb").with_process(
+        ProcessRecord::new("firecracker", "firecracker", ProcessStateStatus::Exited)
+            .with_identity(handle.identity),
+    );
+    store.write(&record).expect("write terminal gone status");
+    let report = recover_process(&store).expect("recover terminal gone");
+    assert!(matches!(
+        report.processes[0],
+        ProcessRecovery::Stopped { .. }
+    ));
+    assert!(!report.any_alive());
+    assert!(!report.needs_rebuild());
+    assert_leak_free(
+        &baseline,
+        test_root().as_path(),
+        &[handle.identity],
+        &[handle.identity.pid],
+    );
 }
 
 #[test]

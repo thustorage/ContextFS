@@ -4,14 +4,15 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
+use agentvfs::sandbox_runtime::FcProcessIdentity;
 use agentvfs::sandbox_runtime_process::{
     observe_process, process_identity, ExitInfo, ProcessError, ProcessExit, ProcessObservation,
     ProcessSpec, ProcessSupervisor, ReadyPolicy, StdioSpec, StopPolicy,
 };
 
 use crate::common::{
-    assert_leak_free, output_spec, proc_state_char, serial_guard, shell_spec, snapshot_process,
-    test_root, wait_until, write_utf8_file, TestDir,
+    assert_leak_free, output_spec, proc_state_char, process_group_alive, serial_guard, shell_spec,
+    snapshot_process, test_root, wait_until, write_utf8_file, TestDir,
 };
 
 #[test]
@@ -624,5 +625,312 @@ fn zombie_observation_distinguishes_unreaped_exit() {
         test_root().as_path(),
         &[handle.identity],
         &[handle.identity.pid],
+    );
+}
+
+fn wait_identity_gone(identity: &FcProcessIdentity) {
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            matches!(
+                observe_process(identity).expect("observe identity"),
+                ProcessObservation::Gone | ProcessObservation::PidReused { .. }
+            )
+        }),
+        "process leaked: pid {} start {} observed {:?}",
+        identity.pid,
+        identity.start_time_ticks,
+        observe_process(identity)
+    );
+}
+
+fn assert_process_group_esrch(pgid: u32) {
+    assert!(
+        !process_group_alive(pgid),
+        "process group {pgid} must be ESRCH"
+    );
+}
+
+fn wait_exited_leader_with_child(
+    supervisor: &mut ProcessSupervisor,
+    dir: &TestDir,
+    tag: &str,
+    ignore_term_child: bool,
+) -> (
+    agentvfs::sandbox_runtime_process::ProcessHandle,
+    FcProcessIdentity,
+) {
+    let ready_file = dir.join(&format!("{tag}.ready"));
+    let child_file = dir.join(&format!("{tag}.child"));
+    let script_body = if ignore_term_child {
+        "sh -c 'trap \"\" TERM; echo $$ > \"$CHILD_FILE\"; exec sleep 300' &\n\
+: > \"$READY_FILE\"\nexit 0"
+    } else {
+        "sh -c 'echo $$ > \"$CHILD_FILE\"; exec sleep 300' &\n\
+: > \"$READY_FILE\"\nexit 0"
+    };
+    let script = dir.write_script(&format!("{tag}.sh"), script_body);
+    let spec = shell_spec(&script)
+        .env("READY_FILE", ready_file.as_os_str())
+        .env("CHILD_FILE", child_file.as_os_str());
+    let handle = supervisor.spawn(&spec).expect("spawn exited-leader tree");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            ready_file.exists()
+                && proc_state_char(handle.identity.pid) == Some('Z')
+                && child_file.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        }),
+        "leader did not become a zombie with a live child"
+    );
+    let child_pid: u32 = std::fs::read_to_string(&child_file)
+        .expect("read child pid")
+        .trim()
+        .parse()
+        .expect("parse child pid");
+    assert_ne!(child_pid, handle.identity.pid);
+    let child_identity = process_identity(child_pid).expect("child identity");
+    assert!(matches!(
+        observe_process(&child_identity).expect("observe child"),
+        ProcessObservation::Running { .. } | ProcessObservation::Zombie { .. }
+    ));
+    assert!(
+        process_group_alive(handle.identity.pid),
+        "exited leader's process group should still contain the descendant"
+    );
+    (handle, child_identity)
+}
+
+#[test]
+fn stop_escalates_for_term_ignoring_descendant_after_leader_exits() {
+    let _guard = serial_guard();
+    let baseline = snapshot_process();
+    let dir = TestDir::new("grpstop");
+    let ready_file = dir.join("ready");
+    let child_file = dir.join("child");
+    let script = dir.write_script(
+        "stop-tree.sh",
+        "sh -c 'trap \"\" TERM; echo $$ > \"$CHILD_FILE\"; : > \"$READY_FILE\"; while :; do sleep 1; done' &\nwait",
+    );
+    let spec = shell_spec(&script)
+        .env("READY_FILE", ready_file.as_os_str())
+        .env("CHILD_FILE", child_file.as_os_str());
+    let mut supervisor = ProcessSupervisor::new();
+    let handle = supervisor.spawn(&spec).expect("spawn stop-tree");
+    let probe = ready_file.clone();
+    supervisor
+        .wait_ready(handle, &ReadyPolicy::new(5_000, "stop-repro"), move || {
+            probe.exists()
+        })
+        .expect("ready");
+    let child_pid: u32 = std::fs::read_to_string(&child_file)
+        .expect("read descendant pid")
+        .trim()
+        .parse()
+        .expect("parse descendant pid");
+    let child_identity = process_identity(child_pid).expect("descendant identity");
+
+    let outcome = supervisor
+        .stop(
+            handle,
+            &StopPolicy::default()
+                .with_term_grace_ms(300)
+                .with_kill_grace_ms(3_000),
+        )
+        .expect("stop cleans term-ignoring descendant");
+    assert!(!outcome.already_exited);
+    assert!(outcome.term_signal_sent);
+    assert!(
+        outcome.kill_signal_sent,
+        "descendant ignoring TERM requires SIGKILL escalation"
+    );
+    assert!(outcome.escalated);
+    assert_eq!(outcome.exit.signal, Some(libc::SIGTERM));
+    assert_process_group_esrch(handle.identity.pid);
+    assert_eq!(supervisor.live_count(), 0);
+    wait_identity_gone(&handle.identity);
+    wait_identity_gone(&child_identity);
+
+    assert_leak_free(
+        &baseline,
+        test_root().as_path(),
+        &[handle.identity, child_identity],
+        &[handle.identity.pid],
+    );
+}
+
+#[test]
+fn stop_cleans_exited_leader_with_term_ignoring_descendant() {
+    let _guard = serial_guard();
+    let baseline = snapshot_process();
+    let dir = TestDir::new("grpzstop");
+    let mut supervisor = ProcessSupervisor::new();
+    let (handle, child_identity) =
+        wait_exited_leader_with_child(&mut supervisor, &dir, "zstop", true);
+
+    let outcome = supervisor
+        .stop(
+            handle,
+            &StopPolicy::default()
+                .with_term_grace_ms(200)
+                .with_kill_grace_ms(3_000),
+        )
+        .expect("stop after exited leader cleans descendant");
+    assert!(!outcome.already_exited);
+    assert!(outcome.term_signal_sent);
+    assert!(outcome.kill_signal_sent);
+    assert!(outcome.escalated);
+    assert_eq!(outcome.exit.code, Some(0));
+    assert_process_group_esrch(handle.identity.pid);
+    assert_eq!(supervisor.live_count(), 0);
+    wait_identity_gone(&handle.identity);
+    wait_identity_gone(&child_identity);
+
+    assert_leak_free(
+        &baseline,
+        test_root().as_path(),
+        &[handle.identity, child_identity],
+        &[handle.identity.pid],
+    );
+}
+
+#[test]
+fn kill_cleans_exited_leader_with_live_descendant() {
+    let _guard = serial_guard();
+    let baseline = snapshot_process();
+    let dir = TestDir::new("grpzkill");
+    let mut supervisor = ProcessSupervisor::new();
+    let (handle, child_identity) =
+        wait_exited_leader_with_child(&mut supervisor, &dir, "zkill", false);
+
+    let outcome = supervisor
+        .kill(handle, 3_000)
+        .expect("kill after exited leader cleans descendant");
+    assert!(!outcome.already_exited);
+    assert!(!outcome.term_signal_sent);
+    assert!(outcome.kill_signal_sent);
+    assert!(!outcome.escalated);
+    assert_eq!(outcome.exit.code, Some(0));
+    assert_process_group_esrch(handle.identity.pid);
+    assert_eq!(supervisor.live_count(), 0);
+    wait_identity_gone(&handle.identity);
+    wait_identity_gone(&child_identity);
+
+    assert_leak_free(
+        &baseline,
+        test_root().as_path(),
+        &[handle.identity, child_identity],
+        &[handle.identity.pid],
+    );
+}
+
+#[test]
+fn drop_cleans_exited_leader_group_and_descendant() {
+    let _guard = serial_guard();
+    let baseline = snapshot_process();
+    let dir = TestDir::new("grpzdrop");
+    let mut supervisor = ProcessSupervisor::new();
+    let (handle, child_identity) =
+        wait_exited_leader_with_child(&mut supervisor, &dir, "zdrop", false);
+    let pgid = handle.identity.pid;
+    drop(supervisor);
+    assert_process_group_esrch(pgid);
+    wait_identity_gone(&handle.identity);
+    wait_identity_gone(&child_identity);
+    assert_leak_free(
+        &baseline,
+        test_root().as_path(),
+        &[handle.identity, child_identity],
+        &[pgid],
+    );
+}
+
+#[test]
+fn drop_kills_live_leader_and_its_descendants() {
+    let _guard = serial_guard();
+    let baseline = snapshot_process();
+    let dir = TestDir::new("grpdrop2");
+    let ready_file = dir.join("ready");
+    let child_file = dir.join("child");
+    let script = dir.write_script(
+        "live-tree.sh",
+        "sh -c 'echo $$ > \"$CHILD_FILE\"; exec sleep 300' &\n\
+while [ ! -s \"$CHILD_FILE\" ]; do sleep 0.01; done\n\
+: > \"$READY_FILE\"\nwait",
+    );
+    let spec = shell_spec(&script)
+        .env("READY_FILE", ready_file.as_os_str())
+        .env("CHILD_FILE", child_file.as_os_str());
+    let mut supervisor = ProcessSupervisor::new();
+    let handle = supervisor.spawn(&spec).expect("spawn live tree");
+    let probe = ready_file.clone();
+    supervisor
+        .wait_ready(handle, &ReadyPolicy::new(5_000, "ready"), move || {
+            probe.exists()
+        })
+        .expect("ready");
+    let child_pid: u32 = std::fs::read_to_string(&child_file)
+        .expect("read child pid")
+        .trim()
+        .parse()
+        .expect("parse child pid");
+    let child_identity = process_identity(child_pid).expect("child identity");
+    let pgid = handle.identity.pid;
+    drop(supervisor);
+    assert_process_group_esrch(pgid);
+    wait_identity_gone(&handle.identity);
+    wait_identity_gone(&child_identity);
+    assert_leak_free(
+        &baseline,
+        test_root().as_path(),
+        &[handle.identity, child_identity],
+        &[pgid],
+    );
+}
+
+#[test]
+fn reaper_and_wait_exit_clean_group_before_releasing_exit() {
+    let _guard = serial_guard();
+    let baseline = snapshot_process();
+    let dir = TestDir::new("grpreap");
+    let mut supervisor = ProcessSupervisor::new();
+
+    // Non-blocking single reaper: exit is only reported after the owned
+    // group descendants are gone and the group is ESRCH.
+    let (first, first_child) = wait_exited_leader_with_child(&mut supervisor, &dir, "reap1", false);
+    let first_exit = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let exits = supervisor.reap_exited().expect("reap pass");
+            if let Some(event) = exits.into_iter().find(|event| event.handle == first) {
+                break event;
+            }
+            assert!(Instant::now() < deadline, "reaper did not release exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert_eq!(first_exit.exit.code, Some(0));
+    assert_process_group_esrch(first.identity.pid);
+    assert_eq!(supervisor.live_count(), 0);
+    wait_identity_gone(&first.identity);
+    wait_identity_gone(&first_child);
+    assert!(supervisor.reap_exited().expect("drained").is_empty());
+
+    // wait_exit likewise waits for owned group cleanup before returning.
+    let (second, second_child) =
+        wait_exited_leader_with_child(&mut supervisor, &dir, "reap2", false);
+    let exit = supervisor
+        .wait_exit(second, Duration::from_secs(3))
+        .expect("wait_exit")
+        .expect("leader exits");
+    assert_eq!(exit.code, Some(0));
+    assert_process_group_esrch(second.identity.pid);
+    assert_eq!(supervisor.live_count(), 0);
+    wait_identity_gone(&second.identity);
+    wait_identity_gone(&second_child);
+
+    assert_leak_free(
+        &baseline,
+        test_root().as_path(),
+        &[first.identity, first_child, second.identity, second_child],
+        &[first.identity.pid, second.identity.pid],
     );
 }

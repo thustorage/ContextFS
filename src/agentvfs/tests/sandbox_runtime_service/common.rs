@@ -1,0 +1,633 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use agentvfs::hash::{object_hash, Hash};
+use agentvfs::sandbox_runtime::sandbox_runtime_service::{
+    BackendCall, BackendCheckpointOutcome, BackendCreateOutcome, BackendRecoverOutcome,
+    BackendRollbackOutcome, BackendStartOutcome, BackendStatusOutcome, BackendStopOutcome,
+    SandboxBackend,
+};
+use agentvfs::sandbox_runtime::{
+    parse_v1_config_value, CasTruth, CheckpointRef, CheckpointTimings, LifecycleReceipt,
+    OperationBody, OperationId, PublishedCheckpoint, Receipt, RecoveryTimings, ResumeToken,
+    RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxId,
+    RUNTIME_PROTOCOL_VERSION,
+};
+use agentvfs::sandbox_runtime_process::{process_identity, ProcessRecord};
+use serde_json::json;
+
+/// All service test artifacts live under the mandated Phase 1 evidence root.
+pub const DEFAULT_TEST_ROOT: &str = "/mnt/disk/pando-sandbox-runtime-phase1/service1";
+
+static TEST_SERIAL: Mutex<()> = Mutex::new(());
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn serial_guard() -> MutexGuard<'static, ()> {
+    TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn test_root() -> PathBuf {
+    match std::env::var_os("AGENTVFS_SERVICE_TEST_ROOT") {
+        Some(root) => PathBuf::from(root),
+        None => PathBuf::from(DEFAULT_TEST_ROOT),
+    }
+}
+
+pub struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    pub fn new(name: &str) -> Self {
+        let base = test_root().join("w");
+        std::fs::create_dir_all(&base).expect("create test work root");
+        let counter = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = base.join(format!("{name}-{}-{counter}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create test dir");
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("keeping failed test dir: {}", self.path.display());
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            eprintln!("failed to remove test dir {}: {error}", self.path.display());
+        }
+    }
+}
+
+pub fn fs_only_config(dir: &TestDir) -> RuntimeConfigV1 {
+    let socket_dir = dir.join("sock");
+    let sandbox_dir = dir.join("sb");
+    let store = dir.join("store");
+    let bootstrap = dir.join("boot.rafs");
+    let blobs = dir.join("blobs");
+    let cache = dir.join("cache");
+    let kernel = dir.join("vmlinux");
+    let fc_sock = socket_dir.join("fc.sock");
+    let value = json!({
+        "sandbox_dir": sandbox_dir.to_string_lossy(),
+        "store": store.to_string_lossy(),
+        "branch": "main",
+        "bootstrap": bootstrap.to_string_lossy(),
+        "nydusd": {
+            "binary": "/usr/bin/nydusd",
+            "request_queues": 1,
+            "entry_timeout_ms": 500,
+            "attr_timeout_ms": 500,
+            "blobs_dir": blobs.to_string_lossy(),
+            "cache_dir": cache.to_string_lossy(),
+        },
+        "vmm": "firecracker",
+        "firecracker": {
+            "binary": "/usr/bin/firecracker",
+            "kernel_image": kernel.to_string_lossy(),
+            "vcpu_count": 1,
+            "mem_size_mib": 512,
+        },
+        "mem": {"capture": "fs_only"},
+        "socket_dir": socket_dir.to_string_lossy(),
+        "agentvfs": {"fc_api_sock": fc_sock.to_string_lossy()},
+    });
+    let config = parse_v1_config_value(value).expect("test fs_only config validates");
+    config.derived_sockets().expect("derived sockets valid");
+    config
+}
+
+pub fn live_deferred_config(dir: &TestDir) -> RuntimeConfigV1 {
+    let socket_dir = dir.join("sock");
+    let value = json!({
+        "sandbox_dir": dir.join("sb").to_string_lossy(),
+        "store": dir.join("store").to_string_lossy(),
+        "branch": "main",
+        "rafs": dir.join("boot.rafs").to_string_lossy(),
+        "bootstrap": dir.join("boot.rafs").to_string_lossy(),
+        "nydusd": {"binary": "/usr/bin/nydusd"},
+        "vmm": "firecracker",
+        "mem": {
+            "capture": "live_deferred",
+            "land": "deferred",
+            "dirty": "union",
+            "prefault": "required",
+            "root_guard": "swap_clean",
+        },
+        "socket_dir": socket_dir.to_string_lossy(),
+    });
+    parse_v1_config_value(value).expect("test live_deferred config validates")
+}
+
+pub fn handle(id: &str, generation: u64) -> SandboxHandle {
+    SandboxHandle {
+        sandbox_id: SandboxId::new(id).unwrap(),
+        generation,
+    }
+}
+
+pub fn request(op_id: &str, sandbox: &SandboxHandle, body: OperationBody) -> RuntimeRequest {
+    RuntimeRequest {
+        protocol_version: RUNTIME_PROTOCOL_VERSION,
+        op_id: OperationId::new(op_id).unwrap(),
+        sandbox: sandbox.clone(),
+        body,
+    }
+}
+
+pub fn create_request(
+    op_id: &str,
+    sandbox: &SandboxHandle,
+    config: &RuntimeConfigV1,
+) -> RuntimeRequest {
+    request(
+        op_id,
+        sandbox,
+        OperationBody::Create {
+            config: Box::new(config.clone()),
+        },
+    )
+}
+
+pub fn expect_ok(response: RuntimeResponse) -> Receipt {
+    match response {
+        RuntimeResponse::Ok { receipt, .. } => *receipt,
+        RuntimeResponse::Error { error, .. } => panic!("expected ok response, got error {error:?}"),
+    }
+}
+
+pub fn expect_error(response: RuntimeResponse) -> RuntimeError {
+    match response {
+        RuntimeResponse::Ok { receipt, .. } => {
+            panic!("expected error response, got receipt {receipt:?}")
+        }
+        RuntimeResponse::Error { error, .. } => error,
+    }
+}
+
+pub fn expect_lifecycle(receipt: Receipt) -> LifecycleReceipt {
+    match receipt {
+        Receipt::Lifecycle(receipt) => receipt,
+        other => panic!("expected lifecycle receipt, got {other:?}"),
+    }
+}
+
+pub fn expect_status(receipt: Receipt) -> agentvfs::sandbox_runtime::StatusReceipt {
+    match receipt {
+        Receipt::Status(receipt) => receipt,
+        other => panic!("expected status receipt, got {other:?}"),
+    }
+}
+
+pub fn expect_checkpoint(receipt: Receipt) -> agentvfs::sandbox_runtime::CheckpointReceipt {
+    match receipt {
+        Receipt::Checkpoint(receipt) => receipt,
+        other => panic!("expected checkpoint receipt, got {other:?}"),
+    }
+}
+
+pub fn expect_rollback(receipt: Receipt) -> agentvfs::sandbox_runtime::RollbackReceipt {
+    match receipt {
+        Receipt::Rollback(receipt) => receipt,
+        other => panic!("expected rollback receipt, got {other:?}"),
+    }
+}
+
+pub fn expect_recovery(receipt: Receipt) -> agentvfs::sandbox_runtime::RecoveryReport {
+    match receipt {
+        Receipt::Recovery(report) => report,
+        other => panic!("expected recovery receipt, got {other:?}"),
+    }
+}
+
+pub fn wait_until<F>(timeout: Duration, mut condition: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if condition() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configurable mock backend for service tests
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallKind {
+    Create,
+    Start,
+    Status,
+    Checkpoint,
+    Rollback,
+    Stop,
+    Kill,
+    Recover,
+}
+
+#[derive(Clone, Debug)]
+pub struct CallRecord {
+    pub kind: CallKind,
+    pub op_id: String,
+    pub sandbox_id: String,
+    pub generation: u64,
+    pub target_commit: Option<Hash>,
+}
+
+#[derive(Default)]
+struct GateInner {
+    entered: bool,
+    released: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct BlockGate {
+    inner: Arc<(Mutex<GateInner>, Condvar)>,
+}
+
+impl BlockGate {
+    pub fn wait_entered(&self, timeout: Duration) -> bool {
+        let (mutex, condvar) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(mutex);
+        loop {
+            if state.entered {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = condvar
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+
+    pub fn release(&self) {
+        let (mutex, condvar) = &*self.inner;
+        let mut state = lock(mutex);
+        state.released = true;
+        condvar.notify_all();
+    }
+
+    fn enter_and_wait(&self) {
+        let (mutex, condvar) = &*self.inner;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut state = lock(mutex);
+        state.entered = true;
+        condvar.notify_all();
+        while !state.released {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (guard, _) = condvar
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+}
+
+struct GateSpec {
+    kind: CallKind,
+    sandbox_id: Option<String>,
+    gate: BlockGate,
+}
+
+#[derive(Clone, Default)]
+pub struct Rendezvous {
+    inner: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Rendezvous {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn wait(&self, expected: usize, timeout: Duration) -> bool {
+        let (mutex, condvar) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(mutex);
+        *state += 1;
+        condvar.notify_all();
+        loop {
+            if *state >= expected {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = condvar
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+}
+
+struct TestBackendState {
+    calls: Vec<CallRecord>,
+    counters: BTreeMap<(String, u64), u64>,
+    checkpoints: BTreeMap<(String, u64), Vec<PublishedCheckpoint>>,
+    heads: BTreeMap<(String, u64), Hash>,
+    failures: Vec<(CallKind, RuntimeError)>,
+    gates: Vec<GateSpec>,
+    rendezvous: Option<(CallKind, usize, Rendezvous)>,
+    cas_override: Option<CasTruth>,
+    processes: Vec<ProcessRecord>,
+}
+
+pub struct TestBackend {
+    state: Mutex<TestBackendState>,
+}
+
+impl Default for TestBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestBackend {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(TestBackendState {
+                calls: Vec::new(),
+                counters: BTreeMap::new(),
+                checkpoints: BTreeMap::new(),
+                heads: BTreeMap::new(),
+                failures: Vec::new(),
+                gates: Vec::new(),
+                rendezvous: None,
+                cas_override: None,
+                processes: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn with_processes(processes: Vec<ProcessRecord>) -> Self {
+        let backend = Self::new();
+        lock(&backend.state).processes = processes;
+        backend
+    }
+
+    pub fn self_process_record(key: &str, role: &str) -> ProcessRecord {
+        let identity = process_identity(std::process::id()).expect("own process identity");
+        ProcessRecord::new(
+            key,
+            role,
+            agentvfs::sandbox_runtime_process::ProcessStateStatus::Running,
+        )
+        .with_identity(identity)
+    }
+
+    pub fn calls(&self) -> Vec<CallRecord> {
+        lock(&self.state).calls.clone()
+    }
+
+    pub fn call_count(&self, kind: CallKind) -> usize {
+        lock(&self.state)
+            .calls
+            .iter()
+            .filter(|call| call.kind == kind)
+            .count()
+    }
+
+    pub fn fail_next(&self, kind: CallKind, error: RuntimeError) {
+        lock(&self.state).failures.push((kind, error));
+    }
+
+    pub fn block_next(&self, kind: CallKind, sandbox_id: Option<&str>) -> BlockGate {
+        let gate = BlockGate::default();
+        lock(&self.state).gates.push(GateSpec {
+            kind,
+            sandbox_id: sandbox_id.map(|id| id.to_string()),
+            gate: gate.clone(),
+        });
+        gate
+    }
+
+    pub fn set_rendezvous(&self, kind: CallKind, expected: usize) -> Rendezvous {
+        let rendezvous = Rendezvous::new();
+        lock(&self.state).rendezvous = Some((kind, expected, rendezvous.clone()));
+        rendezvous
+    }
+
+    pub fn set_cas_truth(&self, cas: CasTruth) {
+        lock(&self.state).cas_override = Some(cas);
+    }
+
+    fn key(call: &BackendCall<'_>) -> (String, u64) {
+        (
+            call.handle.sandbox_id.as_str().to_string(),
+            call.handle.generation,
+        )
+    }
+
+    fn enter(
+        &self,
+        kind: CallKind,
+        call: &BackendCall<'_>,
+        target_commit: Option<Hash>,
+    ) -> Result<(), RuntimeError> {
+        let record = CallRecord {
+            kind,
+            op_id: call.op_id.as_str().to_string(),
+            sandbox_id: call.handle.sandbox_id.as_str().to_string(),
+            generation: call.handle.generation,
+            target_commit,
+        };
+        let (failure, gate, rendezvous) = {
+            let mut state = lock(&self.state);
+            state.calls.push(record);
+            let failure = state
+                .failures
+                .iter()
+                .position(|(failing_kind, _)| *failing_kind == kind)
+                .map(|index| state.failures.remove(index).1);
+            let sandbox_id = call.handle.sandbox_id.as_str().to_string();
+            let gate = state
+                .gates
+                .iter()
+                .position(|spec| {
+                    spec.kind == kind
+                        && spec
+                            .sandbox_id
+                            .as_deref()
+                            .map(|expected| expected == sandbox_id)
+                            .unwrap_or(true)
+                })
+                .map(|index| state.gates.remove(index).gate);
+            let rendezvous = state
+                .rendezvous
+                .as_ref()
+                .filter(|(rendezvous_kind, _, _)| *rendezvous_kind == kind)
+                .map(|(_, expected, rendezvous)| (*expected, rendezvous.clone()));
+            (failure, gate, rendezvous)
+        };
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if let Some(gate) = gate {
+            gate.enter_and_wait();
+        }
+        if let Some((expected, rendezvous)) = rendezvous {
+            if !rendezvous.wait(expected, Duration::from_secs(5)) {
+                return Err(RuntimeError::Timeout {
+                    phase: "rendezvous".into(),
+                    timeout_ms: 5_000,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn processes(&self) -> Vec<ProcessRecord> {
+        lock(&self.state).processes.clone()
+    }
+}
+
+impl SandboxBackend for TestBackend {
+    fn create(&self, call: &BackendCall<'_>) -> Result<BackendCreateOutcome, RuntimeError> {
+        self.enter(CallKind::Create, call, None)?;
+        Ok(BackendCreateOutcome {
+            processes: self.processes(),
+        })
+    }
+
+    fn start(&self, call: &BackendCall<'_>) -> Result<BackendStartOutcome, RuntimeError> {
+        self.enter(CallKind::Start, call, None)?;
+        Ok(BackendStartOutcome {
+            processes: self.processes(),
+        })
+    }
+
+    fn status(&self, call: &BackendCall<'_>) -> Result<BackendStatusOutcome, RuntimeError> {
+        self.enter(CallKind::Status, call, None)?;
+        Ok(BackendStatusOutcome {
+            processes_running: true,
+            processes: self.processes(),
+        })
+    }
+
+    fn checkpoint(&self, call: &BackendCall<'_>) -> Result<BackendCheckpointOutcome, RuntimeError> {
+        self.enter(CallKind::Checkpoint, call, None)?;
+        let key = Self::key(call);
+        let mut state = lock(&self.state);
+        let counter = state.counters.entry(key.clone()).or_insert(0);
+        *counter += 1;
+        let seed = format!("{}:{}:{}", key.0, key.1, *counter);
+        let commit = object_hash(b"test-commit", seed.as_bytes());
+        let tree_root = object_hash(b"test-tree", seed.as_bytes());
+        state
+            .checkpoints
+            .entry(key.clone())
+            .or_default()
+            .push(PublishedCheckpoint {
+                commit,
+                tree: tree_root,
+                manifest: None,
+                manifest_depth: None,
+                runtime_snapshot_ref: None,
+                runtime_compat: None,
+            });
+        state.heads.insert(key, commit);
+        let processes = state.processes.clone();
+        Ok(BackendCheckpointOutcome {
+            commit,
+            tree_root,
+            timings: CheckpointTimings::default(),
+            lineage_advanced: true,
+            processes,
+        })
+    }
+
+    fn rollback_inplace(
+        &self,
+        call: &BackendCall<'_>,
+        target: &CheckpointRef,
+    ) -> Result<BackendRollbackOutcome, RuntimeError> {
+        self.enter(CallKind::Rollback, call, Some(target.commit))?;
+        let key = Self::key(call);
+        let mut state = lock(&self.state);
+        state.heads.insert(key, target.commit);
+        let resume_token = ResumeToken::new(format!("resume-{}", call.op_id)).map_err(|error| {
+            RuntimeError::InvalidRequest {
+                reason: error.to_string(),
+            }
+        })?;
+        let processes = state.processes.clone();
+        Ok(BackendRollbackOutcome {
+            generation: call.handle.generation,
+            resume_token,
+            timings: RecoveryTimings::default(),
+            processes,
+        })
+    }
+
+    fn stop(&self, call: &BackendCall<'_>) -> Result<BackendStopOutcome, RuntimeError> {
+        self.enter(CallKind::Stop, call, None)?;
+        Ok(BackendStopOutcome {
+            processes: Vec::new(),
+        })
+    }
+
+    fn kill(&self, call: &BackendCall<'_>) -> Result<BackendStopOutcome, RuntimeError> {
+        self.enter(CallKind::Kill, call, None)?;
+        Ok(BackendStopOutcome {
+            processes: Vec::new(),
+        })
+    }
+
+    fn recover(&self, call: &BackendCall<'_>) -> Result<BackendRecoverOutcome, RuntimeError> {
+        self.enter(CallKind::Recover, call, None)?;
+        let key = Self::key(call);
+        let state = lock(&self.state);
+        let processes = state.processes.clone();
+        if let Some(cas) = &state.cas_override {
+            return Ok(BackendRecoverOutcome {
+                cas: cas.clone(),
+                processes,
+            });
+        }
+        Ok(BackendRecoverOutcome {
+            cas: CasTruth {
+                branch: call.config.branch.clone(),
+                head: state.heads.get(&key).copied(),
+                published: state.checkpoints.get(&key).cloned().unwrap_or_default(),
+                durable_manifests: Vec::new(),
+            },
+            processes,
+        })
+    }
+}

@@ -33,6 +33,9 @@ use crate::commit::RuntimeCompat;
 use crate::hash::Hash;
 use crate::memsnap_prefault::{parse_guest_smaps_swap, parse_swap_evidence};
 
+#[path = "sandbox_runtime_service.rs"]
+pub mod sandbox_runtime_service;
+
 /// Runtime control protocol version (bumped on incompatible request shapes).
 pub const RUNTIME_PROTOCOL_VERSION: u32 = 1;
 
@@ -63,6 +66,16 @@ pub const ROOT_SWAP_PROOF_FLOOR_KIB: u64 = 0;
 
 /// Canonical one-line grammar frozen for swap-clean proofs.
 pub const SWAP_CLEAN_PROOF_GRAMMAR_VERSION: &str = "swap-clean-proof/v1";
+
+/// Derived socket leaf names under `RuntimeConfigV1::socket_dir` for the
+/// Firecracker `fs_only` runtime.
+pub const NYDUSD_VHOST_SOCKET_NAME: &str = "vhost.sock";
+pub const NYDUSD_API_SOCKET_NAME: &str = "api.sock";
+pub const FIRECRACKER_API_SOCKET_NAME: &str = "fc.sock";
+
+/// Default Firecracker boot command line for an `fs_only` sandbox when
+/// `FirecrackerSettings::boot_args` is omitted.
+pub const DEFAULT_FC_BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off";
 
 const MAX_BRANCH_BYTES: usize = 256;
 const LEGACY_COMPAT_CONFIG_KIND: &str = "legacy_compat";
@@ -192,6 +205,38 @@ fn default_true() -> bool {
     true
 }
 
+fn default_vcpu_count() -> u8 {
+    1
+}
+
+fn default_mem_size_mib() -> u64 {
+    512
+}
+
+/// Minimal Firecracker boot/VMM settings for an `fs_only` sandbox. Optional
+/// at the contract level so Phase 0 golden configs stay byte-identical; the
+/// `fs_only` backend requires these before spawning a VMM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirecrackerSettings {
+    pub binary: PathBuf,
+    pub kernel_image: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrd: Option<PathBuf>,
+    #[serde(default = "default_vcpu_count")]
+    pub vcpu_count: u8,
+    #[serde(default = "default_mem_size_mib")]
+    pub mem_size_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_args: Option<String>,
+}
+
+impl FirecrackerSettings {
+    pub fn boot_args_or_default(&self) -> &str {
+        self.boot_args.as_deref().unwrap_or(DEFAULT_FC_BOOT_ARGS)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NydusdSettings {
@@ -202,6 +247,10 @@ pub struct NydusdSettings {
     pub entry_timeout_ms: u64,
     #[serde(default = "default_timeout_ms")]
     pub attr_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blobs_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +342,8 @@ pub struct RuntimeConfigV1 {
     pub bootstrap: Option<PathBuf>,
     pub nydusd: NydusdSettings,
     pub vmm: VmmV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecracker: Option<FirecrackerSettings>,
     pub mem: MemPolicyV1,
     pub socket_dir: PathBuf,
     #[serde(default)]
@@ -303,6 +354,16 @@ pub struct RuntimeConfigV1 {
     pub timeouts: TimeoutSettings,
     #[serde(default)]
     pub kill_escalation: KillEscalation,
+}
+
+/// Derived per-sandbox Unix socket paths. For `fs_only` configs every derived
+/// leaf must fit the `sockaddr_un` bound; `firecracker_api` honours an
+/// explicit `agentvfs.fc_api_sock` override and otherwise uses `fc.sock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedSockets {
+    pub vhost: PathBuf,
+    pub nydusd_api: PathBuf,
+    pub firecracker_api: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,9 +490,46 @@ impl RuntimeConfigV1 {
         }
         validate_positive("nydusd.entry_timeout_ms", self.nydusd.entry_timeout_ms)?;
         validate_positive("nydusd.attr_timeout_ms", self.nydusd.attr_timeout_ms)?;
+        if let Some(blobs_dir) = &self.nydusd.blobs_dir {
+            validate_absolute_path("nydusd.blobs_dir", blobs_dir)?;
+        }
+        if let Some(cache_dir) = &self.nydusd.cache_dir {
+            validate_absolute_path("nydusd.cache_dir", cache_dir)?;
+        }
+        if let Some(firecracker) = &self.firecracker {
+            if self.mem.capture != CaptureMode::FsOnly {
+                return Err(ConfigError::FieldForbidden {
+                    field: "firecracker".into(),
+                    capture: self.mem.capture,
+                });
+            }
+            validate_absolute_path("firecracker.binary", &firecracker.binary)?;
+            validate_absolute_path("firecracker.kernel_image", &firecracker.kernel_image)?;
+            if let Some(initrd) = &firecracker.initrd {
+                validate_absolute_path("firecracker.initrd", initrd)?;
+            }
+            if firecracker.vcpu_count == 0 {
+                return Err(ConfigError::InvalidField {
+                    field: "firecracker.vcpu_count".into(),
+                    reason: "must be non-zero".into(),
+                });
+            }
+            validate_positive("firecracker.mem_size_mib", firecracker.mem_size_mib)?;
+            if let Some(boot_args) = &firecracker.boot_args {
+                if boot_args.is_empty() || boot_args.as_bytes().contains(&0) {
+                    return Err(ConfigError::InvalidField {
+                        field: "firecracker.boot_args".into(),
+                        reason: "must be non-empty and must not contain NUL".into(),
+                    });
+                }
+            }
+        }
         validate_socket_path("socket_dir", &self.socket_dir)?;
         if let Some(fc_api_sock) = &self.agentvfs.fc_api_sock {
             validate_socket_path("agentvfs.fc_api_sock", fc_api_sock)?;
+        }
+        if self.mem.capture == CaptureMode::FsOnly {
+            self.derived_sockets()?;
         }
         if self.agentvfs.dax_window_mib == Some(0) {
             return Err(ConfigError::InvalidField {
@@ -455,6 +553,29 @@ impl RuntimeConfigV1 {
         match self.vmm {
             VmmV1::Firecracker => Ok(()),
         }
+    }
+
+    /// Derive and validate the per-sandbox Unix socket paths under
+    /// `socket_dir`. `vhost.sock`, `api.sock`, and `fc.sock` must all fit the
+    /// `SUN_LEN`-safe bound so a valid `socket_dir` cannot produce an
+    /// unbindable daemon/VM socket.
+    pub fn derived_sockets(&self) -> Result<DerivedSockets, ConfigError> {
+        validate_socket_path("socket_dir", &self.socket_dir)?;
+        let vhost = self.socket_dir.join(NYDUSD_VHOST_SOCKET_NAME);
+        validate_socket_path("socket_dir/vhost.sock", &vhost)?;
+        let nydusd_api = self.socket_dir.join(NYDUSD_API_SOCKET_NAME);
+        validate_socket_path("socket_dir/api.sock", &nydusd_api)?;
+        let fc_derived = self.socket_dir.join(FIRECRACKER_API_SOCKET_NAME);
+        validate_socket_path("socket_dir/fc.sock", &fc_derived)?;
+        if let Some(fc_api) = &self.agentvfs.fc_api_sock {
+            validate_socket_path("agentvfs.fc_api_sock", fc_api)?;
+        }
+        let firecracker_api = self.agentvfs.fc_api_sock.clone().unwrap_or(fc_derived);
+        Ok(DerivedSockets {
+            vhost,
+            nydusd_api,
+            firecracker_api,
+        })
     }
 
     fn validate_mem_policy(&self) -> Result<(), ConfigError> {

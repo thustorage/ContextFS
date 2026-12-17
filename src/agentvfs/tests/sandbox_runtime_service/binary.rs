@@ -1,0 +1,272 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use agentvfs::sandbox_runtime_process::{probe_unix_socket, SocketProbe};
+use serde_json::{json, Value};
+
+use crate::common::{fs_only_config, serial_guard, wait_until, TestDir};
+
+const BIN: &str = env!("CARGO_BIN_EXE_agentvfs-sandbox");
+
+fn client(socket: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .output()
+        .expect("run one-shot client")
+}
+
+fn client_json(socket: &Path, args: &[&str]) -> (i32, Value) {
+    let output = client(socket, args);
+    let code = output.status.code().expect("client exit code");
+    let stdout = String::from_utf8(output.stdout).expect("client stdout UTF-8");
+    let value: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("client stdout is not JSON: {stdout:?} ({error})"));
+    (code, value)
+}
+
+fn wait_child_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn serve_binary_and_one_shot_client_lifecycle() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("bin");
+    let config = fs_only_config(&dir);
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
+    let socket = dir.join("c.sock");
+    let state_dir = dir.join("state");
+    let mut child = Command::new(BIN)
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["--workers", "2", "--backend", "mock"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentvfs-sandbox serve");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            probe_unix_socket(&socket).ok() == Some(SocketProbe::Live)
+        }),
+        "serve did not bind {}",
+        socket.display()
+    );
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let config_str = config_path.to_string_lossy().to_string();
+    let (code, created) = client_json(
+        &socket,
+        &[
+            "create",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-create",
+            "--config",
+            &config_str,
+        ],
+    );
+    assert_eq!(code, 0, "create response: {created}");
+    assert_eq!(created["status"], json!("ok"));
+    assert_eq!(created["receipt"]["kind"], json!("lifecycle"));
+    assert_eq!(created["receipt"]["operation"], json!("create"));
+    assert_eq!(created["receipt"]["state"], json!("preparing"));
+
+    let (code, started) = client_json(
+        &socket,
+        &[
+            "start",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-start",
+        ],
+    );
+    assert_eq!(code, 0, "start response: {started}");
+    assert_eq!(started["receipt"]["state"], json!("running"));
+
+    let (code, checkpoint) = client_json(
+        &socket,
+        &[
+            "checkpoint",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-checkpoint",
+        ],
+    );
+    assert_eq!(code, 0, "checkpoint response: {checkpoint}");
+    assert_eq!(checkpoint["receipt"]["kind"], json!("checkpoint"));
+    assert_eq!(checkpoint["receipt"]["watermark"], json!("published"));
+    let commit = checkpoint["receipt"]["commit"]
+        .as_str()
+        .expect("checkpoint commit hex")
+        .to_string();
+    assert_eq!(commit.len(), 64);
+
+    let (code, status) = client_json(
+        &socket,
+        &[
+            "status",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-status",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(status["receipt"]["state"], json!("running"));
+    assert_eq!(status["receipt"]["last_published"]["commit"], json!(commit));
+
+    let (code, rollback) = client_json(
+        &socket,
+        &[
+            "rollback",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-rollback",
+            "--target-commit",
+            &commit,
+            "--target-generation",
+            "1",
+            "--mode",
+            "inplace",
+        ],
+    );
+    assert_eq!(code, 0, "rollback response: {rollback}");
+    assert_eq!(rollback["receipt"]["kind"], json!("rollback"));
+    assert_eq!(rollback["receipt"]["mode"], json!("inplace"));
+    assert_eq!(rollback["receipt"]["target_commit"], json!(commit));
+
+    let (code, stopped) = client_json(
+        &socket,
+        &[
+            "stop",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-stop",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stopped["receipt"]["state"], json!("stopped"));
+    let (code, replayed_stop) = client_json(
+        &socket,
+        &[
+            "stop",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-stop",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(replayed_stop, stopped);
+
+    let (code, recovered) = client_json(
+        &socket,
+        &[
+            "recover",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-recover",
+        ],
+    );
+    assert_eq!(code, 0, "recover response: {recovered}");
+    assert_eq!(recovered["receipt"]["kind"], json!("recovery"));
+    assert_eq!(recovered["receipt"]["head"], json!(commit));
+    assert_eq!(recovered["receipt"]["committed_truth"], json!("cas"));
+
+    let (code, malformed) = client_json(&socket, &["raw", "{"]);
+    assert_eq!(code, 1);
+    assert_eq!(malformed["status"], json!("error"));
+    assert_eq!(malformed["error"]["kind"], json!("invalid_request"));
+
+    // Graceful SIGTERM shutdown removes the control socket and exits 0.
+    // SAFETY: ordinary signal to the child process we spawned.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = wait_child_exit(&mut child, Duration::from_secs(5)).unwrap_or_else(|| {
+        let _ = child.kill();
+        panic!("serve child did not exit after SIGTERM")
+    });
+    assert!(status.success(), "serve exit status: {status:?}");
+    assert_eq!(probe_unix_socket(&socket).unwrap(), SocketProbe::Absent);
+
+    // One-shot client reports a connection failure with exit code 2.
+    let output = client(
+        &socket,
+        &[
+            "status",
+            "--sandbox-id",
+            "sb-bin",
+            "--generation",
+            "1",
+            "--op-id",
+            "bin-after-exit",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn serve_binary_rejects_unknown_backend_and_missing_arguments() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("bnow");
+    let socket = dir.join("c.sock");
+    let output = Command::new(BIN)
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(dir.join("state"))
+        .args(["--backend", "fc"])
+        .output()
+        .expect("run serve");
+    assert_eq!(output.status.code(), Some(2));
+    let output = Command::new(BIN)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("agentvfs-sandbox serve"));
+}

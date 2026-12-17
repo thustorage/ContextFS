@@ -61,8 +61,8 @@ use crate::sandbox_runtime::{
 use crate::sandbox_runtime_process::{
     clear_stale_socket, observe_process, probe_unix_socket, process_identity, validate_socket_path,
     ProcessError, ProcessHandle, ProcessIdentity, ProcessObservation, ProcessRecord, ProcessSpec,
-    ProcessStateStatus, ProcessStateStore, ProcessSupervisor, ReadyPolicy, SocketProbe, StdioSpec,
-    StopPolicy,
+    ProcessStateRecord, ProcessStateStatus, ProcessStateStore, ProcessSupervisor, ReadyPolicy,
+    SocketProbe, StdioSpec, StopPolicy,
 };
 
 /// Rendered nydusd config file name inside the sandbox directory.
@@ -1220,16 +1220,189 @@ fn signal_process_identity(identity: &ProcessIdentity, signal: i32) -> Result<()
     result
 }
 
-fn wait_identity_gone(identity: &ProcessIdentity, timeout: Duration) -> Result<bool, RuntimeError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityLife {
+    Gone,
+    Running,
+    Zombie,
+}
+
+fn observed_life(identity: &ProcessIdentity) -> Result<IdentityLife, RuntimeError> {
+    match observe_process(identity).map_err(RuntimeError::from)? {
+        ProcessObservation::Gone | ProcessObservation::PidReused { .. } => Ok(IdentityLife::Gone),
+        ProcessObservation::Running { .. } => Ok(IdentityLife::Running),
+        ProcessObservation::Zombie { .. } => Ok(IdentityLife::Zombie),
+    }
+}
+
+fn proc_pgrp_and_state(pid: u32) -> Option<(char, u32)> {
+    let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let close = bytes.iter().rposition(|&byte| byte == b')')?;
+    let rest = std::str::from_utf8(&bytes[close + 1..]).ok()?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    Some((state, pgrp))
+}
+
+/// Count live or zombie members of `pgid` other than `exclude_pid`. Used
+/// while the verified zombie/leader still pins the pid and process group.
+fn group_other_members(pgid: u32, exclude_pid: u32) -> Result<usize, RuntimeError> {
+    let entries = fs::read_dir("/proc")
+        .map_err(|error| invalid(format!("read /proc for process group {pgid}: {error}")))?;
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == exclude_pid {
+            continue;
+        }
+        if let Some((state, pgrp)) = proc_pgrp_and_state(pid) {
+            if pgrp == pgid && state != 'X' && state != 'x' {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn signal_process_group(pgid: u32, signal: i32) -> Result<(), RuntimeError> {
+    loop {
+        // SAFETY: plain kill(2) on a negative pid targets the process group.
+        let rc = unsafe { libc::kill(-(pgid as libc::pid_t), signal) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        return Err(RuntimeError::from(ProcessError::SignalFailed {
+            child: pgid,
+            signal,
+            reason: format!("kill(-{pgid}): {error}"),
+        }));
+    }
+}
+
+fn signal_identity_group_if_members(
+    identity: &ProcessIdentity,
+    signal: i32,
+) -> Result<(), RuntimeError> {
+    if group_other_members(identity.pid, identity.pid)? > 0 {
+        signal_process_group(identity.pid, signal)?;
+    }
+    Ok(())
+}
+
+fn wait_group_empty(pgid: u32, exclude_pid: u32, timeout: Duration) -> Result<bool, RuntimeError> {
     let deadline = Instant::now() + timeout;
     loop {
-        match observe_process(identity).map_err(RuntimeError::from)? {
-            ProcessObservation::Gone | ProcessObservation::PidReused { .. } => return Ok(true),
-            ProcessObservation::Running { .. } | ProcessObservation::Zombie { .. } => {}
+        if group_other_members(pgid, exclude_pid)? == 0 {
+            return Ok(true);
         }
         let now = Instant::now();
         if now >= deadline {
             return Ok(false);
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+    }
+}
+
+/// A verified zombie leader has already exited: do not signal it or wait for
+/// its parent to reap it. The zombie still pins its pgid, so any remaining
+/// process-group descendants are terminated through that group id instead.
+fn cleanup_zombie_group(
+    identity: &ProcessIdentity,
+    term_grace_ms: Option<u64>,
+    kill_grace_ms: u64,
+) -> Result<(), RuntimeError> {
+    let pgid = identity.pid;
+    if let Some(term_ms) = term_grace_ms {
+        if group_other_members(pgid, identity.pid)? == 0 {
+            return Ok(());
+        }
+        signal_process_group(pgid, libc::SIGTERM)?;
+        if wait_group_empty(pgid, identity.pid, Duration::from_millis(term_ms.max(1)))? {
+            return Ok(());
+        }
+    } else if group_other_members(pgid, identity.pid)? == 0 {
+        return Ok(());
+    }
+    if group_other_members(pgid, identity.pid)? > 0 {
+        signal_process_group(pgid, libc::SIGKILL)?;
+        if !wait_group_empty(
+            pgid,
+            identity.pid,
+            Duration::from_millis(kill_grace_ms.max(1)),
+        )? {
+            return Err(RuntimeError::from(ProcessError::StopTimeout {
+                child: identity.pid,
+                timeout_ms: kill_grace_ms,
+            }));
+        }
+    }
+    Ok(())
+}
+
+fn terminate_running_identity(
+    identity: &ProcessIdentity,
+    term_grace_ms: Option<u64>,
+    kill_grace_ms: u64,
+) -> Result<(), RuntimeError> {
+    if let Some(term_ms) = term_grace_ms {
+        signal_process_identity(identity, libc::SIGTERM)?;
+        signal_identity_group_if_members(identity, libc::SIGTERM)?;
+        let deadline = Instant::now() + Duration::from_millis(term_ms.max(1));
+        loop {
+            match observed_life(identity)? {
+                IdentityLife::Gone => return Ok(()),
+                IdentityLife::Zombie => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let remaining_ms = u64::try_from(remaining.as_millis())
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+                    return cleanup_zombie_group(identity, Some(remaining_ms), kill_grace_ms);
+                }
+                IdentityLife::Running => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+        }
+    }
+    signal_process_identity(identity, libc::SIGKILL)?;
+    signal_identity_group_if_members(identity, libc::SIGKILL)?;
+    let deadline = Instant::now() + Duration::from_millis(kill_grace_ms.max(1));
+    loop {
+        match observed_life(identity)? {
+            IdentityLife::Gone => return Ok(()),
+            IdentityLife::Zombie => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining_ms = u64::try_from(remaining.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                return cleanup_zombie_group(identity, None, remaining_ms);
+            }
+            IdentityLife::Running => {}
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RuntimeError::from(ProcessError::StopTimeout {
+                child: identity.pid,
+                timeout_ms: kill_grace_ms,
+            }));
         }
         std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
     }
@@ -1240,29 +1413,11 @@ fn terminate_identity(
     term_grace_ms: Option<u64>,
     kill_grace_ms: u64,
 ) -> Result<(), RuntimeError> {
-    match observe_process(identity).map_err(RuntimeError::from)? {
-        ProcessObservation::Gone | ProcessObservation::PidReused { .. } => return Ok(()),
-        ProcessObservation::Running { .. } | ProcessObservation::Zombie { .. } => {}
+    match observed_life(identity)? {
+        IdentityLife::Gone => Ok(()),
+        IdentityLife::Zombie => cleanup_zombie_group(identity, term_grace_ms, kill_grace_ms),
+        IdentityLife::Running => terminate_running_identity(identity, term_grace_ms, kill_grace_ms),
     }
-    if let Some(term_ms) = term_grace_ms {
-        if matches!(
-            observe_process(identity).map_err(RuntimeError::from)?,
-            ProcessObservation::Running { .. }
-        ) {
-            signal_process_identity(identity, libc::SIGTERM)?;
-        }
-        if wait_identity_gone(identity, Duration::from_millis(term_ms.max(1)))? {
-            return Ok(());
-        }
-    }
-    signal_process_identity(identity, libc::SIGKILL)?;
-    if wait_identity_gone(identity, Duration::from_millis(kill_grace_ms.max(1)))? {
-        return Ok(());
-    }
-    Err(RuntimeError::from(ProcessError::StopTimeout {
-        child: identity.pid,
-        timeout_ms: kill_grace_ms,
-    }))
 }
 
 fn cleanup_orphan_records(
@@ -1303,6 +1458,42 @@ fn read_persisted_processes(paths: &SandboxPaths) -> Vec<ProcessRecord> {
         Ok(Some(record)) => record.processes,
         Ok(None) | Err(_) => Vec::new(),
     }
+}
+
+/// Atomically upsert one spawned process identity into the rebuildable
+/// process-state cache, preserving the service's persisted cache/config and
+/// sibling process records. Called immediately after spawn and before any
+/// readiness/HTTP work so a crash leaves a recoverable identity on disk.
+fn merge_spawned_process(
+    handle: &crate::sandbox_runtime::SandboxHandle,
+    paths: &SandboxPaths,
+    role: &str,
+    process: ProcessHandle,
+    socket: PathBuf,
+) -> Result<(), RuntimeError> {
+    let store = ProcessStateStore::in_dir(&paths.state_dir);
+    let mut record = match store.read() {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            ProcessStateRecord::new(handle.sandbox_id.as_str()).with_generation(handle.generation)
+        }
+        Err(error) => return Err(RuntimeError::from(error)),
+    };
+    let process_record = ProcessRecord::new(role, role, ProcessStateStatus::Starting)
+        .with_identity(process.identity)
+        .with_socket(socket);
+    process_record.validate().map_err(RuntimeError::from)?;
+    if let Some(existing) = record
+        .processes
+        .iter_mut()
+        .find(|existing| existing.key == process_record.key)
+    {
+        *existing = process_record;
+    } else {
+        record.push_process(process_record);
+    }
+    record.touch();
+    store.write(&record).map_err(RuntimeError::from)
 }
 
 fn read_cas_truth(store_root: &Path, branch: &str) -> Result<CasTruth, RuntimeError> {
@@ -1593,6 +1784,16 @@ impl SandboxBackend for FirecrackerBackend {
             .spawn(&spec)
             .map_err(RuntimeError::from)?;
         runtime.nydusd = Some(handle);
+        if let Err(error) = merge_spawned_process(
+            call.handle,
+            paths,
+            "nydusd",
+            handle,
+            paths.vhost_socket.clone(),
+        ) {
+            cleanup_failed_create(&mut runtime, config, paths);
+            return Err(error);
+        }
         let ready_timeout = config.timeouts.ready_ms;
         let probe_timeout = ready_timeout.clamp(50, 500);
         let policy = ReadyPolicy::new(ready_timeout, "nydusd-ready").with_poll_interval_ms(20);
@@ -1692,6 +1893,16 @@ impl SandboxBackend for FirecrackerBackend {
             }
         };
         runtime.firecracker = Some(fc_handle);
+        if let Err(error) = merge_spawned_process(
+            call.handle,
+            paths,
+            "firecracker",
+            fc_handle,
+            paths.firecracker_api_socket.clone(),
+        ) {
+            cleanup_failed_start(&mut runtime, config, paths, &media);
+            return Err(error);
+        }
         let ready_timeout = config.timeouts.ready_ms;
         let api_socket = paths.firecracker_api_socket.clone();
         let socket_policy =

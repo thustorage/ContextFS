@@ -708,6 +708,60 @@ fn rollback_inner(slot: &SandboxSlot, before: &SandboxInner) {
     let _ = persist_slot(slot, &inner);
 }
 
+fn preserve_failed_after_backend(slot: &SandboxSlot, next: &SandboxInner) {
+    let mut failed = next.clone();
+    failed.state = SandboxState::Failed;
+    let _ = persist_slot(slot, &failed);
+    let mut inner = lock_unpoisoned(&slot.inner);
+    *inner = failed;
+}
+
+fn commit_operation_with_policy(
+    slot: &SandboxSlot,
+    before: &SandboxInner,
+    next: SandboxInner,
+    op_id: &OperationId,
+    existing_records: &[RecordedOperation],
+    record: RecordedOperation,
+    keep_failed_after_backend: bool,
+) -> Result<(), RuntimeError> {
+    let op_path = operation_record_path(slot, op_id);
+    let op_backup = match capture_file_backup(&op_path) {
+        Ok(backup) => backup,
+        Err(error) => {
+            if keep_failed_after_backend {
+                preserve_failed_after_backend(slot, &next);
+            } else {
+                rollback_inner(slot, before);
+            }
+            return Err(RuntimeError::from(error));
+        }
+    };
+    let mut records = existing_records.to_vec();
+    records.push(record);
+    if let Err(error) = write_operation_record(slot, op_id, &records) {
+        restore_file_backup(&op_backup);
+        if keep_failed_after_backend {
+            preserve_failed_after_backend(slot, &next);
+        } else {
+            rollback_inner(slot, before);
+        }
+        return Err(RuntimeError::from(error));
+    }
+    if let Err(error) = persist_slot(slot, &next) {
+        restore_file_backup(&op_backup);
+        if keep_failed_after_backend {
+            preserve_failed_after_backend(slot, &next);
+        } else {
+            rollback_inner(slot, before);
+        }
+        return Err(RuntimeError::from(error));
+    }
+    let mut inner = lock_unpoisoned(&slot.inner);
+    *inner = next;
+    Ok(())
+}
+
 fn commit_operation(
     slot: &SandboxSlot,
     before: &SandboxInner,
@@ -716,29 +770,18 @@ fn commit_operation(
     existing_records: &[RecordedOperation],
     record: RecordedOperation,
 ) -> Result<(), RuntimeError> {
-    let op_path = operation_record_path(slot, op_id);
-    let op_backup = match capture_file_backup(&op_path) {
-        Ok(backup) => backup,
-        Err(error) => {
-            rollback_inner(slot, before);
-            return Err(RuntimeError::from(error));
-        }
-    };
-    let mut records = existing_records.to_vec();
-    records.push(record);
-    if let Err(error) = write_operation_record(slot, op_id, &records) {
-        restore_file_backup(&op_backup);
-        rollback_inner(slot, before);
-        return Err(RuntimeError::from(error));
-    }
-    if let Err(error) = persist_slot(slot, &next) {
-        restore_file_backup(&op_backup);
-        rollback_inner(slot, before);
-        return Err(RuntimeError::from(error));
-    }
-    let mut inner = lock_unpoisoned(&slot.inner);
-    *inner = next;
-    Ok(())
+    commit_operation_with_policy(slot, before, next, op_id, existing_records, record, false)
+}
+
+fn commit_lifecycle_operation(
+    slot: &SandboxSlot,
+    before: &SandboxInner,
+    next: SandboxInner,
+    op_id: &OperationId,
+    existing_records: &[RecordedOperation],
+    record: RecordedOperation,
+) -> Result<(), RuntimeError> {
+    commit_operation_with_policy(slot, before, next, op_id, existing_records, record, true)
 }
 
 /// One host-level synchronous runtime service. All mutable per-sandbox
@@ -1128,11 +1171,14 @@ impl RuntimeService {
             })?;
         let paths = SandboxPaths::from_config(&slot.slot_dir, config, sockets);
         let before = lock_unpoisoned(&slot.inner).clone();
+        let mut preparing = before.clone();
+        preparing.state = SandboxState::Preparing;
+        preparing.config = Some(config.clone());
+        preparing.capture_mode = config.mem.capture;
+        persist_slot(slot, &preparing).map_err(RuntimeError::from)?;
         {
             let mut inner = lock_unpoisoned(&slot.inner);
-            inner.state = SandboxState::Preparing;
-            inner.config = Some(config.clone());
-            inner.capture_mode = config.mem.capture;
+            *inner = preparing;
         }
         let call = BackendCall {
             op_id: &request.op_id,
@@ -1160,7 +1206,7 @@ impl RuntimeService {
         next.config = Some(config.clone());
         next.capture_mode = config.mem.capture;
         next.processes = outcome.processes;
-        commit_operation(
+        commit_lifecycle_operation(
             slot,
             &before,
             next,
@@ -1207,7 +1253,7 @@ impl RuntimeService {
         let mut next = before.clone();
         next.state = final_state;
         next.processes = outcome.processes;
-        commit_operation(
+        commit_lifecycle_operation(
             slot,
             &before,
             next,

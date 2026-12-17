@@ -3,9 +3,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentvfs::hash::{hash_to_hex, Hash};
 use agentvfs::object_store::ObjectStore;
@@ -14,15 +14,18 @@ use agentvfs::sandbox_runtime::sandbox_runtime_fc::{
     sandbox_media_paths, FirecrackerBackend, GUEST_READY_MARKER,
 };
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{
-    RuntimeService, RuntimeServiceConfig, SandboxBackend,
+    one_shot_line, RuntimeService, RuntimeServiceConfig, SandboxBackend,
 };
 use agentvfs::sandbox_runtime::{
     CaptureMode, CapturedArtifactRef, CheckpointRef, CheckpointWatermark, DerivedSockets,
     DirtyMode, LandModeV1, MemPolicyV1, OperationBody, OperationId, PendingRecoveryOutcome,
-    PrefaultMode, ResumeMode, RootGuard, RuntimeConfigV1, RuntimeError, SandboxState,
-    TruthAuthority,
+    PrefaultMode, ResumeMode, RootGuard, RuntimeConfigV1, RuntimeError, RuntimeRequest,
+    RuntimeResponse, SandboxState, TruthAuthority,
 };
-use agentvfs::sandbox_runtime_process::{ProcessError, ProcessIdentity, ProcessStateStatus};
+use agentvfs::sandbox_runtime_process::{
+    probe_unix_socket, ProcessError, ProcessIdentity, ProcessStateStatus, ProcessStateStore,
+    SocketProbe,
+};
 use serde_json::{json, Value};
 
 use crate::common::{
@@ -1474,6 +1477,320 @@ fn real_kvm_kill_stop_truth_and_failed_recover_orphan_cleanup() {
             "kill_tree_a": hash_to_hex(&tree_a),
             "failed_commit": hash_to_hex(&commit2),
             "failed_tree": hash_to_hex(&tree2),
+            "evidence_dir": dir.path().display().to_string(),
+        }),
+    );
+}
+
+fn slot_dir_for(state_dir: &Path, sandbox_id: &str, generation: u64) -> PathBuf {
+    let digest = blake3::hash(sandbox_id.as_bytes()).to_hex();
+    state_dir.join(format!("sb-{}-{}", &digest.as_str()[..24], generation))
+}
+
+struct ServeChild {
+    child: Option<Child>,
+    socket: PathBuf,
+}
+
+impl ServeChild {
+    fn start(dir: &EvidenceDir, state_dir: &Path, socket: &Path, label: &str) -> Self {
+        if let Some(parent) = socket.parent() {
+            fs::create_dir_all(parent).expect("create control socket parent");
+        }
+        let stderr_path = dir.join(&format!("serve-{label}.stderr.log"));
+        let stderr = fs::File::create(&stderr_path).expect("create serve stderr log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentvfs-sandbox"));
+        command
+            .arg("serve")
+            .arg("--socket")
+            .arg(socket)
+            .arg("--state-dir")
+            .arg(state_dir)
+            .args(["--workers", "2", "--backend", "fc"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr));
+        let mut child = command.spawn().expect("spawn agentvfs-sandbox serve");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait serve") {
+                panic!(
+                    "agentvfs-sandbox serve exited early: {status:?}; stderr: {}",
+                    fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            if probe_unix_socket(socket).ok() == Some(SocketProbe::Live) {
+                return Self {
+                    child: Some(child),
+                    socket: socket.to_path_buf(),
+                };
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("serve did not bind control socket {}", socket.display());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn request(&self, request: &RuntimeRequest) -> RuntimeResponse {
+        let line = serde_json::to_string(request).expect("serialize request");
+        let response = one_shot_line(&self.socket, &line).expect("one-shot control request");
+        serde_json::from_str(&response).expect("parse runtime response")
+    }
+
+    fn sigkill(&mut self) {
+        let mut child = self.child.take().expect("live serve child");
+        kill_pid(child.id(), libc::SIGKILL);
+        let status = child.wait().expect("reap killed serve");
+        assert!(!status.success(), "SIGKILLed serve reported success");
+    }
+
+    fn terminate_graceful(&mut self) -> std::process::ExitStatus {
+        let mut child = self.child.take().expect("live serve child");
+        kill_pid(child.id(), libc::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait serve") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("serve did not exit after SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ServeChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn real_kvm_create_persist_failure_sigkill_restart_cleanup() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = EvidenceDir::new("real-persist-create");
+    log_real_env(&env, &dir);
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = copy_bootstrap(&env, &dir);
+    let real = build_real_config(&env, &dir, "", &initrd, &bootstrap);
+    assert_sockets_short(&real.sockets);
+    let sandbox = handle("sb-persist-create", 1);
+    let slot_dir = slot_dir_for(&real.state_dir, "sb-persist-create", 1);
+    fs::create_dir_all(&slot_dir).expect("create slot dir");
+    // A read-only ops directory lets the pre-create transition and backend
+    // spawn merges succeed, then makes the service's final commit
+    // operation-record write fail with EACCES after the backend succeeded.
+    let ops_dir = slot_dir.join("ops");
+    fs::create_dir_all(&ops_dir).expect("create ops dir");
+    fs::set_permissions(&ops_dir, fs::Permissions::from_mode(0o500)).expect("lock ops dir");
+    let control_socket = dir.join("control.sock");
+    let mut service = ServeChild::start(&dir, &real.state_dir, &control_socket, "create-1");
+    dir.log("create-persist: issuing create with final commit ops path blocked");
+    let error = expect_error(service.request(&create_request("pc-create", &sandbox, &real.config)));
+    assert!(
+        matches!(error, RuntimeError::InvalidRequest { .. }),
+        "expected InvalidRequest persistence failure, got {error:?}"
+    );
+    dir.write_json("create-error.json", &json!({"error": error}));
+    let state_file = slot_dir.join("process-state.json");
+    let record = ProcessStateStore::new(state_file.clone())
+        .read()
+        .expect("read persisted state")
+        .expect("persisted state present");
+    let cache = record.cache.clone().expect("cache present");
+    assert_eq!(cache["state"], json!("failed"));
+    assert!(cache["config"].is_object());
+    assert_eq!(record.processes.len(), 1);
+    assert_eq!(record.processes[0].role, "nydusd");
+    let nydusd_id = record.processes[0].identity.expect("nydusd identity");
+    assert_process_alive(&nydusd_id, "nydusd after create commit failure");
+    assert!(is_socket(&real.sockets.vhost));
+    dir.log(&format!(
+        "create-persist: failed state kept config+nydusd pid={} alive",
+        nydusd_id.pid
+    ));
+
+    service.sigkill();
+    dir.log("create-persist: SIGKILLed service; nydusd orphan still alive");
+    assert_process_alive(&nydusd_id, "nydusd orphan after service SIGKILL");
+    fs::set_permissions(&ops_dir, fs::Permissions::from_mode(0o700)).expect("repair ops dir");
+    let mut service2 = ServeChild::start(&dir, &real.state_dir, &control_socket, "create-2");
+    let status = expect_status(expect_ok(service2.request(&request(
+        "pc-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Failed);
+    let recovery = expect_recovery(expect_ok(service2.request(&request(
+        "pc-recover",
+        &sandbox,
+        OperationBody::Recover,
+    ))));
+    dir.write_json(
+        "recover-receipt.json",
+        &serde_json::to_value(&recovery).unwrap(),
+    );
+    assert_eq!(recovery.committed_truth, TruthAuthority::Cas);
+    assert!(recovery.head.is_none());
+    assert_eq!(recovery.pending, PendingRecoveryOutcome::None);
+    assert!(!recovery.fabricated_publication);
+    assert!(wait_process_gone(&nydusd_id, Duration::from_secs(5)));
+    assert!(!real.sockets.vhost.exists());
+    assert!(!real.sockets.nydusd_api.exists());
+    assert!(!real.sockets.firecracker_api.exists());
+    assert!(!real.media.fifo.exists());
+    write_writer_lock_free(&real.config.store);
+    assert_no_workdir_processes(&dir);
+    let status = expect_status(expect_ok(service2.request(&request(
+        "pc-status-after",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Stopped);
+    let exit = service2.terminate_graceful();
+    assert!(exit.success(), "serve exit status {exit:?}");
+    assert!(!control_socket.exists());
+    dir.log("create-persist: restart recover removed orphan nydusd and freed writer.lock");
+    dir.write_json(
+        "summary.json",
+        &json!({
+            "result": "pass",
+            "scenario": "create-persist-sigkill-restart",
+            "nydusd_pid": nydusd_id.pid,
+            "evidence_dir": dir.path().display().to_string(),
+        }),
+    );
+}
+
+#[test]
+fn real_kvm_start_persist_failure_sigkill_restart_cleanup() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let dir = EvidenceDir::new("real-persist-start");
+    log_real_env(&env, &dir);
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = copy_bootstrap(&env, &dir);
+    let real = build_real_config(&env, &dir, "", &initrd, &bootstrap);
+    assert_sockets_short(&real.sockets);
+    let sandbox = handle("sb-persist-start", 1);
+    let control_socket = dir.join("control.sock");
+    let mut service = ServeChild::start(&dir, &real.state_dir, &control_socket, "start-1");
+    let create_receipt = expect_lifecycle(expect_ok(service.request(&create_request(
+        "ps-create",
+        &sandbox,
+        &real.config,
+    ))));
+    assert_eq!(create_receipt.state, SandboxState::Preparing);
+    let slot_dir = slot_dir_for(&real.state_dir, "sb-persist-start", 1);
+    let ops_dir = slot_dir.join("ops");
+    assert!(ops_dir.is_dir());
+    fs::set_permissions(&ops_dir, fs::Permissions::from_mode(0o500)).expect("lock ops dir");
+    dir.log("start-persist: issuing start with final commit ops dir read-only");
+    let error = expect_error(service.request(&request("ps-start", &sandbox, OperationBody::Start)));
+    assert!(
+        matches!(error, RuntimeError::InvalidRequest { .. }),
+        "expected InvalidRequest persistence failure, got {error:?}"
+    );
+    dir.write_json("start-error.json", &json!({"error": error}));
+    let state_file = slot_dir.join("process-state.json");
+    let record = ProcessStateStore::new(state_file.clone())
+        .read()
+        .expect("read persisted state")
+        .expect("persisted state present");
+    let cache = record.cache.clone().expect("cache present");
+    assert_eq!(cache["state"], json!("failed"));
+    assert!(cache["config"].is_object());
+    assert_eq!(record.processes.len(), 2);
+    let nydusd_id = record
+        .processes
+        .iter()
+        .find(|process| process.role == "nydusd")
+        .and_then(|process| process.identity)
+        .expect("nydusd identity");
+    let fc_id = record
+        .processes
+        .iter()
+        .find(|process| process.role == "firecracker")
+        .and_then(|process| process.identity)
+        .expect("firecracker identity");
+    assert_process_alive(&nydusd_id, "nydusd after start commit failure");
+    assert_process_alive(&fc_id, "firecracker after start commit failure");
+    assert!(
+        wait_file_contains(
+            &real.media.guest_log,
+            GUEST_READY_MARKER,
+            Duration::from_secs(2)
+        ),
+        "real guest did not boot before the commit failure"
+    );
+    dir.log(&format!(
+        "start-persist: failed state kept config+nydusd pid={}+firecracker pid={} alive; guest booted",
+        nydusd_id.pid, fc_id.pid
+    ));
+
+    service.sigkill();
+    dir.log("start-persist: SIGKILLed service; both real processes orphaned");
+    assert_process_alive(&nydusd_id, "nydusd orphan after service SIGKILL");
+    assert_process_alive(&fc_id, "firecracker orphan after service SIGKILL");
+    fs::set_permissions(&ops_dir, fs::Permissions::from_mode(0o700)).expect("repair ops dir");
+    let mut service2 = ServeChild::start(&dir, &real.state_dir, &control_socket, "start-2");
+    let status = expect_status(expect_ok(service2.request(&request(
+        "ps-status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Failed);
+    let recovery = expect_recovery(expect_ok(service2.request(&request(
+        "ps-recover",
+        &sandbox,
+        OperationBody::Recover,
+    ))));
+    dir.write_json(
+        "recover-receipt.json",
+        &serde_json::to_value(&recovery).unwrap(),
+    );
+    assert_eq!(recovery.committed_truth, TruthAuthority::Cas);
+    assert!(recovery.head.is_none());
+    assert_eq!(recovery.pending, PendingRecoveryOutcome::None);
+    assert!(!recovery.fabricated_publication);
+    assert!(wait_process_gone(&fc_id, Duration::from_secs(5)));
+    assert!(wait_process_gone(&nydusd_id, Duration::from_secs(5)));
+    assert!(!real.sockets.vhost.exists());
+    assert!(!real.sockets.nydusd_api.exists());
+    assert!(!real.sockets.firecracker_api.exists());
+    assert!(!real.media.fifo.exists());
+    write_writer_lock_free(&real.config.store);
+    assert_no_workdir_processes(&dir);
+    let status = expect_status(expect_ok(service2.request(&request(
+        "ps-status-after",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Stopped);
+    let exit = service2.terminate_graceful();
+    assert!(exit.success(), "serve exit status {exit:?}");
+    assert!(!control_socket.exists());
+    dir.log("start-persist: restart recover removed FC+nydusd orphans and freed writer.lock");
+    dir.write_json(
+        "summary.json",
+        &json!({
+            "result": "pass",
+            "scenario": "start-persist-sigkill-restart",
+            "nydusd_pid": nydusd_id.pid,
+            "firecracker_pid": fc_id.pid,
             "evidence_dir": dir.path().display().to_string(),
         }),
     );

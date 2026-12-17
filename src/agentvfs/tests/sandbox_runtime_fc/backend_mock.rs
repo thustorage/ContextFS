@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1640,4 +1641,245 @@ fn serve_binary_wires_fc_backend_end_to_end() {
     );
     drop(vhost);
     drop(api_server);
+}
+
+fn child_pids() -> Vec<u32> {
+    let pid = std::process::id();
+    fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|token| token.parse::<u32>().ok())
+        .collect()
+}
+
+#[test]
+fn mock_service_merges_spawned_identities_before_readiness() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("mb23");
+    let timeouts = Timeouts::mock();
+    let fixture = prepare_mock_sandbox(&dir, &timeouts);
+    let config = fixture.config;
+    let media = fixture.media.clone();
+    let sockets = derived_sockets_checked(&config).unwrap();
+    let state_dir = fixture.state_dir;
+    let nydusd_state = Arc::new(Mutex::new(NydusdMockState::new(&config.branch)));
+    let create_gate = Arc::new(AtomicBool::new(false));
+    let cfg_path = media.nydusd_config.clone();
+    let vhost_path = sockets.vhost.clone();
+    let api_path = sockets.nydusd_api.clone();
+    let state_for_thread = Arc::clone(&nydusd_state);
+    let gate_for_thread = Arc::clone(&create_gate);
+    let starter = thread::spawn(move || {
+        assert!(wait_until(Duration::from_secs(5), || cfg_path.exists()));
+        let vhost = BoundSocketFile::bind(&vhost_path).expect("bind vhost");
+        let api = MockHttpServer::start(&api_path, move |request| {
+            if request.method == "GET"
+                && request.path == "/api/v2/agentvfs/status"
+                && !gate_for_thread.load(Ordering::SeqCst)
+            {
+                MockReply::status(503, "{}".to_string())
+            } else {
+                handle_nydusd(&state_for_thread, request)
+            }
+        })
+        .expect("start gated mock api");
+        (vhost, api)
+    });
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service_backend: Arc<dyn SandboxBackend> = backend.clone();
+    let service = Arc::new(
+        RuntimeService::open(RuntimeServiceConfig {
+            state_dir: state_dir.clone(),
+            backend: service_backend,
+        })
+        .unwrap(),
+    );
+    let sandbox = handle("sb-merge", 1);
+    let digest = blake3::hash("sb-merge".as_bytes()).to_hex();
+    let slot_dir = state_dir.join(format!("sb-{}-1", &digest.as_str()[..24]));
+    let state_file = slot_dir.join("process-state.json");
+
+    let worker_service = Arc::clone(&service);
+    let worker_sb = sandbox.clone();
+    let worker_config = config.clone();
+    let create_worker = thread::spawn(move || {
+        worker_service.handle_request(create_request("merge-create", &worker_sb, &worker_config))
+    });
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            ProcessStateStore::new(state_file.clone())
+                .read()
+                .ok()
+                .flatten()
+                .map(|record| {
+                    record
+                        .processes
+                        .iter()
+                        .any(|process| process.role == "nydusd")
+                })
+                .unwrap_or(false)
+        }),
+        "backend did not merge the nydusd ProcessRecord before readiness"
+    );
+    let record = ProcessStateStore::new(state_file.clone())
+        .read()
+        .unwrap()
+        .unwrap();
+    let cache = record.cache.clone().expect("transition cache preserved");
+    assert_eq!(cache["state"], json!("preparing"));
+    assert!(cache["config"].is_object());
+    let nydusd_record = record
+        .processes
+        .iter()
+        .find(|process| process.role == "nydusd")
+        .expect("nydusd process record");
+    assert_eq!(nydusd_record.status, ProcessStateStatus::Starting);
+    let nydusd_id = nydusd_record.identity.expect("nydusd identity");
+    assert!(process_is_alive(&nydusd_id));
+    create_gate.store(true, Ordering::SeqCst);
+    let created = expect_lifecycle(expect_ok(create_worker.join().expect("create joins")));
+    assert_eq!(created.state, SandboxState::Preparing);
+    let (vhost, api_server) = starter.join().expect("starter joins");
+    let record = ProcessStateStore::new(state_file.clone())
+        .read()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record
+            .processes
+            .iter()
+            .find(|process| process.role == "nydusd")
+            .unwrap()
+            .status,
+        ProcessStateStatus::Running
+    );
+
+    // Start: the firecracker ProcessRecord is merged immediately after
+    // spawn, before the FC API configuration/readiness completes.
+    let fc_state = Arc::new(Mutex::new(FcMockState::default()));
+    let start_gate = Arc::new(AtomicBool::new(false));
+    let fc_state_for_thread = Arc::clone(&fc_state);
+    let gate_for_thread = Arc::clone(&start_gate);
+    let fc_server = MockHttpServer::start(&sockets.firecracker_api, move |request| {
+        if request.method == "PUT"
+            && request.path == "/machine-config"
+            && !gate_for_thread.load(Ordering::SeqCst)
+        {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !gate_for_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        handle_fc(&fc_state_for_thread, request)
+    })
+    .expect("start gated mock fc");
+    let worker_service = Arc::clone(&service);
+    let worker_sb = sandbox.clone();
+    let start_worker = thread::spawn(move || {
+        worker_service.handle_request(request("merge-start", &worker_sb, OperationBody::Start))
+    });
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            ProcessStateStore::new(state_file.clone())
+                .read()
+                .ok()
+                .flatten()
+                .map(|record| {
+                    record
+                        .processes
+                        .iter()
+                        .any(|process| process.role == "firecracker")
+                })
+                .unwrap_or(false)
+        }),
+        "backend did not merge the firecracker ProcessRecord before readiness"
+    );
+    let record = ProcessStateStore::new(state_file.clone())
+        .read()
+        .unwrap()
+        .unwrap();
+    let cache = record.cache.clone().expect("prepare cache preserved");
+    assert_eq!(cache["state"], json!("preparing"));
+    assert!(cache["config"].is_object());
+    let nydusd_record = record
+        .processes
+        .iter()
+        .find(|process| process.role == "nydusd")
+        .unwrap();
+    let fc_record = record
+        .processes
+        .iter()
+        .find(|process| process.role == "firecracker")
+        .expect("firecracker record");
+    assert_eq!(nydusd_record.status, ProcessStateStatus::Running);
+    assert_eq!(fc_record.status, ProcessStateStatus::Starting);
+    let fc_id = fc_record.identity.expect("firecracker identity");
+    assert!(process_is_alive(&fc_id));
+    assert!(process_is_alive(&nydusd_id));
+    start_gate.store(true, Ordering::SeqCst);
+    let started = expect_lifecycle(expect_ok(start_worker.join().expect("start joins")));
+    assert_eq!(started.state, SandboxState::Running);
+    let record = ProcessStateStore::new(state_file.clone())
+        .read()
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.processes.len(), 2);
+    assert!(record
+        .processes
+        .iter()
+        .all(|process| process.status == ProcessStateStatus::Running));
+    let killed = expect_lifecycle(expect_ok(service.handle_request(request(
+        "merge-kill",
+        &sandbox,
+        OperationBody::Kill,
+    ))));
+    assert_eq!(killed.state, SandboxState::Stopped);
+    assert!(wait_process_gone(&nydusd_id, Duration::from_secs(3)));
+    assert!(wait_process_gone(&fc_id, Duration::from_secs(3)));
+    drop(fc_server);
+    drop(api_server);
+    drop(vhost);
+}
+
+#[test]
+fn mock_spawn_merge_persistence_failure_cleans_spawned_process() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("mb24");
+    let fixture = prepare_mock_sandbox(&dir, &Timeouts::mock());
+    let config = fixture.config;
+    let paths = paths_for(&config, &dir.join("state").join("sb-mergefail"));
+    fs::create_dir_all(&paths.state_dir).unwrap();
+    // A directory at process-state.json makes the post-spawn merge read fail.
+    fs::create_dir_all(paths.state_dir.join("process-state.json")).unwrap();
+    let backend = FirecrackerBackend::new();
+    let op_id = OperationId::new("merge-fail").unwrap();
+    let sb = handle("sb-mergefail", 1);
+    let call = BackendCall {
+        op_id: &op_id,
+        handle: &sb,
+        config: &config,
+        paths: &paths,
+        last_published: None,
+        committed_checkpoints: &[],
+    };
+    let children_before = child_pids();
+    let error = backend
+        .create(&call)
+        .expect_err("merge persistence failure must fail create");
+    assert!(
+        matches!(error, RuntimeError::InvalidRequest { .. }),
+        "expected InvalidRequest, got {error:?}"
+    );
+    assert_eq!(
+        child_pids(),
+        children_before,
+        "spawned nydusd leaked after merge persistence failure"
+    );
+    assert!(wait_until(Duration::from_secs(2), || {
+        child_pids() == children_before
+    }));
+    assert!(!paths.vhost_socket.exists());
+    assert!(!paths.nydusd_api_socket.exists());
+    assert!(!paths.firecracker_api_socket.exists());
+    assert_eq!(backend.tracked_runtime_count(), 0);
 }

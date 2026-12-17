@@ -7,6 +7,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -28,15 +29,15 @@ use agentvfs::sandbox_runtime::{
     SwapProofFailure, SwapProofSource,
 };
 use agentvfs::sandbox_runtime_capture::{
-    apply_prefault_plan, build_live_split_args, capture_diff_live, capture_root_live,
-    ensure_root_absent_zero_allowed, fetch_guest_dirty_log, monotonic_now_ns,
+    apply_prefault_outcome, apply_prefault_plan, build_live_split_args, capture_diff_live,
+    capture_root_live, ensure_root_absent_zero_allowed, fetch_guest_dirty_log, monotonic_now_ns,
     observe_guest_smaps_swap_proof, parse_guest_mem_maps_text, parse_guest_mem_maps_va_text,
     read_log_tail_bounded, run_prefault_plan, validate_landed_manifest, BoundedTail,
     BrokeredGuestMem, BrokeredProcFds, CaptureError, CaptureRole, CaptureState, CaptureTimeouts,
     DiffCaptureRequest, DiffManifestShape, DirtyUnionLog, LiveSplitArgsRequest,
-    ManifestExpectation, ManifestShape, PrefaultOptions, PrefaultPlanV1, PrefaultRangeV1,
-    PrefaultRequest, RootCaptureError, RootProofTracker, SwapProofKind, MAX_CAPTURE_STDERR_BYTES,
-    MAX_LOG_TAIL_BYTES,
+    ManifestExpectation, ManifestShape, PrefaultOptions, PrefaultPlanOutcome, PrefaultPlanV1,
+    PrefaultRangeV1, PrefaultRequest, RootCaptureError, RootProofTracker, SwapProofKind,
+    MAX_CAPTURE_STDERR_BYTES, MAX_LOG_TAIL_BYTES,
 };
 use agentvfs::sandbox_runtime_process::{
     observe_process, open_verified_pidfd, pidfd_getfd, ProcessObservation, ProcessSpec,
@@ -1424,13 +1425,18 @@ fn real_parented_diff_sparse_and_prefault_evidence() {
     assert!(prefault
         .stderr_tail
         .contains("proof=swap-clean scope=guest"));
-    let applied_empty = apply_prefault_plan(
-        &dir.join("unused.sock"),
-        &prefault.plan,
-        timeouts.prefault_ms,
-    )
-    .unwrap();
+    prefault.validate_proof_rules().expect("clean proof rules");
+    let applied_empty =
+        apply_prefault_outcome(&dir.join("unused.sock"), &prefault, timeouts.prefault_ms).unwrap();
     assert!(!applied_empty.applied);
+    assert!(matches!(
+        apply_prefault_plan(
+            &dir.join("unused.sock"),
+            &prefault.plan,
+            timeouts.prefault_ms
+        ),
+        Err(CaptureError::PrefaultUnsafe { .. })
+    ));
 
     // Modify two pages through the brokered memfd, then capture a sparse Diff
     // whose dirty bitmap names exactly those pages.
@@ -1835,8 +1841,69 @@ fn prefault_apply_and_fake_plan_helpers() {
         ));
     }
     let empty = PrefaultPlanV1 { ranges: Vec::new() };
-    let skipped = apply_prefault_plan(&dir.join("unused.sock"), &empty, 500).unwrap();
+    assert!(matches!(
+        apply_prefault_plan(&dir.join("unused.sock"), &empty, 500),
+        Err(CaptureError::PrefaultUnsafe { .. })
+    ));
+    let clean_empty = PrefaultPlanOutcome {
+        plan: empty.clone(),
+        proof: Some(SwapProofKind::CleanGuest),
+        stderr_tail: "PREFAULT-PLAN proof=swap-clean scope=guest".into(),
+        elapsed_ms: 0,
+    };
+    assert!(clean_empty.validate_proof_rules().is_ok());
+    let skipped = apply_prefault_outcome(&dir.join("unused.sock"), &clean_empty, 500).unwrap();
     assert!(!skipped.applied);
+    for (label, bad_outcome) in [
+        (
+            "missing",
+            PrefaultPlanOutcome {
+                proof: None,
+                ..clean_empty.clone()
+            },
+        ),
+        (
+            "in-use-empty",
+            PrefaultPlanOutcome {
+                proof: Some(SwapProofKind::InUse),
+                ..clean_empty.clone()
+            },
+        ),
+        (
+            "clean-nonempty",
+            PrefaultPlanOutcome {
+                plan: plan.clone(),
+                proof: Some(SwapProofKind::CleanGlobal),
+                ..clean_empty.clone()
+            },
+        ),
+        (
+            "missing-nonempty",
+            PrefaultPlanOutcome {
+                plan: plan.clone(),
+                proof: None,
+                ..clean_empty.clone()
+            },
+        ),
+    ] {
+        assert!(
+            bad_outcome.validate_proof_rules().is_err(),
+            "{label} must fail proof rules"
+        );
+        assert!(
+            matches!(
+                apply_prefault_outcome(&dir.join("unused.sock"), &bad_outcome, 500),
+                Err(CaptureError::PrefaultUnsafe { .. })
+            ),
+            "{label} must fail apply"
+        );
+    }
+    let inuse_nonempty = PrefaultPlanOutcome {
+        plan: plan.clone(),
+        proof: Some(SwapProofKind::InUse),
+        ..clean_empty.clone()
+    };
+    assert!(inuse_nonempty.validate_proof_rules().is_ok());
 
     // PUT /vm/pre-fault-memory 204 empty body.
     let server = MockHttpServer::start(&dir, "prefault.sock", vec![(204, Vec::new())]);
@@ -1902,6 +1969,126 @@ fn prefault_apply_and_fake_plan_helpers() {
     );
     assert_eq!(outcome.proof, Some(SwapProofKind::InUse));
     assert!(!outcome.is_proven_clean());
+
+    // Empty-plan proof outcome rules: recognized clean proofs allow the
+    // no-request abstention; missing/malformed markers and unproven
+    // swap-in-use empty plans fail closed.
+    let mut rules_request = request.clone();
+    rules_request.timeouts = CaptureTimeouts {
+        prefault_ms: 2_000,
+        ..capture_timeouts_for_tests()
+    };
+    let mut run_fake_rules = |name: &str, stdout: &str, stderr: &str| {
+        rules_request.memsnap_binary = dir.write_script(name, &format!("{stdout}\n{stderr}"));
+        run_prefault_plan(&rules_request)
+    };
+    let clean_global = run_fake_rules(
+        "pf-empty-global.sh",
+        "printf '{\"ranges\":[]}\\n'",
+        "printf 'PREFAULT-PLAN proof=swap-clean scope=global\\n' >&2",
+    )
+    .expect("clean global empty plan");
+    assert!(clean_global.plan.ranges.is_empty());
+    assert_eq!(clean_global.proof, Some(SwapProofKind::CleanGlobal));
+    assert!(clean_global.is_proven_clean());
+    let clean_guest = run_fake_rules(
+        "pf-empty-guest.sh",
+        "printf '{\"ranges\":[]}\\n'",
+        "printf 'PREFAULT-PLAN proof=swap-clean scope=guest\\n' >&2",
+    )
+    .expect("clean guest empty plan");
+    assert!(clean_guest.plan.ranges.is_empty());
+    assert_eq!(clean_guest.proof, Some(SwapProofKind::CleanGuest));
+    let empty_missing =
+        run_fake_rules("pf-empty-missing.sh", "printf '{\"ranges\":[]}\\n'", "").unwrap_err();
+    assert!(
+        matches!(empty_missing, CaptureError::PrefaultUnsafe { .. }),
+        "{empty_missing}"
+    );
+    assert!(
+        empty_missing
+            .to_string()
+            .contains("no recognized proof marker"),
+        "{empty_missing}"
+    );
+    let empty_malformed = run_fake_rules(
+        "pf-empty-malformed.sh",
+        "printf '{\"ranges\":[]}\\n'",
+        "printf 'PREFAULT-PLAN proof=swap-clean\\n' >&2",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(empty_malformed, CaptureError::PrefaultUnsafe { .. }),
+        "{empty_malformed}"
+    );
+    let empty_bogus = run_fake_rules(
+        "pf-empty-bogus.sh",
+        "printf '{\"ranges\":[]}\\n'",
+        "printf 'PREFAULT-PLAN proof=not-a-proof\\n' >&2",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(empty_bogus, CaptureError::PrefaultUnsafe { .. }),
+        "{empty_bogus}"
+    );
+    let empty_malformed_scope = run_fake_rules(
+        "pf-empty-malformed-scope.sh",
+        "printf '{\"ranges\":[]}\\n'",
+        "printf 'PREFAULT-PLAN proof=swap-clean scope=guestX\\n' >&2",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(empty_malformed_scope, CaptureError::PrefaultUnsafe { .. }),
+        "{empty_malformed_scope}"
+    );
+    let empty_malformed_inuse = run_fake_rules(
+        "pf-empty-malformed-inuse.sh",
+        "printf '{\"ranges\":[]}\\n'",
+        "printf 'PREFAULT-PLAN proof=swap-in-useX\\n' >&2",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(empty_malformed_inuse, CaptureError::PrefaultUnsafe { .. }),
+        "{empty_malformed_inuse}"
+    );
+    let empty_inuse = run_fake_rules(
+        "pf-empty-inuse.sh",
+        "printf '{\"ranges\":[]}\\n'",
+        "printf 'PREFAULT-PLAN proof=swap-in-use\\n' >&2",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(empty_inuse, CaptureError::PrefaultUnsafe { .. }),
+        "{empty_inuse}"
+    );
+    assert!(
+        empty_inuse.to_string().contains("empty plan requires"),
+        "{empty_inuse}"
+    );
+    let nonempty_clean = run_fake_rules(
+        "pf-nonempty-clean.sh",
+        "printf '{\"ranges\":[{\"gpa\":4096,\"size\":8192}]}\\n'",
+        "printf 'PREFAULT-PLAN proof=swap-clean scope=guest\\n' >&2",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(nonempty_clean, CaptureError::PrefaultUnsafe { .. }),
+        "{nonempty_clean}"
+    );
+    assert!(
+        nonempty_clean.to_string().contains("non-empty"),
+        "{nonempty_clean}"
+    );
+    let nonempty_missing = run_fake_rules(
+        "pf-nonempty-missing.sh",
+        "printf '{\"ranges\":[{\"gpa\":4096,\"size\":8192}]}\\n'",
+        "",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(nonempty_missing, CaptureError::PrefaultUnsafe { .. }),
+        "{nonempty_missing}"
+    );
 
     // Invalid plan JSON, nonzero exit, overflow and timeout are fail-closed.
     let bad_json = dir.write_script("pf-bad-json.sh", "printf 'not json\\n'\nexit 0");
@@ -2847,4 +3034,409 @@ fn drop_unlanded_root_capture_discards_child_without_landing() {
     supervisor.kill(helper_handle, 2_000).unwrap();
     assert_gone(&helper_id);
     assert!(!process_group_alive(helper_id.pid));
+}
+
+#[test]
+fn abort_fail_closed_on_dead_child_nonzero_exit_and_output_overflow() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("abortfault");
+    let mem_size = 4 * PAGE_SIZE;
+    let mut supervisor = ProcessSupervisor::new();
+    let (helper_handle, helper_id) = spawn_memfd_helper(&mut supervisor, &dir, mem_size, &[(0, 1)]);
+    let vmstate = dir.write_file("a.vmstate", b"abort-fault-vmstate");
+    let tail_hash = brewed_tail_hash(b"abort-fault-vmstate");
+    let fs_root = object_hash(b"tree", b"abort-fault-tree");
+
+    // (a) Dead-before-abort must be ChildLost/Failed, never a clean discard.
+    let store_a = dir.init_store("store-dead-abort");
+    let dead_script = fake_memsnap(
+        &dir,
+        "dead-before-abort.sh",
+        "printf 'captured @HASH@\\n'\nsleep 0.5\nexit 7",
+    );
+    let mut request_a = root_request(
+        "op-dead-abort",
+        helper_id,
+        mem_size,
+        fs_root,
+        &vmstate,
+        &store_a,
+        dir.path(),
+        DirtyMode::Mincore,
+        capture_timeouts_for_tests(),
+        None,
+    );
+    request_a.memsnap_binary = dead_script;
+    let mut verified_a = capture_root_live(&request_a).expect("capture before death");
+    let child_a = verified_a.child_identity();
+    thread::sleep(Duration::from_millis(750));
+    let err = verified_a.abort_before_land(None).unwrap_err();
+    match &err {
+        CaptureError::ChildLost { phase, .. } => assert_eq!(phase, "abort-before-request"),
+        other => panic!("expected ChildLost for dead-before-abort, got {other:?}"),
+    }
+    assert_eq!(verified_a.capture_state(), CaptureState::Failed);
+    assert_gone(&child_a);
+    let expectation_a = ManifestExpectation {
+        manifest: fake_hash(),
+        fs_root,
+        mem_size,
+        shape: ManifestShape::RootDense,
+        expected_depth: 0,
+        tail_hash,
+    };
+    assert!(validate_landed_manifest(&store_a, &expectation_a).is_err());
+
+    // (b) Nonzero exit after an abort request fails closed as ChildLost.
+    let store_b = dir.init_store("store-nonzero-abort");
+    let nonzero_script = fake_memsnap(
+        &dir,
+        "nonzero-abort.sh",
+        "printf 'captured @HASH@\\n'\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             abort|discard) exit 3 ;;\n\
+             land) exit 1 ;;\n\
+           esac\n\
+         done",
+    );
+    let mut request_b = root_request(
+        "op-nonzero-abort",
+        helper_id,
+        mem_size,
+        fs_root,
+        &vmstate,
+        &store_b,
+        dir.path(),
+        DirtyMode::Mincore,
+        capture_timeouts_for_tests(),
+        None,
+    );
+    request_b.memsnap_binary = nonzero_script;
+    let mut verified_b = capture_root_live(&request_b).expect("capture before nonzero abort");
+    let child_b = verified_b.child_identity();
+    let err = verified_b.abort_before_land(None).unwrap_err();
+    match &err {
+        CaptureError::ChildLost { phase, .. } => assert_eq!(phase, "abort"),
+        other => panic!("expected ChildLost for nonzero abort exit, got {other:?}"),
+    }
+    assert_eq!(verified_b.capture_state(), CaptureState::Failed);
+    assert_gone(&child_b);
+    let expectation_b = ManifestExpectation {
+        manifest: fake_hash(),
+        fs_root,
+        mem_size,
+        shape: ManifestShape::RootDense,
+        expected_depth: 0,
+        tail_hash,
+    };
+    assert!(validate_landed_manifest(&store_b, &expectation_b).is_err());
+
+    // (c) Abort-output overflow during abort fails closed as uncertain.
+    let store_c = dir.init_store("store-overflow-abort");
+    let overflow_script = fake_memsnap(
+        &dir,
+        "overflow-abort.sh",
+        "printf 'captured @HASH@\\n'\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             abort|discard)\n\
+               dd if=/dev/zero bs=70000 count=1 2>/dev/null\n\
+               sleep 1\n\
+               exit 0\n\
+               ;;\n\
+             land) exit 1 ;;\n\
+           esac\n\
+         done",
+    );
+    let mut request_c = root_request(
+        "op-overflow-abort",
+        helper_id,
+        mem_size,
+        fs_root,
+        &vmstate,
+        &store_c,
+        dir.path(),
+        DirtyMode::Mincore,
+        capture_timeouts_for_tests(),
+        None,
+    );
+    request_c.memsnap_binary = overflow_script;
+    let mut verified_c = capture_root_live(&request_c).expect("capture before overflow abort");
+    let child_c = verified_c.child_identity();
+    let err = verified_c.abort_before_land(Some(500)).unwrap_err();
+    match &err {
+        CaptureError::PostFetchUncertain { phase, detail } => {
+            assert_eq!(phase, "abort");
+            assert!(detail.contains("overflow"), "{detail}");
+        }
+        other => panic!("expected PostFetchUncertain for abort overflow, got {other:?}"),
+    }
+    assert_eq!(verified_c.capture_state(), CaptureState::Uncertain);
+    assert_gone(&child_c);
+    assert!(!process_group_alive(child_c.pid));
+    let expectation_c = ManifestExpectation {
+        manifest: fake_hash(),
+        fs_root,
+        mem_size,
+        shape: ManifestShape::RootDense,
+        expected_depth: 0,
+        tail_hash,
+    };
+    assert!(validate_landed_manifest(&store_c, &expectation_c).is_err());
+
+    supervisor.kill(helper_handle, 2_000).unwrap();
+    assert_gone(&helper_id);
+    assert!(!process_group_alive(helper_id.pid));
+}
+
+#[test]
+fn continuous_stderr_flood_is_bounded_for_capture_prefault_and_abort() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("contflood");
+    let mem_size = 4 * PAGE_SIZE;
+    let mut supervisor = ProcessSupervisor::new();
+    let (helper_handle, helper_id) = spawn_memfd_helper(&mut supervisor, &dir, mem_size, &[(0, 1)]);
+    let vmstate = dir.write_file("c.vmstate", b"continuous-flood-vmstate");
+    let fs_root = object_hash(b"tree", b"continuous-flood-tree");
+
+    let flood_body = |pidfile: &Path| {
+        format!(
+            "echo $$ > '{}'\nwhile :; do yes E | head -c 32768 >&2; done",
+            pidfile.display()
+        )
+    };
+
+    // Capture timeout: continuous stderr must not postpone the timeout/kill.
+    let store_cap = dir.init_store("store-cap-flood");
+    let pid_cap = dir.join("cap-flood.pid");
+    let cap_script = fake_memsnap(&dir, "cap-flood.sh", &flood_body(&pid_cap));
+    let mut request_cap = root_request(
+        "op-cap-flood",
+        helper_id,
+        mem_size,
+        fs_root,
+        &vmstate,
+        &store_cap,
+        dir.path(),
+        DirtyMode::Mincore,
+        CaptureTimeouts {
+            capture_ms: 150,
+            kill_grace_ms: 1_000,
+            ..capture_timeouts_for_tests()
+        },
+        None,
+    );
+    request_cap.memsnap_binary = cap_script;
+    let started = Instant::now();
+    let err = match capture_root_live(&request_cap) {
+        Err(error) => error,
+        Ok(_) => panic!("continuous stderr capture must time out"),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "capture flood took {elapsed:?}"
+    );
+    assert!(
+        matches!(
+            err,
+            RootCaptureError::Capture(CaptureError::Timeout { ref phase, .. }) if phase == "capture"
+        ),
+        "{err:?}"
+    );
+    assert!(wait_until(Duration::from_secs(1), || pid_cap.exists()));
+    let pid: u32 = fs::read_to_string(&pid_cap)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_script_pid_gone(pid);
+    assert!(!process_group_alive(pid));
+
+    // Prefault timeout: same continuous stderr drain bound.
+    let store_pf = dir.init_store("store-pf-flood");
+    let pid_pf = dir.join("pf-flood.pid");
+    let pf_script = fake_memsnap(&dir, "pf-flood.sh", &flood_body(&pid_pf));
+    let pf_request = PrefaultRequest {
+        operation_id: OperationId::new("op-pf-flood").unwrap(),
+        identity: helper_id,
+        mem_size,
+        parent_manifest: object_hash(b"parent", b"pf-flood"),
+        store: store_pf,
+        memsnap_binary: pf_script,
+        work_dir: dir.path().to_path_buf(),
+        timeouts: CaptureTimeouts {
+            prefault_ms: 150,
+            kill_grace_ms: 1_000,
+            ..capture_timeouts_for_tests()
+        },
+        options: PrefaultOptions::default(),
+        stderr_log: None,
+    };
+    let started = Instant::now();
+    let err = run_prefault_plan(&pf_request).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "prefault flood took {elapsed:?}"
+    );
+    assert!(
+        matches!(err, CaptureError::PrefaultUnsafe { .. }),
+        "{err:?}"
+    );
+    assert!(wait_until(Duration::from_secs(1), || pid_pf.exists()));
+    let pid: u32 = fs::read_to_string(&pid_pf).unwrap().trim().parse().unwrap();
+    assert_script_pid_gone(pid);
+    assert!(!process_group_alive(pid));
+
+    // Abort timeout with continuous stderr: forced kill is bounded and reaped.
+    let store_abort = dir.init_store("store-abort-flood");
+    let pid_abort = dir.join("abort-flood.pid");
+    let abort_script = fake_memsnap(
+        &dir,
+        "abort-flood.sh",
+        &format!(
+            "printf 'captured @HASH@\\n'\necho $$ > '{}'\nwhile :; do yes E | head -c 32768 >&2; done",
+            pid_abort.display()
+        ),
+    );
+    let mut abort_request = root_request(
+        "op-abort-flood",
+        helper_id,
+        mem_size,
+        fs_root,
+        &vmstate,
+        &store_abort,
+        dir.path(),
+        DirtyMode::Mincore,
+        capture_timeouts_for_tests(),
+        None,
+    );
+    abort_request.memsnap_binary = abort_script;
+    let mut verified_abort =
+        capture_root_live(&abort_request).expect("capture before continuous stderr abort");
+    let child_id = verified_abort.child_identity();
+    let started = Instant::now();
+    let outcome = verified_abort
+        .abort_before_land(Some(150))
+        .expect("bounded forced abort");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "abort flood took {elapsed:?}"
+    );
+    assert!(outcome.forced_kill);
+    assert!(!outcome.store_mutated);
+    assert_eq!(verified_abort.capture_state(), CaptureState::Discarded);
+    assert_gone(&child_id);
+    assert!(!process_group_alive(child_id.pid));
+    assert!(wait_until(Duration::from_secs(1), || pid_abort.exists()));
+    let pid: u32 = fs::read_to_string(&pid_abort)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_script_pid_gone(pid);
+    assert!(!process_group_alive(pid));
+
+    supervisor.kill(helper_handle, 2_000).unwrap();
+    assert_gone(&helper_id);
+    assert!(!process_group_alive(helper_id.pid));
+}
+
+#[test]
+fn unix_http_connect_deadline_on_full_backlog() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("connect");
+    let socket_path = dir.join("backlog.sock");
+    let path_bytes = socket_path.as_os_str().as_bytes();
+    assert!(
+        path_bytes.len() < 100,
+        "test socket path too long: {} bytes",
+        path_bytes.len()
+    );
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = *src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    let listener =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(listener >= 0);
+    let rc = unsafe {
+        libc::bind(
+            listener,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            addr_len,
+        )
+    };
+    assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
+    let rc = unsafe { libc::listen(listener, 1) };
+    assert_eq!(rc, 0, "listen: {}", std::io::Error::last_os_error());
+    let mut clients = Vec::new();
+    let mut queue_full = false;
+    for _ in 0..16 {
+        let client = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        assert!(client >= 0);
+        let rc = unsafe {
+            libc::connect(
+                client,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            clients.push(client);
+            continue;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        unsafe {
+            libc::close(client);
+        }
+        if matches!(errno, Some(libc::EAGAIN) | Some(libc::EINPROGRESS)) {
+            queue_full = true;
+            break;
+        }
+        panic!("unexpected fill connect error {errno:?}");
+    }
+    assert!(queue_full, "could not fill AF_UNIX listen backlog");
+    let started = Instant::now();
+    let err = fetch_guest_dirty_log(&socket_path, 4 * PAGE_SIZE, 150).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            err,
+            CaptureError::DirtyFetch {
+                uncertain: false,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(80),
+        "connect did not wait for its deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "connect exceeded its deadline: {elapsed:?}"
+    );
+    for client in clients {
+        unsafe {
+            libc::close(client);
+        }
+    }
+    unsafe {
+        libc::close(listener);
+    }
+    let _ = fs::remove_file(&socket_path);
 }

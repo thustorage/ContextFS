@@ -38,7 +38,7 @@
 //! [`VerifiedRootCapture::land`]/[`force_land`](VerifiedRootCapture::force_land)
 //! and publish the receipt's manifest (`root_interval` carries the verified
 //! pre+post proof). Parented Diff: [`fetch_guest_dirty_log`] ->
-//! [`run_prefault_plan`] + [`apply_prefault_plan`] -> [`capture_diff_live`] ->
+//! [`run_prefault_plan`] + [`apply_prefault_outcome`] -> [`capture_diff_live`] ->
 //! resume -> `mark_vm_resumed` -> [`DeferredLiveCapture::land`]/
 //! [`force_land`](DeferredLiveCapture::force_land). Discard before land with
 //! [`DeferredLiveCapture::abort_before_land`] (never auto-lands on drop).
@@ -49,7 +49,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -68,8 +68,7 @@ use crate::memsnap::{
 };
 use crate::memsnap_fc::{dirty_log_present_set, LiveRegion, LiveRegionVa};
 use crate::memsnap_prefault::{
-    parse_proof_marker, SwapProof, DEFAULT_PREFAULT_MAX_MIB, PREFAULT_MAX_MIB_ENV,
-    PREFAULT_SWAP_FLOOR_MIB_ENV,
+    SwapProof, DEFAULT_PREFAULT_MAX_MIB, PREFAULT_MAX_MIB_ENV, PREFAULT_SWAP_FLOOR_MIB_ENV,
 };
 use crate::pack_store::MemStore;
 use crate::sandbox_runtime::{
@@ -110,6 +109,11 @@ pub const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 /// Hard cap on a bounded log-tail read.
 pub const MAX_LOG_TAIL_BYTES: usize = 64 * 1024;
+/// Maximum bytes one drain pass reads per stream before returning to the
+/// caller's deadline/reap loop (bounds continuous-flood output).
+const MAX_DRAIN_BYTES_PER_PASS: usize = 64 * 1024;
+/// Bounded grace for draining pipes to EOF after a capture child exits.
+const OUTPUT_DRAIN_GRACE_MS: u64 = 1_000;
 
 const ENV_SCRUBBED: &[&str] = &[
     "AGENTVFS_MEM_SPARSE",
@@ -929,6 +933,135 @@ fn http_complete(raw: &[u8], max_body: usize) -> Result<bool, String> {
     }
 }
 
+fn connect_unix_nonblocking(
+    socket: &Path,
+    deadline: Instant,
+    socket_string: &str,
+) -> Result<UnixStream, HttpFailure> {
+    let connect_error = |detail: String| HttpFailure {
+        stage: HttpStage::Connect,
+        detail,
+    };
+    let path_bytes = socket.as_os_str().as_bytes();
+    if path_bytes.is_empty() || path_bytes.contains(&0) {
+        return Err(connect_error(format!(
+            "{socket_string}: invalid Unix socket path"
+        )));
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return Err(connect_error(format!(
+            "{socket_string}: path exceeds sockaddr_un.sun_path"
+        )));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = *src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(connect_error(format!(
+            "{socket_string}: socket: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    loop {
+        let Some(remaining) = remaining_until(deadline) else {
+            return Err(connect_error(format!(
+                "{socket_string}: timed out connecting before deadline"
+            )));
+        };
+        let rc = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            return Ok(UnixStream::from(owned));
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EISCONN) => return Ok(UnixStream::from(owned)),
+            Some(libc::EINPROGRESS) => loop {
+                let Some(remaining) = remaining_until(deadline) else {
+                    return Err(connect_error(format!(
+                        "{socket_string}: timed out connecting before deadline"
+                    )));
+                };
+                let mut pfd = libc::pollfd {
+                    fd: owned.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let polled = poll_fds(
+                    std::slice::from_mut(&mut pfd),
+                    poll_timeout_ms(remaining, remaining),
+                )
+                .map_err(|error| {
+                    connect_error(format!("{socket_string}: poll connect: {error}"))
+                })?;
+                if polled == 0 {
+                    continue;
+                }
+                let mut so_error: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        owned.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut so_error as *mut libc::c_int as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                if rc != 0 {
+                    return Err(connect_error(format!(
+                        "{socket_string}: getsockopt SO_ERROR: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+                if so_error == 0 {
+                    return Ok(UnixStream::from(owned));
+                }
+                if so_error == libc::EINPROGRESS || so_error == libc::EAGAIN {
+                    continue;
+                }
+                return Err(connect_error(format!(
+                    "{socket_string}: connect failed: {}",
+                    io::Error::from_raw_os_error(so_error)
+                )));
+            },
+            Some(libc::EAGAIN) => {
+                // AF_UNIX connect queue full: there is no pending connect
+                // state, so retry with a bounded sleep until the deadline.
+                let sleep = remaining.min(Duration::from_millis(2));
+                if sleep.is_zero() {
+                    return Err(connect_error(format!(
+                        "{socket_string}: timed out connecting before deadline"
+                    )));
+                }
+                std::thread::sleep(sleep);
+                continue;
+            }
+            _ => {
+                return Err(connect_error(format!("{socket_string}: {error}")));
+            }
+        }
+    }
+}
+
 fn unix_http_bounded(
     socket: &Path,
     method: &str,
@@ -939,10 +1072,8 @@ fn unix_http_bounded(
 ) -> Result<BoundedHttpReply, HttpFailure> {
     let deadline = Instant::now() + timeout;
     let socket_string = socket.display().to_string();
-    let mut stream = UnixStream::connect(socket).map_err(|error| HttpFailure {
-        stage: HttpStage::Connect,
-        detail: format!("{socket_string}: {error}"),
-    })?;
+    let stream = connect_unix_nonblocking(socket, deadline, &socket_string)?;
+    let mut stream = stream;
     stream.set_nonblocking(true).map_err(|error| HttpFailure {
         stage: HttpStage::Send,
         detail: format!("{socket_string}: set_nonblocking: {error}"),
@@ -2166,6 +2297,40 @@ impl PrefaultPlanOutcome {
             Some(SwapProofKind::CleanGlobal | SwapProofKind::CleanGuest)
         )
     }
+
+    /// Enforce the recognized proof-outcome rules for a prefault-plan
+    /// result:
+    /// - a missing/malformed proof marker (`proof == None`) is always
+    ///   rejected;
+    /// - `CleanGlobal`/`CleanGuest` is a proven-safe abstention and must
+    ///   yield an empty plan;
+    /// - `InUse` requires a non-empty armed-and-faulted plan (an empty plan
+    ///   is not a proven abstention).
+    pub fn validate_proof_rules(&self) -> Result<(), CaptureError> {
+        self.plan.validate()?;
+        match (self.proof, self.plan.ranges.is_empty()) {
+            (None, _) => Err(CaptureError::PrefaultUnsafe {
+                detail: "prefault-plan produced no recognized proof marker (missing or malformed proof channel); refusing an unproven plan"
+                    .into(),
+            }),
+            (
+                Some(SwapProofKind::CleanGlobal | SwapProofKind::CleanGuest),
+                true,
+            ) => Ok(()),
+            (
+                Some(SwapProofKind::CleanGlobal | SwapProofKind::CleanGuest),
+                false,
+            ) => Err(CaptureError::PrefaultUnsafe {
+                detail: "prefault-plan reported a swap-clean proof with a non-empty ranges plan"
+                    .into(),
+            }),
+            (Some(SwapProofKind::InUse), false) => Ok(()),
+            (Some(SwapProofKind::InUse), true) => Err(CaptureError::PrefaultUnsafe {
+                detail: "prefault-plan returned an empty plan with proof=swap-in-use; an empty plan requires a recognized swap-clean proof"
+                    .into(),
+            }),
+        }
+    }
 }
 
 /// Outcome of applying a pre-fault plan to the FC API.
@@ -2192,92 +2357,51 @@ fn collect_child_output(
     let mut tail = BoundedTail::new(MAX_CAPTURE_STDERR_BYTES);
     let mut stdout_eof = false;
     let mut stderr_eof = false;
-    let mut buf = [0u8; 8192];
     loop {
         if !stdout_eof {
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) => {
-                        stdout_eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        out_total = out_total.saturating_add(n);
-                        if out_total > stdout_limit {
-                            return Err(CaptureError::OutputOverflow {
-                                stream: format!("{phase} stdout"),
-                                limit: stdout_limit,
-                                detail: "child stdout exceeded bounded limit".into(),
-                            });
-                        }
-                        out.extend_from_slice(&buf[..n]);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        return Err(CaptureError::Io {
-                            path: format!("{phase} stdout"),
-                            action: "read".into(),
-                            reason: error.to_string(),
-                        })
-                    }
-                }
-            }
+            stdout_eof = drain_stdout_available(
+                stdout,
+                &mut out,
+                &mut out_total,
+                stdout_limit,
+                &format!("{phase} stdout"),
+                Some(deadline),
+            )?;
         }
         if !stderr_eof {
-            loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) => {
-                        stderr_eof = true;
-                        break;
-                    }
-                    Ok(n) => tail.push(&buf[..n]),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        return Err(CaptureError::Io {
-                            path: format!("{phase} stderr"),
-                            action: "read".into(),
-                            reason: error.to_string(),
-                        })
-                    }
-                }
-            }
+            stderr_eof = drain_stderr_available(stderr, &mut tail, Some(deadline))?;
         }
         if let Some(exit) = supervisor.reap(handle).map_err(CaptureError::from)? {
-            if !stdout_eof {
-                loop {
-                    match stdout.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            out_total = out_total.saturating_add(n);
-                            if out_total > stdout_limit {
-                                return Err(CaptureError::OutputOverflow {
-                                    stream: format!("{phase} stdout"),
-                                    limit: stdout_limit,
-                                    detail: "child stdout exceeded bounded limit".into(),
-                                });
-                            }
-                            out.extend_from_slice(&buf[..n]);
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
+            let drain_deadline = Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS);
+            loop {
+                if !stdout_eof {
+                    stdout_eof = drain_stdout_available(
+                        stdout,
+                        &mut out,
+                        &mut out_total,
+                        stdout_limit,
+                        &format!("{phase} stdout"),
+                        Some(drain_deadline),
+                    )?;
                 }
-            }
-            if !stderr_eof {
-                loop {
-                    match stderr.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => tail.push(&buf[..n]),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
+                if !stderr_eof {
+                    stderr_eof = drain_stderr_available(stderr, &mut tail, Some(drain_deadline))?;
                 }
+                if stdout_eof && stderr_eof {
+                    return Ok((exit, out, tail));
+                }
+                let Some(remaining) = remaining_until(drain_deadline) else {
+                    return Err(CaptureError::Timeout {
+                        phase: phase.to_string(),
+                        timeout_ms: OUTPUT_DRAIN_GRACE_MS,
+                        detail: format!(
+                            "post-exit output drain did not reach EOF: {}",
+                            tail.lossy_string()
+                        ),
+                    });
+                };
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
             }
-            return Ok((exit, out, tail));
         }
         let Some(remaining) = remaining_until(deadline) else {
             return Err(CaptureError::Timeout {
@@ -2371,6 +2495,26 @@ fn spawn_and_take_pipes(
 
 fn kill_and_reap(supervisor: &mut ProcessSupervisor, handle: ProcessHandle, kill_grace_ms: u64) {
     let _ = supervisor.kill(handle, kill_grace_ms.max(1));
+}
+
+/// Strict parser for the prefault-plan stderr proof marker. The first line
+/// carrying a `proof=` token decides; the token grammar is exact
+/// (`proof=swap-in-use`, or `proof=swap-clean` immediately followed by
+/// `scope=global|guest`). Missing, scope-less, unknown or malformed markers
+/// return `None` (never a guessed outcome).
+fn parse_prefault_proof_marker(stderr: &str) -> Option<SwapProofKind> {
+    let line = stderr.lines().find(|line| line.contains("proof="))?;
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let index = tokens.iter().position(|token| token.contains("proof="))?;
+    match tokens[index] {
+        "proof=swap-in-use" => Some(SwapProofKind::InUse),
+        "proof=swap-clean" => match tokens.get(index + 1).copied() {
+            Some("scope=global") => Some(SwapProofKind::CleanGlobal),
+            Some("scope=guest") => Some(SwapProofKind::CleanGuest),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Run the parented-Diff pre-fault census (`memsnap prefault-plan`) with the
@@ -2490,13 +2634,15 @@ pub fn run_prefault_plan(request: &PrefaultRequest) -> Result<PrefaultPlanOutcom
     plan.validate()
         .map_err(|error| map_prefault(error.to_string()))?;
     let stderr_text = stderr_tail.lossy_string();
-    let proof = parse_proof_marker(&stderr_text).map(SwapProofKind::from);
-    Ok(PrefaultPlanOutcome {
+    let proof = parse_prefault_proof_marker(&stderr_text);
+    let outcome = PrefaultPlanOutcome {
         plan,
         proof,
         stderr_tail: stderr_text,
         elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-    })
+    };
+    outcome.validate_proof_rules()?;
+    Ok(outcome)
 }
 
 fn error_stderr_hint(error: &CaptureError) -> String {
@@ -2518,23 +2664,11 @@ fn error_stderr_hint(error: &CaptureError) -> String {
     }
 }
 
-/// Apply a non-empty pre-fault plan through `PUT /vm/pre-fault-memory` on
-/// the FC API socket. The FC endpoint answers with an empty 204; any body or
-/// non-204 status fails closed as `PrefaultUnsafe`. An empty plan performs no
-/// request.
-pub fn apply_prefault_plan(
+fn apply_prefault_plan_nonempty(
     fc_api_socket: &Path,
     plan: &PrefaultPlanV1,
     timeout_ms: u64,
 ) -> Result<PrefaultApplyOutcome, CaptureError> {
-    plan.validate()?;
-    if plan.ranges.is_empty() {
-        return Ok(PrefaultApplyOutcome {
-            applied: false,
-            ranges: 0,
-            bytes: 0,
-        });
-    }
     let bytes: u64 = plan.ranges.iter().map(|range| range.size).sum();
     let body = serde_json::to_vec(plan).map_err(|error| CaptureError::PrefaultUnsafe {
         detail: format!("serialize prefault plan: {error}"),
@@ -2564,6 +2698,47 @@ pub fn apply_prefault_plan(
         ranges: plan.ranges.len(),
         bytes,
     })
+}
+
+/// Apply a non-empty pre-fault plan through `PUT /vm/pre-fault-memory` on
+/// the FC API socket. The FC endpoint answers with an empty 204; any body or
+/// non-204 status fails closed as `PrefaultUnsafe`. An empty plan carries no
+/// proof and is rejected here; use [`apply_prefault_outcome`] with the
+/// validated [`PrefaultPlanOutcome`] so a recognized swap-clean proof can
+/// authorize the no-request abstention.
+pub fn apply_prefault_plan(
+    fc_api_socket: &Path,
+    plan: &PrefaultPlanV1,
+    timeout_ms: u64,
+) -> Result<PrefaultApplyOutcome, CaptureError> {
+    plan.validate()?;
+    if plan.ranges.is_empty() {
+        return Err(CaptureError::PrefaultUnsafe {
+            detail: "empty prefault plan requires a recognized swap-clean proof; use apply_prefault_outcome"
+                .into(),
+        });
+    }
+    apply_prefault_plan_nonempty(fc_api_socket, plan, timeout_ms)
+}
+
+/// Apply a validated prefault-plan outcome, enforcing the recognized proof
+/// outcome rules: a clean proof with an empty plan is a no-request abstention;
+/// an `InUse` result must carry a non-empty plan and is applied; missing or
+/// malformed proof markers and mismatched plan/proof pairs fail closed.
+pub fn apply_prefault_outcome(
+    fc_api_socket: &Path,
+    outcome: &PrefaultPlanOutcome,
+    timeout_ms: u64,
+) -> Result<PrefaultApplyOutcome, CaptureError> {
+    outcome.validate_proof_rules()?;
+    if outcome.plan.ranges.is_empty() {
+        return Ok(PrefaultApplyOutcome {
+            applied: false,
+            ranges: 0,
+            bytes: 0,
+        });
+    }
+    apply_prefault_plan_nonempty(fc_api_socket, &outcome.plan, timeout_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -3099,12 +3274,23 @@ fn drain_stdout_available(
     total: &mut usize,
     max_total: usize,
     stream: &str,
+    deadline: Option<Instant>,
 ) -> Result<bool, CaptureError> {
     let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
     loop {
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+        if drained >= MAX_DRAIN_BYTES_PER_PASS {
+            return Ok(false);
+        }
         match stdout.read(&mut buf) {
             Ok(0) => return Ok(true),
             Ok(n) => {
+                drained += n;
                 *total = total.saturating_add(n);
                 if *total > max_total {
                     return Err(CaptureError::OutputOverflow {
@@ -3131,12 +3317,25 @@ fn drain_stdout_available(
 fn drain_stderr_available(
     stderr: &mut ChildStderr,
     tail: &mut BoundedTail,
+    deadline: Option<Instant>,
 ) -> Result<bool, CaptureError> {
     let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
     loop {
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+        if drained >= MAX_DRAIN_BYTES_PER_PASS {
+            return Ok(false);
+        }
         match stderr.read(&mut buf) {
             Ok(0) => return Ok(true),
-            Ok(n) => tail.push(&buf[..n]),
+            Ok(n) => {
+                drained += n;
+                tail.push(&buf[..n]);
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
@@ -3237,6 +3436,7 @@ fn wait_for_protocol_hash_line(
                 stdout_total,
                 MAX_CAPTURE_STDOUT_BYTES,
                 &format!("{phase} stdout"),
+                Some(deadline),
             ) {
                 Ok(eof) => stdout_eof = eof,
                 Err(CaptureError::OutputOverflow {
@@ -3278,7 +3478,7 @@ fn wait_for_protocol_hash_line(
             }
         }
         if !stderr_eof {
-            match drain_stderr_available(stderr, stderr_tail) {
+            match drain_stderr_available(stderr, stderr_tail, Some(deadline)) {
                 Ok(eof) => stderr_eof = eof,
                 Err(other) => {
                     return Err(WaitFailure::Io {
@@ -3288,14 +3488,17 @@ fn wait_for_protocol_hash_line(
             }
         }
         if let Some(exit) = supervisor.reap(handle).map_err(WaitFailure::Process)? {
+            let drain_deadline =
+                Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS.min(100));
             let _ = drain_stdout_available(
                 stdout,
                 pending,
                 stdout_total,
                 MAX_CAPTURE_STDOUT_BYTES,
                 &format!("{phase} stdout"),
+                Some(drain_deadline),
             );
-            let _ = drain_stderr_available(stderr, stderr_tail);
+            let _ = drain_stderr_available(stderr, stderr_tail, Some(drain_deadline));
             if let Ok(Some(line)) = extract_protocol_line(pending, MAX_CAPTURE_LINE_BYTES, phase) {
                 match parse_protocol_hash_line(&line, keyword, phase) {
                     Ok(hash) => return Ok(hash),
@@ -3614,16 +3817,43 @@ impl DeferredLiveCapture {
         Ok(())
     }
 
-    fn drain_available(&mut self) -> Result<(), CaptureError> {
+    fn drain_available(&mut self, deadline: Option<Instant>) -> Result<(), CaptureError> {
         let _ = drain_stdout_available(
             &mut self.stdout,
             &mut self.stdout_pending,
             &mut self.stdout_total,
             MAX_CAPTURE_STDOUT_BYTES,
             "capture stdout",
+            deadline,
         )?;
-        let _ = drain_stderr_available(&mut self.stderr, &mut self.stderr_tail)?;
+        let _ = drain_stderr_available(&mut self.stderr, &mut self.stderr_tail, deadline)?;
         Ok(())
+    }
+
+    fn drain_to_eof(&mut self, deadline: Instant, phase: &str) -> Result<(), CaptureError> {
+        loop {
+            let stdout_eof = drain_stdout_available(
+                &mut self.stdout,
+                &mut self.stdout_pending,
+                &mut self.stdout_total,
+                MAX_CAPTURE_STDOUT_BYTES,
+                "capture stdout",
+                Some(deadline),
+            )?;
+            let stderr_eof =
+                drain_stderr_available(&mut self.stderr, &mut self.stderr_tail, Some(deadline))?;
+            if stdout_eof && stderr_eof {
+                return Ok(());
+            }
+            let Some(remaining) = remaining_until(deadline) else {
+                return Err(CaptureError::PostFetchUncertain {
+                    phase: phase.to_string(),
+                    detail: "capture child output pipes did not reach EOF within the bounded drain deadline"
+                        .into(),
+                });
+            };
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
     }
 
     fn stdout_contains_landed(&self) -> bool {
@@ -3637,7 +3867,8 @@ impl DeferredLiveCapture {
             .supervisor
             .kill(self.handle, self.timeouts.kill_grace_ms.max(1))
             .map_err(CaptureError::from)?;
-        let _ = self.drain_available();
+        let drain_deadline = Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS.min(100));
+        let _ = self.drain_available(Some(drain_deadline));
         self.stdin.take();
         Ok(Some(outcome.exit))
     }
@@ -3698,7 +3929,9 @@ impl DeferredLiveCapture {
             .reap(self.handle)
             .map_err(CaptureError::from)?
         {
-            let _ = self.drain_available();
+            let drain_deadline =
+                Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS.min(100));
+            let _ = self.drain_available(Some(drain_deadline));
             self.stdin.take();
             self.state = CaptureState::Failed;
             self.write_stderr_log();
@@ -3836,7 +4069,13 @@ impl DeferredLiveCapture {
                 return Err(CaptureError::Process { error });
             }
         };
-        let _ = self.drain_available();
+        let drain_deadline = Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS);
+        if let Err(error) = self.drain_to_eof(drain_deadline, "land") {
+            self.stdin.take();
+            self.state = CaptureState::Uncertain;
+            self.write_stderr_log();
+            return Err(error);
+        }
         self.stdin.take();
         if !self
             .stdout_pending
@@ -3900,8 +4139,10 @@ impl DeferredLiveCapture {
     /// explicit `abort` line without closing stdin (so a legacy binary that
     /// treats EOF as land can never land on abort), waits up to the abort
     /// timeout, then SIGKILLs the process group while stdin is still open and
-    /// reaps it. Never mutates the store; fails closed if a `landed` line
-    /// unexpectedly appears.
+    /// reaps it. Never mutates the store; fails closed if a child dies
+    /// unexpectedly, exits nonzero (outside a known forced-kill cleanup), its
+    /// output drain errors/overflows, or any unexpected stdout (including a
+    /// `landed` line) appears.
     pub fn abort_before_land(
         &mut self,
         timeout_ms: Option<u64>,
@@ -3938,77 +4179,135 @@ impl DeferredLiveCapture {
         }
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(self.timeouts.abort_ms).max(1));
         let deadline = Instant::now() + timeout;
+
+        // Dead-before-abort: the child exited without an abort request. This
+        // is a lost capture, never a clean discard.
         if let Some(exit) = self
             .supervisor
             .reap(self.handle)
             .map_err(CaptureError::from)?
         {
-            let _ = self.drain_available();
+            let drain_deadline = Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS);
+            let drain_result = self.drain_to_eof(drain_deadline, "abort");
             self.stdin.take();
-            if self.stdout_contains_landed() {
-                self.state = CaptureState::Uncertain;
-                self.write_stderr_log();
-                return Err(CaptureError::PostFetchUncertain {
-                    phase: "abort".into(),
-                    detail: "capture child printed a landed line without a land request".into(),
-                });
-            }
-            self.state = CaptureState::Discarded;
+            let drain_detail = match &drain_result {
+                Ok(()) => "output drained to EOF".to_string(),
+                Err(error) => format!("output drain failed: {error}"),
+            };
+            self.state = CaptureState::Failed;
             self.write_stderr_log();
-            return Ok(AbortOutcome {
-                operation_id: self.meta.operation_id.clone(),
-                manifest: self.meta.manifest,
-                already_exited: true,
-                already_discarded: false,
-                forced_kill: false,
-                exit: Some(exit),
-                store_mutated: false,
+            return Err(CaptureError::ChildLost {
+                phase: "abort-before-request".into(),
+                detail: format!(
+                    "capture child exited with status {} before abort was requested ({drain_detail})",
+                    exit.status_code()
+                ),
+                stderr_tail: self.stderr_tail.lossy_string(),
             });
         }
+
         let send_result = match self.stdin.as_mut() {
             Some(stdin) => send_child_line(stdin, "abort\n", timeout, "abort-send"),
             None => Err(state_error("capture child stdin is not available")),
         };
+        if let Err(error) = send_result {
+            // The abort trigger was not delivered; fail closed and clean up.
+            let reaped = self
+                .supervisor
+                .reap(self.handle)
+                .map_err(CaptureError::from)?;
+            let exit = match reaped {
+                Some(found) => Some(found),
+                None => self.force_cleanup_child()?,
+            };
+            let drain_deadline = Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS);
+            let drain_result = self.drain_to_eof(drain_deadline, "abort");
+            self.stdin.take();
+            self.state = CaptureState::Uncertain;
+            self.write_stderr_log();
+            return Err(CaptureError::PostFetchUncertain {
+                phase: "abort-send".into(),
+                detail: format!(
+                    "could not deliver abort trigger: {error}; child exit {exit:?}; drain {}",
+                    match &drain_result {
+                        Ok(()) => "reached EOF".to_string(),
+                        Err(drain_error) => format!("failed: {drain_error}"),
+                    }
+                ),
+            });
+        }
+
         let mut forced_kill = false;
-        let exit: Option<ExitInfo> = if send_result.is_err() {
-            match self
+        let exit = loop {
+            if let Err(error) = self.drain_available(Some(deadline)) {
+                let _ = self.force_cleanup_child();
+                self.stdin.take();
+                self.state = CaptureState::Uncertain;
+                self.write_stderr_log();
+                return Err(CaptureError::PostFetchUncertain {
+                    phase: "abort".into(),
+                    detail: format!("capture output drain failed during pre-land abort: {error}"),
+                });
+            }
+            if let Some(found) = self
                 .supervisor
                 .reap(self.handle)
                 .map_err(CaptureError::from)?
             {
-                Some(found) => Some(found),
-                None => {
-                    forced_kill = true;
-                    self.force_cleanup_child()?
-                }
+                break found;
             }
-        } else {
-            loop {
-                let _ = self.drain_available();
-                if let Some(found) = self
-                    .supervisor
-                    .reap(self.handle)
-                    .map_err(CaptureError::from)?
-                {
-                    break Some(found);
-                }
-                let Some(remaining) = remaining_until(deadline) else {
-                    forced_kill = true;
-                    break self.force_cleanup_child()?;
+            let Some(remaining) = remaining_until(deadline) else {
+                forced_kill = true;
+                break match self.force_cleanup_child()? {
+                    Some(found) => found,
+                    None => {
+                        self.state = CaptureState::Uncertain;
+                        self.write_stderr_log();
+                        return Err(CaptureError::PostFetchUncertain {
+                            phase: "abort".into(),
+                            detail: "forced pre-land abort cleanup did not report a child exit"
+                                .into(),
+                        });
+                    }
                 };
-                let slice =
-                    remaining.min(Duration::from_millis(self.timeouts.poll_interval_ms.max(1)));
-                std::thread::sleep(slice);
-            }
+            };
+            let slice = remaining.min(Duration::from_millis(self.timeouts.poll_interval_ms.max(1)));
+            std::thread::sleep(slice);
         };
+        // Close stdin only after the child is dead/reaped so an EOF-lands
+        // child cannot land while still running.
         self.stdin.take();
-        let _ = self.drain_available();
-        if self.stdout_contains_landed() {
+        let drain_deadline = Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS);
+        if let Err(error) = self.drain_to_eof(drain_deadline, "abort") {
             self.state = CaptureState::Uncertain;
             self.write_stderr_log();
             return Err(CaptureError::PostFetchUncertain {
                 phase: "abort".into(),
-                detail: "capture child emitted a landed line during pre-land abort".into(),
+                detail: format!("pre-land abort output drain failed: {error}"),
+            });
+        }
+        if !self.stdout_pending.is_empty() || self.stdout_contains_landed() {
+            self.state = CaptureState::Uncertain;
+            self.write_stderr_log();
+            return Err(CaptureError::PostFetchUncertain {
+                phase: "abort".into(),
+                detail: format!(
+                    "capture child emitted unexpected stdout during pre-land abort: {:?}",
+                    String::from_utf8_lossy(&self.stdout_pending)
+                ),
+            });
+        }
+        if !forced_kill && !exit.success() {
+            self.state = CaptureState::Failed;
+            self.write_stderr_log();
+            return Err(CaptureError::ChildLost {
+                phase: "abort".into(),
+                detail: format!(
+                    "capture child exited with status {} during pre-land abort: {}",
+                    exit.status_code(),
+                    self.stderr_tail.lossy_string()
+                ),
+                stderr_tail: self.stderr_tail.lossy_string(),
             });
         }
         self.state = CaptureState::Discarded;
@@ -4019,7 +4318,7 @@ impl DeferredLiveCapture {
             already_exited: false,
             already_discarded: false,
             forced_kill,
-            exit,
+            exit: Some(exit),
             store_mutated: false,
         })
     }
@@ -4030,7 +4329,7 @@ impl DeferredLiveCapture {
             Err(error) => {
                 let _ = self.force_cleanup_child();
                 if self.state == CaptureState::Captured {
-                    self.state = CaptureState::Discarded;
+                    self.state = CaptureState::Failed;
                 }
                 Some(error.to_string())
             }
@@ -4047,18 +4346,33 @@ impl Drop for DeferredLiveCapture {
             }
             let deadline =
                 Instant::now() + Duration::from_millis(self.timeouts.abort_ms.clamp(1, 500));
+            let mut exit: Option<ExitInfo> = None;
+            let mut forced_kill = false;
+            let mut drain_failed = false;
             loop {
-                let _ = self.drain_available();
+                if self.drain_available(Some(deadline)).is_err() {
+                    drain_failed = true;
+                }
+                if drain_failed {
+                    let _ = self.force_cleanup_child();
+                    forced_kill = true;
+                    break;
+                }
                 match self.supervisor.reap(self.handle) {
-                    Ok(Some(_)) => break,
+                    Ok(Some(found)) => {
+                        exit = Some(found);
+                        break;
+                    }
                     Ok(None) => {
                         if remaining_until(deadline).is_none() {
-                            let _ = self.force_cleanup_child();
+                            forced_kill = true;
+                            exit = self.force_cleanup_child().ok().flatten();
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     Err(_) => {
+                        drain_failed = true;
                         let _ = self.force_cleanup_child();
                         break;
                     }
@@ -4066,7 +4380,14 @@ impl Drop for DeferredLiveCapture {
             }
             self.stdin.take();
             if self.state == CaptureState::Captured {
-                self.state = CaptureState::Discarded;
+                if drain_failed || !self.stdout_pending.is_empty() || self.stdout_contains_landed()
+                {
+                    self.state = CaptureState::Uncertain;
+                } else if forced_kill || exit.is_some_and(|exit| exit.success()) {
+                    self.state = CaptureState::Discarded;
+                } else {
+                    self.state = CaptureState::Failed;
+                }
             }
         } else if !matches!(self.state, CaptureState::Landed | CaptureState::Discarded) {
             let _ = self.force_cleanup_child();
@@ -4211,7 +4532,8 @@ fn spawn_deferred_live(
         .elapsed()
         .as_micros()
         .min(u64::MAX as u128) as u64;
-    let _ = drain_stderr_available(&mut stderr, &mut tail);
+    let drain_deadline = Instant::now() + Duration::from_millis(OUTPUT_DRAIN_GRACE_MS.min(100));
+    let _ = drain_stderr_available(&mut stderr, &mut tail, Some(drain_deadline));
     if let Some(exit) = supervisor.reap(handle).map_err(CaptureError::from)? {
         let _ = drain_stdout_available(
             &mut stdout,
@@ -4219,6 +4541,7 @@ fn spawn_deferred_live(
             &mut total,
             MAX_CAPTURE_STDOUT_BYTES,
             "capture stdout",
+            Some(drain_deadline),
         );
         kill_and_reap(&mut supervisor, handle, start.timeouts.kill_grace_ms);
         if let Some(log) = &start.stderr_log {

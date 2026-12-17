@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use agentvfs::sandbox_runtime::sandbox_runtime_fc::FirecrackerBackend;
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{
     default_worker_count, one_shot_line, MockBackend, RuntimeServer, RuntimeServerConfig,
     RuntimeService, RuntimeServiceConfig, SandboxBackend, MAX_SERVER_WORKERS,
@@ -27,7 +28,7 @@ extern "C" fn handle_stop_signal(_signal: libc::c_int) {
 
 fn usage() -> String {
     [
-        "usage: agentvfs-sandbox serve --socket PATH --state-dir DIR [--workers N] [--backend mock]",
+        "usage: agentvfs-sandbox serve --socket PATH --state-dir DIR [--workers N] [--backend mock|fc]",
         "       agentvfs-sandbox --socket PATH raw <JSON_LINE>",
         "       agentvfs-sandbox --socket PATH create --sandbox-id ID --generation N --config FILE [--op-id ID]",
         "       agentvfs-sandbox --socket PATH <status|start|checkpoint|stop|kill|recover> --sandbox-id ID --generation N [--op-id ID]",
@@ -133,7 +134,8 @@ fn serve_main(args: &[String]) -> ExitCode {
     let backend_name = flags.get("--backend").map(String::as_str).unwrap_or("mock");
     let backend: Arc<dyn SandboxBackend> = match backend_name {
         "mock" => Arc::new(MockBackend::new()),
-        other => return usage_error(&format!("unknown backend '{other}' (available: mock)")),
+        "fc" | "firecracker" => Arc::new(FirecrackerBackend::new()),
+        other => return usage_error(&format!("unknown backend '{other}' (available: mock, fc)")),
     };
     let service = match RuntimeService::open(RuntimeServiceConfig { state_dir, backend }) {
         Ok(service) => Arc::new(service),

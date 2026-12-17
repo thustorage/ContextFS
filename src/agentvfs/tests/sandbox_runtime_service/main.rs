@@ -4,6 +4,7 @@ mod config;
 mod constraints;
 mod health;
 mod lifecycle;
+mod persistence_windows;
 mod restart;
 mod server;
 mod state_bound;

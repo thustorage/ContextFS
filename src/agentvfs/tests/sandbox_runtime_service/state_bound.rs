@@ -1,4 +1,6 @@
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -8,6 +10,7 @@ use agentvfs::sandbox_runtime::{
     CheckpointRef, OperationBody, ResumeMode, RuntimeError, SandboxState,
 };
 use agentvfs::sandbox_runtime_process::{ProcessStateRecord, ProcessStateStore};
+use serde_json::json;
 
 use crate::common::{
     block_state_writes, create_request, dir_non_hidden_bytes, expect_checkpoint, expect_error,
@@ -22,6 +25,35 @@ fn open_service(dir: &TestDir, backend: Arc<TestBackend>) -> RuntimeService {
         backend,
     })
     .expect("open runtime service")
+}
+
+struct DirPermGuard {
+    path: PathBuf,
+    original: u32,
+}
+
+impl DirPermGuard {
+    fn chmod(path: &Path, mode: u32) -> Self {
+        let original = fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod dir");
+        Self {
+            path: path.to_path_buf(),
+            original,
+        }
+    }
+}
+
+impl Drop for DirPermGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.original));
+    }
+}
+
+fn operation_file_path(slot_dir: &Path, op_id: &str) -> PathBuf {
+    let digest = blake3::hash(op_id.as_bytes()).to_hex();
+    slot_dir
+        .join("ops")
+        .join(format!("op-{}.json", digest.as_str()))
 }
 
 const CAP_CROSSING_CHECKPOINTS: u64 = 1350;
@@ -306,6 +338,197 @@ fn stop_cleans_backend_when_state_write_fails() {
     ))));
     assert_eq!(stopped.state, SandboxState::Stopped);
     assert_eq!(backend.call_count(CallKind::Stop), 2);
+}
+
+#[test]
+fn post_rename_permission_fault_removes_new_operation_record_and_blocks_replay() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("permnew");
+    let config = fs_only_config(&dir);
+    let backend = Arc::new(TestBackend::new());
+    let service = open_service(&dir, backend.clone());
+    let sb = handle("sb-perm", 1);
+    expect_ok(service.handle_request(create_request("perm-create", &sb, &config)));
+    expect_ok(service.handle_request(request("perm-start", &sb, OperationBody::Start)));
+    let state_file = find_single_process_state_file(&dir.join("state"));
+    let slot_dir = state_file.parent().unwrap().to_path_buf();
+    let ops_dir = slot_dir.join("ops");
+    assert_eq!(ops_files_for_state_file(&state_file).len(), 2);
+
+    // 0300 permits tmp-file creation and rename but denies opening the
+    // directory for the post-rename fsync.
+    let guard = DirPermGuard::chmod(&ops_dir, 0o300);
+    let error = expect_error(service.handle_request(request(
+        "perm-absent",
+        &sb,
+        OperationBody::Checkpoint,
+    )));
+    drop(guard);
+    assert!(
+        matches!(error, RuntimeError::InvalidRequest { ref reason } if reason.contains("Permission denied") || reason.contains("permission") || reason.contains("I/O")),
+        "expected diagnostic persistence error, got {error:?}"
+    );
+    assert_eq!(backend.call_count(CallKind::Checkpoint), 1);
+    assert_eq!(
+        ops_files_for_state_file(&state_file).len(),
+        2,
+        "post-rename fault must remove the new operation record"
+    );
+    assert!(!operation_file_path(&slot_dir, "perm-absent").exists());
+
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "perm-status-1",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.last_published.is_none());
+
+    // The failed op_id must not replay a success after permissions return;
+    // retrying executes the real backend operation again.
+    let retried = expect_checkpoint(expect_ok(service.handle_request(request(
+        "perm-absent",
+        &sb,
+        OperationBody::Checkpoint,
+    ))));
+    assert_eq!(
+        backend.call_count(CallKind::Checkpoint),
+        2,
+        "failed op_id must not be replayed as successful"
+    );
+    assert_eq!(
+        retried.commit,
+        Some(mock_checkpoint_commit("sb-perm", 1, 2))
+    );
+    assert_eq!(ops_files_for_state_file(&state_file).len(), 3);
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "perm-status-2",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(
+        status.last_published.unwrap().commit,
+        retried.commit.unwrap()
+    );
+}
+
+#[test]
+fn post_rename_permission_fault_restores_previous_operation_record() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("permold");
+    let config = fs_only_config(&dir);
+    let backend = Arc::new(TestBackend::new());
+    let service = open_service(&dir, backend.clone());
+    let sb = handle("sb-perm-old", 1);
+    expect_ok(service.handle_request(create_request("po-create", &sb, &config)));
+    expect_ok(service.handle_request(request("po-start", &sb, OperationBody::Start)));
+    let state_file = find_single_process_state_file(&dir.join("state"));
+    let slot_dir = state_file.parent().unwrap().to_path_buf();
+    let ops_dir = slot_dir.join("ops");
+    let op_id = "perm-old";
+    let op_path = operation_file_path(&slot_dir, op_id);
+    let previous_bytes = b"{\"format\":1,\"op_id\":\"perm-old\",\"records\":[]}\n".to_vec();
+    fs::write(&op_path, &previous_bytes).expect("seed previous operation record");
+    fs::set_permissions(&op_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(ops_files_for_state_file(&state_file).len(), 3);
+
+    let guard = DirPermGuard::chmod(&ops_dir, 0o300);
+    let error =
+        expect_error(service.handle_request(request(op_id, &sb, OperationBody::Checkpoint)));
+    drop(guard);
+    assert!(matches!(error, RuntimeError::InvalidRequest { .. }));
+    assert_eq!(backend.call_count(CallKind::Checkpoint), 1);
+    let restored = fs::read(&op_path).expect("previous operation record restored");
+    assert_eq!(
+        restored, previous_bytes,
+        "post-rename fault must restore the prior operation file verbatim"
+    );
+    assert_eq!(ops_files_for_state_file(&state_file).len(), 3);
+
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "po-status",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.last_published.is_none());
+
+    // Because the restored record is empty, retrying performs the real
+    // checkpoint instead of replaying a fabricated success.
+    let retried = expect_checkpoint(expect_ok(service.handle_request(request(
+        op_id,
+        &sb,
+        OperationBody::Checkpoint,
+    ))));
+    assert_eq!(backend.call_count(CallKind::Checkpoint), 2);
+    assert_eq!(
+        retried.commit,
+        Some(mock_checkpoint_commit("sb-perm-old", 1, 2))
+    );
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&op_path).unwrap()).unwrap();
+    assert_eq!(written["op_id"], json!(op_id));
+    assert_eq!(written["records"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn post_rename_state_permission_fault_keeps_state_and_operation_record_consistent() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("permstate");
+    let config = fs_only_config(&dir);
+    let backend = Arc::new(TestBackend::new());
+    let service = open_service(&dir, backend.clone());
+    let sb = handle("sb-perm-state", 1);
+    expect_ok(service.handle_request(create_request("ps-create", &sb, &config)));
+    expect_ok(service.handle_request(request("ps-start", &sb, OperationBody::Start)));
+    let state_file = find_single_process_state_file(&dir.join("state"));
+    let slot_dir = state_file.parent().unwrap().to_path_buf();
+    assert_eq!(ops_files_for_state_file(&state_file).len(), 2);
+
+    // 0300 on the slot dir lets the op record and state tmp/rename succeed
+    // but denies the state writer's post-rename directory open/fsync.
+    let guard = DirPermGuard::chmod(&slot_dir, 0o300);
+    let error = expect_error(service.handle_request(request(
+        "ps-checkpoint",
+        &sb,
+        OperationBody::Checkpoint,
+    )));
+    drop(guard);
+    assert!(
+        matches!(error, RuntimeError::InvalidRequest { ref reason } if reason.contains("Permission denied") || reason.contains("permission") || reason.contains("I/O")),
+        "expected diagnostic persistence error, got {error:?}"
+    );
+    assert_eq!(backend.call_count(CallKind::Checkpoint), 1);
+    assert_eq!(
+        ops_files_for_state_file(&state_file).len(),
+        2,
+        "operation record rolled back when state commit fails"
+    );
+    let restored: ProcessStateRecord = ProcessStateStore::new(state_file.clone())
+        .read()
+        .expect("state readable")
+        .expect("state present");
+    let cache = restored.cache.expect("cache present");
+    assert_eq!(cache["state"], json!("running"));
+    assert!(cache["last_published"].is_null());
+
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "ps-status",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.last_published.is_none());
+    let retried = expect_checkpoint(expect_ok(service.handle_request(request(
+        "ps-checkpoint",
+        &sb,
+        OperationBody::Checkpoint,
+    ))));
+    assert_eq!(backend.call_count(CallKind::Checkpoint), 2);
+    assert_eq!(
+        retried.commit,
+        Some(mock_checkpoint_commit("sb-perm-state", 1, 2))
+    );
+    assert_eq!(ops_files_for_state_file(&state_file).len(), 3);
 }
 
 #[test]

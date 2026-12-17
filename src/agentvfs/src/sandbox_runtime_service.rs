@@ -471,7 +471,15 @@ fn persist_slot(slot: &SandboxSlot, inner: &SandboxInner) -> Result<(), ProcessE
         record.push_process(process.clone());
     }
     let record = record.with_cache(cache);
-    slot.store.write(&record)
+    let state_file = slot.store.path().to_path_buf();
+    let backup = capture_file_backup(&state_file)?;
+    match slot.store.write(&record) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            restore_file_backup(&backup);
+            Err(error)
+        }
+    }
 }
 
 fn operation_record_path(slot: &SandboxSlot, op_id: &OperationId) -> PathBuf {
@@ -481,7 +489,7 @@ fn operation_record_path(slot: &SandboxSlot, op_id: &OperationId) -> PathBuf {
         .join(format!("op-{}.json", digest.as_str()))
 }
 
-fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), ProcessError> {
+fn write_temp_and_rename(path: &Path, bytes: &[u8]) -> Result<(), ProcessError> {
     let path_display = path.display().to_string();
     let dir = path.parent().ok_or_else(|| ProcessError::StateIo {
         path: path_display.clone(),
@@ -511,7 +519,6 @@ fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), ProcessError> {
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
-        File::open(dir)?.sync_all()?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -522,6 +529,65 @@ fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), ProcessError> {
         });
     }
     Ok(())
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), ProcessError> {
+    write_temp_and_rename(path, bytes)?;
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    if let Err(error) = File::open(dir).and_then(|dir| dir.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(ProcessError::StateIo {
+            path: path.display().to_string(),
+            reason: format!("fsync directory after rename: {error}"),
+        });
+    }
+    Ok(())
+}
+
+/// Restore a previously captured file body. Unlike a fresh commit, a
+/// post-rename directory fsync failure is not allowed to discard the
+/// restored content; it is best effort.
+fn write_atomic_file_restore(path: &Path, bytes: &[u8]) -> Result<(), ProcessError> {
+    write_temp_and_rename(path, bytes)?;
+    if let Some(dir) = path.parent() {
+        let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
+struct FileBackup {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
+}
+
+fn capture_file_backup(path: &Path) -> Result<FileBackup, ProcessError> {
+    let previous = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ProcessError::StateIo {
+                path: path.display().to_string(),
+                reason: format!("read previous file: {error}"),
+            })
+        }
+    };
+    Ok(FileBackup {
+        path: path.to_path_buf(),
+        previous,
+    })
+}
+
+fn restore_file_backup(backup: &FileBackup) {
+    match &backup.previous {
+        Some(bytes) => {
+            let _ = write_atomic_file_restore(&backup.path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(&backup.path);
+        }
+    }
 }
 
 fn load_operation_records(
@@ -601,29 +667,13 @@ fn load_operation_records(
     Ok(persisted.records)
 }
 
-struct OperationRecordWrite {
-    path: PathBuf,
-    previous: Option<Vec<u8>>,
-}
-
 fn write_operation_record(
     slot: &SandboxSlot,
     op_id: &OperationId,
     records: &[RecordedOperation],
-) -> Result<OperationRecordWrite, ProcessError> {
+) -> Result<(), ProcessError> {
     let path = operation_record_path(slot, op_id);
     let path_display = path.display().to_string();
-    let previous = match fs::read(&path) {
-        Ok(bytes) if bytes.len() as u64 <= MAX_OPERATION_RECORD_BYTES => Some(bytes),
-        Ok(_) => None,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(ProcessError::StateIo {
-                path: path_display,
-                reason: error.to_string(),
-            })
-        }
-    };
     let persisted = PersistedOperations {
         format: SERVICE_STATE_FORMAT_VERSION,
         op_id: op_id.as_str().to_string(),
@@ -643,19 +693,7 @@ fn write_operation_record(
             ),
         });
     }
-    write_atomic_file(&path, &bytes)?;
-    Ok(OperationRecordWrite { path, previous })
-}
-
-fn restore_operation_record(write: OperationRecordWrite) {
-    match write.previous {
-        Some(bytes) => {
-            let _ = write_atomic_file(&write.path, &bytes);
-        }
-        None => {
-            let _ = fs::remove_file(&write.path);
-        }
-    }
+    write_atomic_file(&path, &bytes)
 }
 
 fn mark_failed(slot: &SandboxSlot) {
@@ -670,27 +708,6 @@ fn rollback_inner(slot: &SandboxSlot, before: &SandboxInner) {
     let _ = persist_slot(slot, &inner);
 }
 
-fn apply_transition_state(
-    slot: &SandboxSlot,
-    before: &SandboxInner,
-    mutate: impl FnOnce(&mut SandboxInner),
-) -> Result<(), RuntimeError> {
-    let mut inner = lock_unpoisoned(&slot.inner);
-    let mut next = before.clone();
-    mutate(&mut next);
-    match persist_slot(slot, &next) {
-        Ok(()) => {
-            *inner = next;
-            Ok(())
-        }
-        Err(error) => {
-            *inner = before.clone();
-            let _ = persist_slot(slot, &inner);
-            Err(RuntimeError::from(error))
-        }
-    }
-}
-
 fn commit_operation(
     slot: &SandboxSlot,
     before: &SandboxInner,
@@ -699,17 +716,23 @@ fn commit_operation(
     existing_records: &[RecordedOperation],
     record: RecordedOperation,
 ) -> Result<(), RuntimeError> {
-    let mut records = existing_records.to_vec();
-    records.push(record);
-    let op_write = match write_operation_record(slot, op_id, &records) {
-        Ok(write) => write,
+    let op_path = operation_record_path(slot, op_id);
+    let op_backup = match capture_file_backup(&op_path) {
+        Ok(backup) => backup,
         Err(error) => {
             rollback_inner(slot, before);
             return Err(RuntimeError::from(error));
         }
     };
+    let mut records = existing_records.to_vec();
+    records.push(record);
+    if let Err(error) = write_operation_record(slot, op_id, &records) {
+        restore_file_backup(&op_backup);
+        rollback_inner(slot, before);
+        return Err(RuntimeError::from(error));
+    }
     if let Err(error) = persist_slot(slot, &next) {
-        restore_operation_record(op_write);
+        restore_file_backup(&op_backup);
         rollback_inner(slot, before);
         return Err(RuntimeError::from(error));
     }
@@ -1105,12 +1128,12 @@ impl RuntimeService {
             })?;
         let paths = SandboxPaths::from_config(&slot.slot_dir, config, sockets);
         let before = lock_unpoisoned(&slot.inner).clone();
-        let prepared_config = config.clone();
-        apply_transition_state(slot, &before, |inner| {
+        {
+            let mut inner = lock_unpoisoned(&slot.inner);
             inner.state = SandboxState::Preparing;
-            inner.config = Some(prepared_config);
+            inner.config = Some(config.clone());
             inner.capture_mode = config.mem.capture;
-        })?;
+        }
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
@@ -1206,7 +1229,10 @@ impl RuntimeService {
         recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
         let before = lock_unpoisoned(&slot.inner).clone();
-        apply_transition_state(slot, &before, |inner| inner.state = intermediate)?;
+        {
+            let mut inner = lock_unpoisoned(&slot.inner);
+            inner.state = intermediate;
+        }
         let (config, paths) = self.config_and_paths(slot, OperationKind::Checkpoint)?;
         let call = BackendCall {
             op_id: &request.op_id,
@@ -1301,7 +1327,10 @@ impl RuntimeService {
         recorded: &[RecordedOperation],
     ) -> Result<Receipt, RuntimeError> {
         let before = lock_unpoisoned(&slot.inner).clone();
-        apply_transition_state(slot, &before, |inner| inner.state = intermediate)?;
+        {
+            let mut inner = lock_unpoisoned(&slot.inner);
+            inner.state = intermediate;
+        }
         let (config, paths) = self.config_and_paths(slot, OperationKind::Rollback)?;
         let call = BackendCall {
             op_id: &request.op_id,

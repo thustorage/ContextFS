@@ -441,7 +441,7 @@ fn real_zombie_leader_stop_kill_recover_cleanup() {
         committed_checkpoints: &[],
     };
     let started = Instant::now();
-    let outcome = backend.recover(&call).expect("recover recorded zombie");
+    let outcome = backend.recover(&call, None).expect("recover recorded zombie");
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "zombie recover timed out on the unreaped leader: {:?}",

@@ -1,9 +1,9 @@
 use agentvfs::commit::RuntimeCompat;
 use agentvfs::sandbox_runtime::{
     reconcile_recovery, CapturedArtifactRef, CasTruth, CheckpointReceipt, CheckpointTimings,
-    CheckpointWatermark, FetchState, OperationId, PendingCapture, PendingLossReason,
-    PendingRecoveryOutcome, PendingState, PublishedCheckpoint, RuntimeCacheState, SandboxHandle,
-    SandboxId, SandboxState, TruthAuthority,
+    CheckpointWatermark, FetchState, OperationId, PendingArtifactState, PendingCapture,
+    PendingLossReason, PendingRecoveryOutcome, PendingState, PublishedCheckpoint,
+    RuntimeCacheState, SandboxHandle, SandboxId, SandboxState, TruthAuthority,
 };
 
 use crate::common::hash;
@@ -102,7 +102,7 @@ fn cas_truth_wins_over_stale_cache() {
     cache.cached_head = Some(hash(9));
     cache.cached_checkpoints = vec![cp1.clone(), orphan.clone()];
 
-    let report = reconcile_recovery(&cas, &cache);
+    let report = reconcile_recovery(&cas, &cache, None);
     assert_eq!(report.head, Some(hash(1)));
     assert_eq!(report.checkpoints, vec![cp1]);
     assert_eq!(report.orphaned_commits, vec![hash(9)]);
@@ -139,7 +139,7 @@ fn orphaned_cached_receipt_never_fabricates_publication() {
         lineage_advanced: true,
     });
 
-    let report = reconcile_recovery(&cas, &cache);
+    let report = reconcile_recovery(&cas, &cache, None);
     assert_eq!(report.head, None);
     assert!(report.checkpoints.is_empty());
     assert_eq!(report.orphaned_commits, vec![hash(9)]);
@@ -163,7 +163,7 @@ fn pending_capture_already_committed_in_cas_is_committed_truth() {
     )));
     cache.cached_head = Some(hash(9));
 
-    let report = reconcile_recovery(&cas, &cache);
+    let report = reconcile_recovery(&cas, &cache, None);
     assert_eq!(
         report.pending,
         PendingRecoveryOutcome::Committed {
@@ -189,7 +189,11 @@ fn pending_retryable_preserves_same_operation_and_manifest() {
         PendingState::Uncertain,
         Some(artifact("op-7", 3)),
     )));
-    let report = reconcile_recovery(&cas, &cache);
+    let report = reconcile_recovery(
+        &cas,
+        &cache,
+        Some(PendingArtifactState::ValidatedLandedManifest),
+    );
     assert_eq!(
         report.pending,
         PendingRecoveryOutcome::Retryable {
@@ -229,7 +233,7 @@ fn pending_invalidated_lost_or_mismatched_requires_stop_restore_new_root() {
         ),
     ];
     for (pending, reason) in cases {
-        let report = reconcile_recovery(&cas, &cache(Some(pending)));
+        let report = reconcile_recovery(&cas, &cache(Some(pending)), None);
         assert_eq!(
             report.pending,
             PendingRecoveryOutcome::StopRestoreOrNewSafeRoot { reason }
@@ -252,7 +256,7 @@ fn no_pending_and_matching_cache_does_not_require_rebuild() {
     let mut cache = cache(None);
     cache.cached_head = Some(hash(1));
     cache.cached_checkpoints = vec![cp.clone()];
-    let report = reconcile_recovery(&cas, &cache);
+    let report = reconcile_recovery(&cas, &cache, None);
     assert!(!report.cache_rebuilt);
     assert_eq!(report.head, Some(hash(1)));
     assert_eq!(report.checkpoints, vec![cp]);
@@ -275,7 +279,7 @@ fn same_commit_different_manifest_rebuilds_cache_and_cas_wins() {
     cache.cached_head = Some(hash(1));
     cache.cached_checkpoints = vec![cached_record];
 
-    let report = reconcile_recovery(&cas, &cache);
+    let report = reconcile_recovery(&cas, &cache, None);
     assert_eq!(report.head, Some(hash(1)));
     assert_eq!(report.checkpoints, vec![cas_record]);
     assert!(
@@ -324,7 +328,7 @@ fn same_commit_different_published_fields_rebuild_cache() {
         let mut cache = cache(None);
         cache.cached_head = Some(hash(1));
         cache.cached_checkpoints = vec![cached_record];
-        let report = reconcile_recovery(&cas, &cache);
+        let report = reconcile_recovery(&cas, &cache, None);
         assert!(
             report.cache_rebuilt,
             "same commit with different {field} must rebuild"
@@ -351,17 +355,65 @@ fn cached_receipt_metadata_mismatch_rebuilds_cache() {
     cache.cached_head = Some(hash(1));
     cache.cached_checkpoints = vec![cas_record.clone()];
     cache.cached_receipt = Some(committed_receipt(&cas_record));
-    assert!(!reconcile_recovery(&cas, &cache).cache_rebuilt);
+    assert!(!reconcile_recovery(&cas, &cache, None).cache_rebuilt);
 
     let mut stale_manifest = cache.clone();
     stale_manifest.cached_receipt.as_mut().unwrap().manifest = Some(hash(8));
-    assert!(reconcile_recovery(&cas, &stale_manifest).cache_rebuilt);
+    assert!(reconcile_recovery(&cas, &stale_manifest, None).cache_rebuilt);
 
     let mut stale_tree = cache.clone();
     stale_tree.cached_receipt.as_mut().unwrap().tree_root = hash(99);
-    assert!(reconcile_recovery(&cas, &stale_tree).cache_rebuilt);
+    assert!(reconcile_recovery(&cas, &stale_tree, None).cache_rebuilt);
 
     let mut stale_compat = cache;
     stale_compat.cached_receipt.as_mut().unwrap().runtime_compat = None;
-    assert!(reconcile_recovery(&cas, &stale_compat).cache_rebuilt);
+    assert!(reconcile_recovery(&cas, &stale_compat, None).cache_rebuilt);
+}
+
+#[test]
+fn pending_recovery_requires_backend_artifact_evidence() {
+    let cas = CasTruth {
+        branch: "main".into(),
+        head: Some(hash(1)),
+        published: vec![published(1, 2)],
+        durable_manifests: vec![hash(2)],
+    };
+    let retryable_metadata = cache(Some(pending(
+        PendingState::Uncertain,
+        Some(artifact("op-7", 3)),
+    )));
+    // Cached metadata alone never proves the capture is recoverable.
+    for evidence in [None, Some(PendingArtifactState::MissingArtifact)] {
+        let report = reconcile_recovery(&cas, &retryable_metadata, evidence);
+        assert_eq!(
+            report.pending,
+            PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
+                reason: PendingLossReason::MissingArtifact,
+            }
+        );
+    }
+    let report = reconcile_recovery(
+        &cas,
+        &retryable_metadata,
+        Some(PendingArtifactState::Lost),
+    );
+    assert_eq!(
+        report.pending,
+        PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
+            reason: PendingLossReason::Lost,
+        }
+    );
+    for evidence in [
+        PendingArtifactState::LiveRetainedCapture,
+        PendingArtifactState::ValidatedLandedManifest,
+    ] {
+        let report = reconcile_recovery(&cas, &retryable_metadata, Some(evidence));
+        assert_eq!(
+            report.pending,
+            PendingRecoveryOutcome::Retryable {
+                operation_id: OperationId::new("op-7").unwrap(),
+                artifact: artifact("op-7", 3),
+            }
+        );
+    }
 }

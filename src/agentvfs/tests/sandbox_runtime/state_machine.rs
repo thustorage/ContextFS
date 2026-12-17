@@ -88,6 +88,13 @@ fn context<'a>(
     }
 }
 
+fn expect_error_result(result: Result<OperationPlan, RuntimeError>) -> RuntimeError {
+    match result {
+        Err(error) => error,
+        Ok(other) => panic!("expected error, got {other:?}"),
+    }
+}
+
 fn expect_apply(plan: OperationPlan) -> StateTransition {
     match plan {
         OperationPlan::Apply(transition) => transition,
@@ -1409,4 +1416,132 @@ fn runtime_response_contains_receipt_or_structured_error() {
     let error_value = serde_json::to_value(&error).unwrap();
     assert_eq!(error_value["status"], json!("error"));
     assert_eq!(error_value["error"]["kind"], json!("busy"));
+}
+
+
+#[test]
+fn force_land_planning_and_pending_record_validation() {
+    use agentvfs::sandbox_runtime::{PendingCheckpointRecord, PendingManifestShape, PendingState};
+    let pending = pending_capture(PendingState::Captured, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::CapturedPending,
+        CaptureMode::LiveDeferred,
+        Some(&pending),
+        &[],
+    );
+    let transition = apply_ok(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::ForceLand {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert_eq!(transition.kind, OperationKind::Land);
+    assert_eq!(transition.from, SandboxState::CapturedPending);
+    assert_eq!(transition.to, SandboxState::CapturedPending);
+
+    let wrong = expect_error_result(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::ForceLand {
+                artifact: artifact("op-7", 4, 1),
+            },
+        ),
+    ));
+    assert!(matches!(wrong, RuntimeError::InvalidState { .. }));
+
+    let fs_ctx = context(
+        SandboxState::CapturedPending,
+        CaptureMode::FsOnly,
+        Some(&pending),
+        &[],
+    );
+    let fs_err = expect_error_result(plan_operation(
+        &fs_ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::ForceLand {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert!(matches!(fs_err, RuntimeError::NotImplemented { .. }));
+
+    // PendingCheckpointRecord validates dense/sparse shapes and roundtrips.
+    let record = PendingCheckpointRecord {
+        operation_id: OperationId::new("op-7").unwrap(),
+        is_root: true,
+        tree: hash(10),
+        expected_old: Some(hash(1)),
+        manifest: hash(3),
+        manifest_depth: 0,
+        shape: PendingManifestShape::RootDense,
+        mem_size: 4096,
+        tail_hash: hash(9),
+        vmstate: std::path::PathBuf::from("/mnt/disk/vmstate.bin"),
+        store: std::path::PathBuf::from("/mnt/disk/store"),
+        dirty_parent: None,
+        dirty_fetch: FetchState::Issued,
+        state: PendingState::Captured,
+        vm_paused: true,
+        resumed_at_ns: None,
+        blocked_subsequent_boundaries: false,
+        capture_retained: true,
+        quiesce: None,
+        vm_resumed: false,
+        guest_released: false,
+        detail: None,
+    };
+    record.validate().unwrap();
+    let value = serde_json::to_value(&record).unwrap();
+    let decoded: PendingCheckpointRecord = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded, record);
+    assert_eq!(decoded.to_pending_capture().captured.unwrap().manifest, hash(3));
+    let mut bad = record.clone();
+    bad.manifest_depth = 1;
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn land_from_stopped_with_retryable_pending_keeps_stopped() {
+    let pending = pending_capture(PendingState::Uncertain, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::Stopped,
+        CaptureMode::LiveDeferred,
+        Some(&pending),
+        &[],
+    );
+    let transition = apply_ok(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert_eq!(transition.from, SandboxState::Stopped);
+    assert_eq!(transition.to, SandboxState::Stopped);
+    assert!(transition.mutates);
+
+    let lost = pending_capture(PendingState::Lost, Some(artifact("op-7", 3, 1)));
+    let ctx = context(
+        SandboxState::Stopped,
+        CaptureMode::LiveDeferred,
+        Some(&lost),
+        &[],
+    );
+    let error = expect_error_result(plan_operation(
+        &ctx,
+        &request_with_id(
+            "op-7",
+            OperationBody::Land {
+                artifact: artifact("op-7", 3, 1),
+            },
+        ),
+    ));
+    assert!(matches!(error, RuntimeError::InvalidState { .. }));
 }

@@ -323,6 +323,18 @@ pub struct MockSandboxFixture {
 }
 
 pub fn prepare_mock_sandbox(dir: &TestDir, timeouts: &Timeouts) -> MockSandboxFixture {
+    prepare_mock_sandbox_mode(dir, timeouts, false)
+}
+
+pub fn prepare_mock_live_sandbox(dir: &TestDir, timeouts: &Timeouts) -> MockSandboxFixture {
+    prepare_mock_sandbox_mode(dir, timeouts, true)
+}
+
+fn prepare_mock_sandbox_mode(
+    dir: &TestDir,
+    timeouts: &Timeouts,
+    live: bool,
+) -> MockSandboxFixture {
     let bootstrap = dir.write_file("boot.rafs", b"mock-rafs");
     let blobs_dir = dir.join("blobs");
     fs::create_dir_all(&blobs_dir).expect("create blobs dir");
@@ -341,7 +353,7 @@ pub fn prepare_mock_sandbox(dir: &TestDir, timeouts: &Timeouts) -> MockSandboxFi
         cache_dir,
         branch: "main".into(),
     };
-    let value = config_json(
+    let mut value = config_json(
         &paths,
         &nydusd_binary,
         Some(FirecrackerConfigPaths {
@@ -351,6 +363,17 @@ pub fn prepare_mock_sandbox(dir: &TestDir, timeouts: &Timeouts) -> MockSandboxFi
         }),
         timeouts,
     );
+    if live {
+        value["mem"] = json!({
+            "capture": "live_deferred",
+            "land": "deferred",
+            "dirty": "union",
+            "prefault": "required",
+            "root_guard": "swap_clean",
+            "sparse": true,
+            "flatten_every": 16,
+        });
+    }
     let config = parse_config(value);
     let media = sandbox_media_paths(&config);
     MockSandboxFixture {
@@ -564,6 +587,36 @@ pub fn guest_ping(fifo: &Path, scanner: &mut LogScanner, timeout: Duration) {
         scanner.wait_for_prefix("GUEST_PONG", timeout).is_some(),
         "guest did not answer PING"
     );
+}
+
+pub fn guest_ram_set(
+    fifo: &Path,
+    scanner: &mut LogScanner,
+    name: &str,
+    value: &str,
+    timeout: Duration,
+) {
+    guest_send(fifo, &format!("RAM_SET {name} {value}"));
+    let ack = scanner
+        .wait_for_prefix(&format!("RAM_SET_ACK {name}"), timeout)
+        .unwrap_or_else(|| panic!("guest did not acknowledge RAM_SET {name}"));
+    assert_eq!(ack, format!("RAM_SET_ACK {name}"));
+}
+
+pub fn guest_ram_get(fifo: &Path, scanner: &mut LogScanner, name: &str, timeout: Duration) -> String {
+    guest_send(fifo, &format!("RAM_GET {name}"));
+    let ack = format!("RAM_ACK {name}");
+    let with_value = format!("RAM_ACK {name} ");
+    let line = scanner
+        .wait_for_prefix(&ack, timeout)
+        .unwrap_or_else(|| panic!("guest did not acknowledge RAM_GET {name}"));
+    if line == ack {
+        String::new()
+    } else if let Some(value) = line.strip_prefix(&with_value) {
+        value.to_string()
+    } else {
+        panic!("unexpected RAM_ACK line {line:?} for {name}");
+    }
 }
 
 // ---------------------------------------------------------------------------

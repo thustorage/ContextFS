@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use agentvfs::sandbox_runtime_process::{probe_unix_socket, SocketProbe};
 use serde_json::{json, Value};
 
-use crate::common::{fs_only_config, serial_guard, wait_until, TestDir};
+use crate::common::{fs_only_config, live_deferred_config, serial_guard, wait_until, TestDir};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentvfs-sandbox");
 
@@ -274,4 +274,213 @@ fn serve_binary_rejects_unknown_backend_and_missing_arguments() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("agentvfs-sandbox serve"));
     assert!(stdout.contains("--backend mock|fc"), "{stdout}");
+}
+
+
+#[test]
+fn serve_binary_live_restore_rollback_generation_and_land_wire_shapes() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("blive");
+    let config = live_deferred_config(&dir);
+    let config_path = dir.join("live.json");
+    std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
+    let socket = dir.join("c.sock");
+    let state_dir = dir.join("state");
+    let mut child = Command::new(BIN)
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["--workers", "2", "--backend", "mock"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentvfs-sandbox serve");
+    assert!(wait_until(Duration::from_secs(5), || {
+        probe_unix_socket(&socket).ok() == Some(SocketProbe::Live)
+    }));
+    let config_str = config_path.to_string_lossy().to_string();
+    let (code, created) = client_json(
+        &socket,
+        &[
+            "create",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-create",
+            "--config",
+            &config_str,
+        ],
+    );
+    assert_eq!(code, 0, "{created}");
+    let (code, started) = client_json(
+        &socket,
+        &[
+            "start",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-start",
+        ],
+    );
+    assert_eq!(code, 0, "{started}");
+    let (code, checkpoint) = client_json(
+        &socket,
+        &[
+            "checkpoint",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-ckpt-a",
+        ],
+    );
+    assert_eq!(code, 0, "{checkpoint}");
+    assert_eq!(checkpoint["receipt"]["kind"], json!("checkpoint"));
+    assert_eq!(checkpoint["receipt"]["state"], json!("captured_landed"));
+    let commit_a = checkpoint["receipt"]["commit"].as_str().unwrap().to_string();
+    let manifest_a = checkpoint["receipt"]["manifest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, checkpoint_b) = client_json(
+        &socket,
+        &[
+            "checkpoint",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-ckpt-b",
+        ],
+    );
+    assert_eq!(code, 0, "{checkpoint_b}");
+    let commit_b = checkpoint_b["receipt"]["commit"].as_str().unwrap().to_string();
+    let manifest_b = checkpoint_b["receipt"]["manifest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(commit_a, commit_b);
+    assert_eq!(checkpoint_b["receipt"]["manifest_depth"], json!(1));
+
+    let (code, restored) = client_json(
+        &socket,
+        &[
+            "restore",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-restore-a",
+            "--target-commit",
+            &commit_a,
+            "--target-generation",
+            "1",
+            "--target-manifest",
+            &manifest_a,
+        ],
+    );
+    assert_eq!(code, 0, "{restored}");
+    assert_eq!(restored["receipt"]["kind"], json!("restore"));
+    assert_eq!(restored["receipt"]["mode"], json!("restore"));
+    assert_eq!(restored["receipt"]["target_commit"], json!(commit_a));
+    assert_eq!(restored["receipt"]["target_manifest"], json!(manifest_a));
+    assert_eq!(restored["receipt"]["generation"], json!(1));
+    assert!(!restored["receipt"]["resume_token"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+
+    let (code, rb_restore) = client_json(
+        &socket,
+        &[
+            "rollback",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-rb-restore-b",
+            "--target-commit",
+            &commit_b,
+            "--target-generation",
+            "1",
+            "--target-manifest",
+            &manifest_b,
+            "--mode",
+            "restore",
+        ],
+    );
+    assert_eq!(code, 0, "{rb_restore}");
+    assert_eq!(rb_restore["receipt"]["kind"], json!("rollback"));
+    assert_eq!(rb_restore["receipt"]["mode"], json!("restore"));
+    assert_eq!(rb_restore["receipt"]["target_commit"], json!(commit_b));
+    assert_eq!(rb_restore["receipt"]["target_manifest"], json!(manifest_b));
+    assert_eq!(rb_restore["receipt"]["generation"], json!(1));
+
+    // The land CLI wires the pending artifact shape (rejected in state
+    // Running with structured invalid_state, not a usage error).
+    let (code, land) = client_json(
+        &socket,
+        &[
+            "land",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-land",
+            "--manifest",
+            &manifest_a,
+            "--depth",
+            "0",
+        ],
+    );
+    assert_eq!(code, 1, "{land}");
+    assert_eq!(land["status"], json!("error"));
+    assert_eq!(land["error"]["kind"], json!("invalid_state"));
+    let (code, force_land) = client_json(
+        &socket,
+        &[
+            "force-land",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-force-land",
+            "--manifest",
+            &manifest_a,
+            "--depth",
+            "0",
+        ],
+    );
+    assert_eq!(code, 1, "{force_land}");
+    assert_eq!(force_land["error"]["kind"], json!("invalid_state"));
+
+    let (code, stopped) = client_json(
+        &socket,
+        &[
+            "stop",
+            "--sandbox-id",
+            "sb-bin-live",
+            "--generation",
+            "1",
+            "--op-id",
+            "bl-stop",
+        ],
+    );
+    assert_eq!(code, 0, "{stopped}");
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = wait_child_exit(&mut child, Duration::from_secs(5));
 }

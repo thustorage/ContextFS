@@ -1082,8 +1082,12 @@ fn real_kvm_fs_only_lifecycle_checkpoint_rollback_stop_recover() {
         &live_config,
     )));
     assert!(
-        matches!(live_create, RuntimeError::NotImplemented { .. }),
-        "live_deferred create must be NotImplemented: {live_create:?}"
+        matches!(
+            live_create,
+            RuntimeError::InvalidRequest { ref reason }
+                if reason.contains("live_deferred backend requires firecracker settings")
+        ),
+        "live_deferred create without firecracker settings must fail closed: {live_create:?}"
     );
     let status = expect_status(expect_ok(service.handle_request(request(
         "fc-status-boundary",
@@ -1092,7 +1096,7 @@ fn real_kvm_fs_only_lifecycle_checkpoint_rollback_stop_recover() {
     ))));
     assert_eq!(status.state, SandboxState::Running);
     assert_eq!(status.last_published.unwrap().commit, commit_c);
-    dir.log("boundaries: restore/land/fork/live_deferred/rollback(restore) NotImplemented; unknown target rejected");
+    dir.log("boundaries: fs_only restore/land/fork/rollback(restore) NotImplemented; live_deferred requires firecracker settings; unknown target rejected");
 
     // --- second writer refusal while nydusd holds writer.lock -------------
     let store_attempt = ObjectStore::new_pack(&real.config.store);

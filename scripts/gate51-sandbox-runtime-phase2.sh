@@ -3323,7 +3323,8 @@ if doc:
         "source": "evidence/runtime-phase2-driver.json",
         "timings": timings,
         "split_legs": split_legs,
-        "hash_walk_us": {"root": root_hash, "diff": diff_hash},
+        "split_legs_unit": "ms",
+        "hash_walk_ms": {"root": root_hash, "diff": diff_hash},
         "pss": pss,
         "store_opens": store_opens,
         "compression_labels": labels,
@@ -3343,7 +3344,7 @@ if doc:
         "notes": [
             "Timings are Runtime receipts and wall from the real live_deferred driver (debug profile default).",
             "PSS is sampled externally at 50 ms by role; store opens are counted from strace openat/openat2/open/execve.",
-            "Split legs (map_guest_mem/present_set/hash_walk/assemble/commit) come from the immutable memsnap instrumentation shim via PHASE2_SPLIT_TIMING_LOG; it only injects AGENTVFS_SPLIT_TIMING_LOG when the wrapper env is set.",
+            "Split legs (map_guest_mem/present_set/hash_walk/assemble/commit) come from the immutable memsnap instrumentation shim via PHASE2_SPLIT_TIMING_LOG; it only injects AGENTVFS_SPLIT_TIMING_LOG when the wrapper env is set. Leg values and hash_walk_ms are milliseconds (the producer logs elapsed * 1e3).",
             "Compression labels are recorded; the p162 uncompressed RefCache dedup result is not extrapolated to compressed stores.",
             "Measurements only; no performance improvement is claimed.",
         ],
@@ -4001,7 +4002,7 @@ for label, metrics in labels:
         "result": doc.get("result"),
         "checks": len(checks),
         "timings": tm,
-        "hash_walk_us": {"root": root_walk, "diff": diff_walk},
+        "hash_walk_ms": {"root": root_walk, "diff": diff_walk},
         "split_leg_count": nlegs,
         "commit_shape_ok": shape_ok,
         "commits": commits,
@@ -4029,7 +4030,7 @@ def pick(label, path):
         cur = cur.get(key)
     return cur
 def pick_walk(label, which):
-    return runs.get(label, {}).get("hash_walk_us", {}).get(which)
+    return runs.get(label, {}).get("hash_walk_ms", {}).get(which)
 medians = {}
 for name, path in [
     ("root_total_us", ("root_checkpoint", "total_us")),
@@ -4064,15 +4065,16 @@ for name, path in [
 ]:
     medians[f"off_{name}"] = med([pick(x, path) for x in off])
     medians[f"on_{name}"] = med([pick(x, path) for x in on])
-medians["off_hash_walk_root_us"] = med([pick_walk(x, "root") for x in off])
-medians["on_hash_walk_root_us"] = med([pick_walk(x, "root") for x in on])
-medians["off_hash_walk_diff_us"] = med([pick_walk(x, "diff") for x in off])
-medians["on_hash_walk_diff_us"] = med([pick_walk(x, "diff") for x in on])
+medians["off_hash_walk_root_ms"] = med([pick_walk(x, "root") for x in off])
+medians["on_hash_walk_root_ms"] = med([pick_walk(x, "root") for x in on])
+medians["off_hash_walk_diff_ms"] = med([pick_walk(x, "diff") for x in off])
+medians["on_hash_walk_diff_ms"] = med([pick_walk(x, "diff") for x in on])
 doc = {
     "schema_version": "phase2-abba-v1",
     "kind": "runtime_live_deferred",
     "runtime_path_evidence": True,
     "mode": "external_instrumentation_off_on",
+    "split_legs_unit": "ms",
     "order": ["A1(metrics off)", "B1(metrics on)", "B2(metrics on)", "A2(metrics off)"],
     "note": ("Instrumentation off/on ABBA on the real Runtime live_deferred driver "
              "(PSS sampler + strace openat/execve + split-leg timing shim); measurements only, "
@@ -4105,7 +4107,7 @@ stage_summary() {
   B="$B" EVIDENCE="$EVIDENCE" STATUS="$STATUS" LOGS="$LOGS" ROOT="$ROOT" \
     TARGET="$TARGET" TOOLS="$TOOLS" TOOLS_BIN="$TOOLS_BIN" \
     python3 - <<'PY' || vrc=$?
-import hashlib, json, os, re, time
+import hashlib, json, os, re, stat, time
 from pathlib import Path
 B = Path(os.environ["B"])
 ev = Path(os.environ["EVIDENCE"])
@@ -4152,15 +4154,19 @@ def sha256_file(path):
     return h.hexdigest()
 
 immutable_bin_dir = (tools_bin).resolve()
+require_manifests = stages.get("build", {}).get("status") == "PASS"
 provenance_errors = []
 provenance_files = {}
 hash_file_names = ["binary-hashes.txt", "driver-exec-hashes.txt",
                    "fault-exec-hashes.txt", "gate14-exec-hashes.txt",
                    "runner-hashes.txt"]
 hash_file_names += sorted(p.name for p in ev.glob("abba-*-exec-hashes.txt"))
+binary_hash_entries = {}
 for hname in hash_file_names:
     hp = ev / hname
     if not hp.is_file():
+        if require_manifests and hname in ("binary-hashes.txt", "runner-hashes.txt"):
+            provenance_errors.append(f"{hname}: required provenance manifest missing")
         continue
     entries = 0
     for line_no, line in enumerate(hp.read_text().splitlines(), 1):
@@ -4177,6 +4183,9 @@ for hname in hash_file_names:
         if digest == "MISSING":
             provenance_errors.append(f"{hname}:{line_no}: missing fixture entry {fpath}")
             continue
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            provenance_errors.append(f"{hname}:{line_no}: malformed sha256 digest for {fpath}")
+            continue
         entries += 1
         fp = Path(fpath)
         if not fp.is_file():
@@ -4189,15 +4198,172 @@ for hname in hash_file_names:
                 f"(recorded {digest[:12]} actual {actual[:12]})")
         if hname != "runner-hashes.txt" and not str(fp.resolve()).startswith(str(immutable_bin_dir) + "/"):
             provenance_errors.append(f"{hname}:{line_no}: executed file not under tools/bin: {fp}")
+        if hname == "binary-hashes.txt":
+            binary_hash_entries[str(fp.resolve())] = digest
     if entries == 0 and hname != "runner-hashes.txt":
         provenance_errors.append(f"{hname}: empty hash file")
     provenance_files[hname] = {"entries": entries}
+
+# Fixture manifest: rehash EVERY recorded fixture digest (never trust the
+# manifest text alone). MISSING rows remain blockers for prerequisite-missing
+# runs; malformed/mismatched rows are provenance failures.
 fixture_missing = []
-if (ev / "fixture-hashes.txt").is_file():
-    miss = [l for l in (ev / "fixture-hashes.txt").read_text().splitlines() if l.startswith("MISSING")]
-    if miss:
-        fixture_missing = miss[:4]
-    provenance_files["fixture-hashes.txt"] = {"entries": len((ev / "fixture-hashes.txt").read_text().splitlines())}
+fixture_path = ev / "fixture-hashes.txt"
+if not fixture_path.is_file():
+    if require_manifests:
+        provenance_errors.append("fixture-hashes.txt: required provenance manifest missing")
+else:
+    fixture_entries = 0
+    raw_fixture_lines = fixture_path.read_text().splitlines()
+    for line_no, raw_line in enumerate(raw_fixture_lines, 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("MISSING"):
+            fixture_missing.append(line)
+            continue
+        bits = line.split(None, 1)
+        if len(bits) != 2:
+            provenance_errors.append(f"fixture-hashes.txt:{line_no}: malformed fixture hash line")
+            continue
+        digest, fpath = bits[0], bits[1].strip()
+        if fpath.startswith("*"):
+            fpath = fpath[1:]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            provenance_errors.append(f"fixture-hashes.txt:{line_no}: malformed fixture sha256 digest for {fpath}")
+            continue
+        fp = Path(fpath)
+        if not fp.is_file():
+            provenance_errors.append(f"fixture-hashes.txt:{line_no}: missing fixture file {fpath}")
+            continue
+        actual = sha256_file(fp)
+        if actual != digest:
+            provenance_errors.append(
+                f"fixture-hashes.txt:{line_no}: fixture sha256 mismatch for {fpath} "
+                f"(recorded {digest[:12]} actual {actual[:12]})")
+        fixture_entries += 1
+    if fixture_entries == 0 and not fixture_missing:
+        provenance_errors.append("fixture-hashes.txt: empty fixture manifest")
+    provenance_files["fixture-hashes.txt"] = {
+        "entries": fixture_entries, "missing": len(fixture_missing)}
+
+# Binary-copy manifest: exact membership, destinations, hashes, mode 0555,
+# link count 1, regular non-symlink independent copy. Do NOT consult mutable
+# build-target sources (they may be rebuilt after the immutable copy is made).
+copy_manifest = ev / "binary-copies.tsv"
+expected_copies = ["agentvfs-sandbox", "nydusd", "agentvfs-repo",
+                   "store_dump", "memsnap", "firecracker"]
+expected_copy_header = "name\tsource_path\tsource_inode\tcopy_path\tcopy_inode\tlinks\tsha256"
+if not copy_manifest.is_file():
+    if require_manifests:
+        provenance_errors.append("binary-copies.tsv: required provenance manifest missing")
+else:
+    copy_rows_ok = 0
+    copy_lines = copy_manifest.read_text().splitlines()
+    if not copy_lines or copy_lines[0] != expected_copy_header:
+        provenance_errors.append("binary-copies.tsv: malformed header")
+    rows_seen = {}
+    for line_no, raw_line in enumerate(copy_lines[1:], 2):
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split("\t")
+        if len(parts) != 7:
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: malformed row (expected 7 tab fields)")
+            continue
+        name, source_path, source_inode, copy_path, copy_inode, links, digest = parts
+        if name in rows_seen:
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: duplicate entry for {name}")
+        rows_seen[name] = line_no
+        if name not in expected_copies:
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: unexpected binary name {name!r}")
+            continue
+        row_ok = True
+        for col_label, col_val in (("source_path", source_path), ("copy_path", copy_path),
+                                   ("source_inode", source_inode), ("copy_inode", copy_inode),
+                                   ("links", links), ("sha256", digest)):
+            if not col_val:
+                provenance_errors.append(f"binary-copies.tsv:{line_no}: empty {col_label} for {name}")
+                row_ok = False
+        if not source_inode.isdigit() or not copy_inode.isdigit() or not links.isdigit():
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: non-numeric inode/links for {name}")
+            row_ok = False
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: malformed sha256 for {name}")
+            row_ok = False
+        expected_dest = immutable_bin_dir / name
+        if Path(copy_path) != expected_dest:
+            provenance_errors.append(
+                f"binary-copies.tsv:{line_no}: copy_path {copy_path!r} != expected destination {expected_dest}")
+            row_ok = False
+        if source_path and copy_path and Path(source_path) == Path(copy_path):
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: source_path equals copy_path for {name}")
+            row_ok = False
+        if source_inode.isdigit() and copy_inode.isdigit() and int(source_inode) == int(copy_inode):
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: source_inode equals copy_inode for {name}")
+            row_ok = False
+        if links != "1":
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: recorded links {links} != 1 for {name}")
+            row_ok = False
+        cp = Path(copy_path)
+        if os.path.islink(cp):
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: copy is a symlink for {name}")
+            row_ok = False
+        try:
+            st = os.lstat(cp)
+        except OSError as exc:
+            provenance_errors.append(f"binary-copies.tsv:{line_no}: copy missing/unreadable for {name}: {exc}")
+            row_ok = False
+            st = None
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                provenance_errors.append(f"binary-copies.tsv:{line_no}: copy is not a regular file for {name}")
+                row_ok = False
+            if (st.st_mode & 0o777) != 0o555:
+                provenance_errors.append(
+                    f"binary-copies.tsv:{line_no}: copy mode {oct(st.st_mode & 0o777)} != 0o555 for {name}")
+                row_ok = False
+            if st.st_nlink != 1:
+                provenance_errors.append(
+                    f"binary-copies.tsv:{line_no}: copy link count {st.st_nlink} != 1 for {name}")
+                row_ok = False
+            if copy_inode.isdigit() and st.st_ino != int(copy_inode):
+                provenance_errors.append(
+                    f"binary-copies.tsv:{line_no}: copy_inode {copy_inode} != actual inode {st.st_ino} for {name}")
+                row_ok = False
+            if source_path:
+                try:
+                    source_st = os.stat(source_path)
+                    if source_st.st_ino == st.st_ino:
+                        provenance_errors.append(
+                            f"binary-copies.tsv:{line_no}: copy shares inode with source for {name}")
+                        row_ok = False
+                except OSError:
+                    pass  # mutable build-target source may be gone/rebuilt; never required
+            if cp.is_file():
+                actual = sha256_file(cp)
+                if actual != digest:
+                    provenance_errors.append(
+                        f"binary-copies.tsv:{line_no}: copy sha256 mismatch for {name} "
+                        f"(recorded {digest[:12]} actual {actual[:12]})")
+                    row_ok = False
+                recorded_bin_hash = binary_hash_entries.get(str(cp.resolve()))
+                if recorded_bin_hash is None:
+                    provenance_errors.append(f"binary-copies.tsv:{line_no}: copy {name} missing from binary-hashes.txt")
+                    row_ok = False
+                elif recorded_bin_hash != digest:
+                    provenance_errors.append(
+                        f"binary-copies.tsv:{line_no}: copy {name} sha256 disagrees with binary-hashes.txt")
+                    row_ok = False
+            else:
+                row_ok = False
+        if row_ok:
+            copy_rows_ok += 1
+    for missing_name in expected_copies:
+        if missing_name not in rows_seen:
+            provenance_errors.append(f"binary-copies.tsv: missing required row for {missing_name}")
+    provenance_files["binary-copies.tsv"] = {
+        "entries": copy_rows_ok, "expected": len(expected_copies),
+        "sha256": sha256_file(copy_manifest)}
 
 def check_summary_binary_hashes(label, mapping):
     if not isinstance(mapping, dict) or not mapping:
@@ -4470,8 +4636,8 @@ metrics_ok = bool(metrics and metrics.get("runtime_path_evidence") is True
                   and metrics.get("timings", {}).get("root_checkpoint", {}).get("total_us", 0) > 0
                   and metrics.get("pss", {}).get("sample_count", 0) > 0
                   and metrics.get("store_opens", {}).get("total_store_opens", 0) > 0
-                  and isinstance(metrics.get("hash_walk_us", {}).get("root"), (int, float))
-                  and isinstance(metrics.get("hash_walk_us", {}).get("diff"), (int, float))
+                  and isinstance(metrics.get("hash_walk_ms", {}).get("root"), (int, float))
+                  and isinstance(metrics.get("hash_walk_ms", {}).get("diff"), (int, float))
                   and metrics.get("compression_labels", {}).get("p162_caveat"))
 abba_ok = bool(abba and abba.get("ok") is True
                and abba.get("no_improvement_claim") is True
@@ -4645,7 +4811,7 @@ if driver:
             for role in ("runtime", "nydusd", "firecracker", "memsnap")))
         so = metrics.get("store_opens") or {}
         lines.append(f"- store_opens={so.get('total_store_opens')} by_role={json.dumps(so.get('by_role'))}")
-        lines.append(f"- hash_walk_us={json.dumps(metrics.get('hash_walk_us'))}")
+        lines.append(f"- hash_walk_ms={json.dumps(metrics.get('hash_walk_ms'))}")
 if fault:
     lines += ["", "## Real fault matrix",
               f"- result={fault.get('result')} checks={len(fault.get('checks', []))} evidence=`evidence/runtime-phase2-fault.json`",
@@ -4697,6 +4863,31 @@ stage_selftest() {
   local failures=0 ok rc d
   local real_py=/usr/bin/python3
   [[ -x $real_py ]] || real_py=$(command -v python3)
+  make_copy_fixture() {
+    local dir=$1
+    "$real_py" - "$dir" <<'PYCOPY'
+import hashlib, os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+tb = root / "tools" / "bin"
+ev = root / "evidence"
+tb.mkdir(parents=True, exist_ok=True)
+ev.mkdir(parents=True, exist_ok=True)
+names = ["agentvfs-sandbox", "nydusd", "agentvfs-repo", "store_dump", "memsnap", "firecracker"]
+lines = ["name\tsource_path\tsource_inode\tcopy_path\tcopy_inode\tlinks\tsha256"]
+hashes = []
+for i, name in enumerate(names):
+    path = tb / name
+    path.write_bytes(f"copy-payload-{name}-{i}\n".encode())
+    os.chmod(path, 0o555)
+    st = path.lstat()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    source = root / "mutable-target" / "debug" / name  # intentionally absent/mutable
+    lines.append("\t".join([name, str(source), str(900000 + i), str(path), str(st.st_ino), "1", digest]))
+    hashes.append(f"{digest}  {path}")
+(ev / "binary-copies.tsv").write_text("\n".join(lines) + "\n")
+(ev / "binary-hashes.txt").write_text("\n".join(hashes) + "\n")
+PYCOPY
+  }
   # 1) invalid stage returns 2 while summary still runs
   d="$root/invalid"
   mkdir -p "$d"
@@ -4904,10 +5095,121 @@ PY
   [[ $runtime_name == RuntimeFcAdapter ]] || ok=0
   printf 'runtime_adapter_hook\t0\t%s\t%s\n' "${legacy_name}/${runtime_name}" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
+  # 9) summary rejects corrupted fixture digest (provenance failure, no claim)
+  d="$root/fixture-digest-mismatch"
+  mkdir -p "$d/tools" "$d/evidence"
+  printf 'fixture-payload\n' > "$d/fixture.bin"
+  bad=$(printf '%064d' 0)
+  printf '%s  %s\n' "$bad" "$d/fixture.bin" > "$d/evidence/fixture-hashes.txt"
+  rc=0
+  (PHASE2_BASE="$d" bash "$script" summary) >"$root/fixture-digest-mismatch.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 1 ]] || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/summary.status" 2>/dev/null) == 1 ]] || ok=0
+  "$real_py" - "$d/evidence/phase2-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["provenance"]["ok"] is False, doc["provenance"]
+assert any("fixture-hashes.txt" in e and "sha256 mismatch" in e for e in doc["provenance"]["errors"]), doc["provenance"]
+assert any(b.startswith("binary provenance:") for b in doc["blockers"]), doc["blockers"]
+assert doc["phase2_claimed"] is False, doc["phase2_claimed"]
+PY
+  printf 'fixture_digest_mismatch\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+  # 10) summary validates binary-copy manifest membership/destination/hash/mode/links/independence
+  d="$root/binary-copy-mismatch"
+  make_copy_fixture "$d"
+  rc=0
+  (PHASE2_BASE="$d" bash "$script" summary) >"$root/binary-copy-mismatch-valid.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 0 ]] || ok=0
+  "$real_py" - "$d/evidence/phase2-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["provenance"]["ok"] is True, doc["provenance"]
+assert "binary-copies.tsv" in doc["provenance"]["files"], doc["provenance"]["files"]
+PY
+  "$real_py" - "$d" <<'PY' || ok=0
+import os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+ev = root / "evidence"
+tb = root / "tools" / "bin"
+lines = (ev / "binary-copies.tsv").read_text().splitlines()
+rows = [l.split("\t") for l in lines[1:]]
+zm = "0" * 64
+for row in rows:
+    name = row[0]
+    if name == "agentvfs-sandbox":
+        row[6] = zm
+    elif name == "nydusd":
+        row[3] = str(root / "wrong-destination" / name)
+    elif name == "agentvfs-repo":
+        row[2] = row[4]
+    elif name == "store_dump":
+        row[5] = "2"
+        os.link(tb / name, root / "extra-hardlink")
+    elif name == "memsnap":
+        os.chmod(tb / name, 0o644)
+    elif name == "firecracker":
+        (tb / name).unlink()
+        os.symlink(str(tb / "agentvfs-sandbox"), tb / name)
+(ev / "binary-copies.tsv").write_text(lines[0] + "\n" + "\n".join("\t".join(r) for r in rows) + "\n")
+PY
+  rc=0
+  (PHASE2_BASE="$d" bash "$script" summary) >"$root/binary-copy-mismatch.log" 2>&1 || rc=$?
+  [[ $rc -eq 1 ]] || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/summary.status" 2>/dev/null) == 1 ]] || ok=0
+  "$real_py" - "$d/evidence/phase2-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+errs = "\n".join(doc["provenance"]["errors"])
+assert doc["provenance"]["ok"] is False, doc["provenance"]
+for needle in ("copy sha256 mismatch", "!= expected destination", "source_inode equals copy_inode",
+               "recorded links 2 != 1", "copy link count 2 != 1", "copy mode 0o644 != 0o555",
+               "copy is a symlink for firecracker"):
+    assert needle in errs, (needle, errs)
+assert any(b.startswith("binary provenance:") for b in doc["blockers"]), doc["blockers"]
+assert doc["phase2_claimed"] is False, doc["phase2_claimed"]
+PY
+  printf 'binary_copy_mismatch\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+  # 11) summary rejects malformed binary-copy manifest (header/row/membership)
+  d="$root/binary-copy-malformed"
+  make_copy_fixture "$d"
+  "$real_py" - "$d" <<'PY' || ok=0
+import pathlib, sys
+ev = pathlib.Path(sys.argv[1]) / "evidence"
+lines = (ev / "binary-copies.tsv").read_text().splitlines()
+bad = ["malformed-header"] + lines[2:-1] + ["short\trow"]
+(ev / "binary-copies.tsv").write_text("\n".join(bad) + "\n")
+PY
+  rc=0
+  (PHASE2_BASE="$d" bash "$script" summary) >"$root/binary-copy-malformed.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 1 ]] || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/summary.status" 2>/dev/null) == 1 ]] || ok=0
+  "$real_py" - "$d/evidence/phase2-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+errs = "\n".join(doc["provenance"]["errors"])
+assert doc["provenance"]["ok"] is False, doc["provenance"]
+assert "binary-copies.tsv: malformed header" in errs, errs
+assert "malformed row" in errs, errs
+assert "missing required row for firecracker" in errs, errs
+assert any(b.startswith("binary provenance:") for b in doc["blockers"]), doc["blockers"]
+assert doc["phase2_claimed"] is False, doc["phase2_claimed"]
+PY
+  printf 'binary_copy_malformed\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+  local cases
+  cases=$(wc -l < "$tsv" | tr -d ' ')
   if [[ $failures -eq 0 ]]; then
-    write_status selftest PASS 0 "cases=8 failures=0 evidence=$tsv"
+    write_status selftest PASS 0 "cases=$cases failures=0 evidence=$tsv"
   else
-    write_status selftest FAIL 1 "cases=8 failures=$failures evidence=$tsv"
+    write_status selftest FAIL 1 "cases=$cases failures=$failures evidence=$tsv"
   fi
 }
 

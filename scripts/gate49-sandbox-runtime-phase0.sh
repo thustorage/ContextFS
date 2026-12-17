@@ -3,14 +3,22 @@
 #
 # Runs the Phase 0 contract/host/Rust/clippy baseline and the feasible
 # legacy KVM/agent-state baseline matrix with every artifact, build target,
-# TMPDIR, fixture copy, sandbox, socket, log and raw evidence under
+# fixture copy, sandbox, log and raw evidence under
 # /mnt/disk/pando-sandbox-runtime-phase0/baseline0 (override PHASE0_BASE).
+# TMPDIR and the gate socket root use a short deterministic path under
+# /mnt/disk/p0t so tests that derive UNIX socket paths stay below SUN_LEN.
+# Preflight completes the P0 fixture (complete rootfs, host-matching guest
+# kernel/virtiofs module, p0fix probes and the workbench RAFS/ext4 images),
+# including from pre-existing partial fixture copies, without sudo.
 #
 # The runner never uses sudo and never writes build/test output into the
 # repository. Legacy gates/measurement cells are labelled legacy_baseline and
 # are never presented as Runtime-path evidence. Missing prerequisites append
-# an explicit BLOCKED status (KVM, /dev/userfaultfd, docker, fixture); a
-# blocked or failed stage is never reported as PASS.
+# an explicit BLOCKED status only for a missing prerequisite (KVM,
+# /dev/userfaultfd, docker, missing fixture/source/kernel/tool); any
+# preparation command that actually executes and exits nonzero is a FAIL with
+# its nonzero exit code propagated through main. A blocked or failed stage is
+# never reported as PASS.
 #
 # Exit status: 0 when every requested stage ends PASS/PARTIAL/SKIPPED/BLOCKED;
 # nonzero when any stage ends FAIL or an unknown stage is requested. main
@@ -27,31 +35,51 @@
 #   PHASE0_BASE          output root (default /mnt/disk/pando-sandbox-runtime-phase0/baseline0)
 #   PHASE0_P0            P0 fixture copy path (default $PHASE0_BASE/p0)
 #   PHASE0_P0_SRC        source P0 fixture to copy into $PHASE0_BASE/p0
+#   PHASE0_P0_ROOTFS_SRC complete base rootfs used when $PHASE0_P0/rootfs lacks /bin/bash/loader
+#   PHASE0_P0_KERNEL_SRC guest vmlinuz matching host uname -r (default: /boot, apt cache, or system)
+#   PHASE0_SHORT_ROOT    parent for short TMPDIR/socket paths under /mnt/disk (default /mnt/disk/p0t)
+#   PHASE0_TMP           short TMPDIR (default $PHASE0_SHORT_ROOT/<8-char hash of PHASE0_BASE>)
 #   FC_BIN               Firecracker binary (default: pinned release build)
 #   AGENTVFS_FC_FIXTURE  existing agent-state fixture root
 #   PHASE0_BUILD_RELEASE 1 (default) builds release nydusd/memsnap/store_dump/agentvfs-repo
 #   PHASE0_MEASURE_INSTANCE default p162__mem (existing complete fixture)
 #   PHASE0_MEASURE_SHAPE    default linear
+#   PHASE0_GATE14_INSTANCE  gate14 cell instance (default $PHASE0_MEASURE_INSTANCE)
 #   PHASE0_SKIP_ABBA        1 skips the instrumentation off/on ABBA stage
 #   PHASE0_SKIP_GATE9C      1 skips gate9c even if prerequisites exist
 set -uo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 B=${PHASE0_BASE:-/mnt/disk/pando-sandbox-runtime-phase0/baseline0}
+# UNIX socket paths cap at SUN_LEN (~108 bytes including the sockaddr_un
+# terminator). The evidence root path is long by design, so forked tools take
+# directory/socket paths under it; tests that build socket paths from TMPDIR
+# (authority_process) overflow SUN_LEN unless TMPDIR itself is short. Keep a
+# deterministic, collision-free short TMPDIR/socket root under /mnt/disk.
+SHORT_ROOT=${PHASE0_SHORT_ROOT:-/mnt/disk/p0t}
+B_ID=$(printf '%s' "$B" | sha256sum | awk '{print substr($1,1,8)}')
 TARGET=${CARGO_TARGET_DIR:-$B/target}
 LOGS=$B/logs
 OUT=$B/out
 EVIDENCE=$B/evidence
 STATUS=$B/status
-TMP=$B/tmp
+TMP=${PHASE0_TMP:-$SHORT_ROOT/$B_ID}
 P0=${PHASE0_P0:-$B/p0}
 P0_SRC=${PHASE0_P0_SRC:-/mnt/disk/pando-sandbox-opt/fixture}
 SANDBOX_BASE=${AGENTVFS_FC_SANDBOX_BASE:-$B/sandboxes}
-SOCKETS=${AGENTVFS_GATE_SOCKET_ROOT:-$B/sock}
+SOCKETS=${AGENTVFS_GATE_SOCKET_ROOT:-$TMP/sock}
 FC_FIXTURE_SRC=${PHASE0_FC_FIXTURE_SRC:-/mnt/disk/agentstate/fc-fixture}
 FC_FIXTURE=${AGENTVFS_FC_FIXTURE:-$B/fixtures/fc-fixture}
+if [[ -n ${PHASE0_P0_ROOTFS_SRC:-} ]]; then
+  P0_ROOTFS_SRC=$PHASE0_P0_ROOTFS_SRC
+elif [[ -x /mnt/disk/agentstate/rootfs/p162__mem/bin/bash ]]; then
+  P0_ROOTFS_SRC=/mnt/disk/agentstate/rootfs/p162__mem
+else
+  P0_ROOTFS_SRC=$FC_FIXTURE/p162__mem/rootfs
+fi
 FC_BIN=${FC_BIN:-}
 MEASURE_INSTANCE=${PHASE0_MEASURE_INSTANCE:-p162__mem}
+GATE14_INSTANCE=${PHASE0_GATE14_INSTANCE:-$MEASURE_INSTANCE}
 MEASURE_SHAPE=${PHASE0_MEASURE_SHAPE:-linear}
 MEASURE_FROZEN=${PHASE0_MEASURE_FROZEN:-/mnt/disk/pando-sandbox-opt/p162-frozen}
 PHASE0_BUILD_RELEASE=${PHASE0_BUILD_RELEASE:-1}
@@ -61,6 +89,10 @@ BUILD_LOGGED=0
 
 mkdir -p "$LOGS" "$OUT" "$EVIDENCE" "$STATUS" "$TMP" "$TARGET" \
          "$SANDBOX_BASE" "$SOCKETS" "$B/evidence" "$B/fixtures"
+if [[ ${#TMP} -gt 31 ]]; then
+  printf '[gate49] WARNING: TMPDIR %s is %d bytes (>31); tests that build UNIX sockets under it may hit SUN_LEN\n' \
+    "$TMP" "${#TMP}" | tee -a "$LOGS/runner.log" >&2
+fi
 
 log() {
   printf '[gate49 %s] %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$LOGS/runner.log"
@@ -112,7 +144,11 @@ uffd_reason() {
   local perm sys
   perm=$(ls -l /dev/userfaultfd 2>&1 || true)
   sys=$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo '?')
-  printf '/dev/userfaultfd not rw (%s; vm.unprivileged_userfaultfd=%s; no sudo in this runner)' "$perm" "$sys"
+  if uffd_ok; then
+    printf 'available (%s; vm.unprivileged_userfaultfd=%s; no sudo in this runner)' "$perm" "$sys"
+  else
+    printf '/dev/userfaultfd not rw (%s; vm.unprivileged_userfaultfd=%s; no sudo in this runner)' "$perm" "$sys"
+  fi
 }
 
 kvm_ok() {
@@ -216,33 +252,56 @@ hash_tree() { # <label> <dir> <out>
   printf '%s\t%s\t%s\t%s\n' "$label" "$dir" "$h" "$n" >> "$out"
 }
 
-stage_preflight() {
-  local logf="$LOGS/preflight.log"
-  : > "$logf"
-  log "preflight: preparing $B"
-  mkdir -p "$P0" "$SANDBOX_BASE" "$SOCKETS" "$TMP" "$OUT" "$EVIDENCE"
-  if [[ ! -e $P0/vmlinuz ]]; then
-    if [[ -d $P0_SRC ]]; then
-      log "preflight: copying P0 fixture $P0_SRC -> $P0"
-      cp -a "$P0_SRC/." "$P0/" >>"$logf" 2>&1
-    else
-      log "preflight: P0 source missing: $P0_SRC"
-    fi
+PREP_KIND=""
+PREP_RC=0
+PREP_MSG=""
+
+prep_reset() {
+  PREP_KIND=""
+  PREP_RC=0
+  PREP_MSG=""
+}
+
+prep_blocked() {
+  PREP_KIND=BLOCKED
+  PREP_RC=2
+  PREP_MSG="missing prerequisite: $*"
+  return 2
+}
+
+prep_failed() {
+  local rc=$1
+  shift
+  PREP_KIND=FAIL
+  PREP_RC=$rc
+  PREP_MSG="$* (rc=$rc)"
+  return "$rc"
+}
+
+prep_fail_report() { # <rc>
+  local prc=$1
+  if [[ ${PREP_KIND:-} == FAIL ]]; then
+    write_status preflight FAIL "${PREP_RC:-1}" "${PREP_MSG:-preflight preparation command failed}"
+    return $?
   fi
-  if [[ $FC_FIXTURE == "$B/fixtures/fc-fixture" && \
-        ! -e $FC_FIXTURE/fsdig8__pytest-5631/boot.rafs && -d $FC_FIXTURE_SRC ]]; then
-    log "preflight: copying fc fixture $FC_FIXTURE_SRC -> $FC_FIXTURE"
-    mkdir -p "$FC_FIXTURE"
-    cp -a "$FC_FIXTURE_SRC/." "$FC_FIXTURE/" >>"$logf" 2>&1
+  if [[ ${PREP_KIND:-} == BLOCKED ]]; then
+    write_status preflight BLOCKED 2 "${PREP_MSG:-missing preflight prerequisite}"
+    return 0
   fi
-  mkdir -p "$P0/workbench/bin"
-  local b
-  for b in sqlite3 mini_build exec_probe vfs_bench wfile; do
-    if [[ -x $P0/rootfs/usr/local/bin/$b && ! -e $P0/workbench/bin/$b ]]; then
-      cp -a "$P0/rootfs/usr/local/bin/$b" "$P0/workbench/bin/$b" >>"$logf" 2>&1
-    fi
-  done
-  mkdir -p "$TOOLS"
+  write_status preflight FAIL "$prc" "preflight preparation failed without classification (rc=$prc)"
+  return $?
+}
+
+prepare_tools() { # [logf]
+  local logf=${1:-"$LOGS/preflight.log"}
+  prep_reset
+  local rc=0
+  mkdir -p "$TOOLS" "$LOGS" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "failed to create tools/log directories"
+    return "$rc"
+  fi
   local tool_pair name src
   for tool_pair in \
     "cas-digest:$PHASE0_FALLBACK_REPO/build/cas-digest" \
@@ -251,14 +310,416 @@ stage_preflight() {
     name=${tool_pair%%:*}
     src=${tool_pair#*:}
     if [[ ! -x $TOOLS/$name && -x $src ]]; then
-      cp -a "$src" "$TOOLS/$name" >>"$logf" 2>&1 || true
+      cp -a "$src" "$TOOLS/$name" >>"$logf" 2>&1
+      rc=$?
+      if [[ $rc -ne 0 ]]; then
+        rm -f "$TOOLS/$name" >>"$logf" 2>&1 || true
+        prep_failed "$rc" "copying tool $src -> $TOOLS/$name failed"
+        return "$rc"
+      fi
     fi
   done
+  return 0
+}
+
+prepare_p0_rootfs() { # <logf>
+  local logf=$1
+  prep_reset
+  local src=$P0_ROOTFS_SRC
+  local marker="$P0/.p0-rootfs-source"
+  local have=""
+  [[ -f $marker ]] && have=$(cat "$marker" 2>/dev/null || true)
+  if [[ $have == "$src" ]] && \
+     [[ -x $P0/rootfs/bin/bash && -x $P0/rootfs/lib64/ld-linux-x86-64.so.2 && \
+        -x $P0/rootfs/usr/bin/env && -x $P0/rootfs/usr/bin/sha256sum ]]; then
+    return 0
+  fi
+  if [[ ! -x $src/bin/bash || ! -x $src/lib64/ld-linux-x86-64.so.2 || \
+        ! -x $src/usr/bin/env || ! -x $src/usr/bin/sha256sum ]]; then
+    prep_blocked "complete P0 rootfs source $src (needs bin/bash, lib64/ld-linux-x86-64.so.2, usr/bin/env, usr/bin/sha256sum)"
+    return 2
+  fi
+  log "preflight: replacing P0 rootfs with complete rootfs $src"
+  local rc=0
+  rm -rf "$P0/rootfs" "$P0/rootfs-10x" "$P0/blobs" "$P0/blobs-10x" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "removing stale P0 rootfs/blobs failed"
+    return "$rc"
+  fi
+  rm -f "$P0/boot.rafs" "$P0/boot-workbench.rafs" \
+        "$P0/boot-workbench-10x.rafs" "$P0/rootfs.ext4" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "removing stale P0 RAFS/ext4 images failed"
+    return "$rc"
+  fi
+  mkdir -p "$P0/rootfs" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "creating $P0/rootfs failed"
+    return "$rc"
+  fi
+  cp -a "$src/." "$P0/rootfs/" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "copying complete rootfs $src -> $P0/rootfs failed"
+    return "$rc"
+  fi
+  printf 'VERSION_1_ORIGINAL\n' > "$P0/rootfs/p0probe" 2>>"$logf"
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "writing $P0/rootfs/p0probe failed"
+    return "$rc"
+  fi
+  chmod 644 "$P0/rootfs/p0probe" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "chmod $P0/rootfs/p0probe failed"
+    return "$rc"
+  fi
+  printf '%s\n' "$src" > "$marker" 2>>"$logf"
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "writing $marker failed"
+    return "$rc"
+  fi
+  return 0
+}
+
+prepare_p0_kernel() { # <logf>
+  local logf=$1
+  prep_reset
+  local host_kver guest_kver mod_ver rc=0
+  host_kver=$(uname -r)
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_failed "$rc" "uname -r failed"
+    return "$rc"
+  fi
+  if [[ ! -e $P0/vmlinuz ]]; then
+    prep_blocked "P0/vmlinuz absent in $P0"
+    return 2
+  fi
+  guest_kver=$(file -b "$P0/vmlinuz" 2>/dev/null \
+    | grep -oE 'version [0-9][0-9.]*-[0-9]+-generic' | awk '{print $2}' | head -1)
+  local mod="$P0/irfs2/lib/modules/virtiofs.ko"
+  mod_ver=$(modinfo -F vermagic "$mod" 2>/dev/null | awk '{print $1}' || true)
+  if [[ $guest_kver == "$host_kver" && $mod_ver == "$host_kver" ]]; then
+    return 0
+  fi
+  log "preflight: P0 guest kernel/module ($guest_kver/$mod_ver) != host $host_kver; aligning"
+  if [[ $guest_kver != "$host_kver" ]]; then
+    local ksrc=${PHASE0_P0_KERNEL_SRC:-}
+    local ktmp=""
+    if [[ -n $ksrc && ! -r $ksrc ]]; then
+      prep_blocked "PHASE0_P0_KERNEL_SRC=$ksrc is not readable"
+      return 2
+    fi
+    if [[ -z $ksrc ]]; then
+      if [[ -r /boot/vmlinuz-$host_kver ]]; then
+        ksrc=/boot/vmlinuz-$host_kver
+      else
+        local deb=""
+        deb=$(ls /var/cache/apt/archives/linux-image-${host_kver}_*.deb 2>/dev/null | head -1 || true)
+        if [[ -n $deb ]]; then
+          ktmp="$TOOLS/kernel-extract"
+          rm -rf "$ktmp" >>"$logf" 2>&1
+          rc=$?
+          if [[ $rc -ne 0 ]]; then
+            prep_failed "$rc" "cleaning kernel extraction dir $ktmp failed"
+            return "$rc"
+          fi
+          mkdir -p "$ktmp" >>"$logf" 2>&1
+          rc=$?
+          if [[ $rc -ne 0 ]]; then
+            prep_failed "$rc" "creating kernel extraction dir $ktmp failed"
+            return "$rc"
+          fi
+          dpkg-deb -x "$deb" "$ktmp" >>"$logf" 2>&1
+          rc=$?
+          if [[ $rc -ne 0 ]]; then
+            rm -rf "$ktmp" >>"$logf" 2>&1 || true
+            prep_failed "$rc" "dpkg-deb -x $deb failed"
+            return "$rc"
+          fi
+          ksrc="$ktmp/boot/vmlinuz-$host_kver"
+          if [[ ! -r $ksrc ]]; then
+            rm -rf "$ktmp" >>"$logf" 2>&1 || true
+            prep_failed 1 "dpkg-deb -x $deb produced no readable $ksrc"
+            return 1
+          fi
+        fi
+      fi
+    fi
+    if [[ -z $ksrc || ! -r $ksrc ]]; then
+      rm -rf "$ktmp" >>"$logf" 2>&1 || true
+      prep_blocked "matching guest kernel vmlinuz-$host_kver unavailable (no readable /boot image, apt cache deb, or PHASE0_P0_KERNEL_SRC)"
+      return 2
+    fi
+    cp "$ksrc" "$P0/vmlinuz.tmp" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f "$P0/vmlinuz.tmp" >>"$logf" 2>&1 || true
+      rm -rf "$ktmp" >>"$logf" 2>&1 || true
+      prep_failed "$rc" "copying guest kernel $ksrc -> $P0/vmlinuz failed"
+      return "$rc"
+    fi
+    chmod 600 "$P0/vmlinuz.tmp" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f "$P0/vmlinuz.tmp" >>"$logf" 2>&1 || true
+      rm -rf "$ktmp" >>"$logf" 2>&1 || true
+      prep_failed "$rc" "chmod $P0/vmlinuz.tmp failed"
+      return "$rc"
+    fi
+    mv "$P0/vmlinuz.tmp" "$P0/vmlinuz" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f "$P0/vmlinuz.tmp" >>"$logf" 2>&1 || true
+      rm -rf "$ktmp" >>"$logf" 2>&1 || true
+      prep_failed "$rc" "installing $P0/vmlinuz failed"
+      return "$rc"
+    fi
+    rm -rf "$ktmp" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "cleaning kernel extraction dir $ktmp failed"
+      return "$rc"
+    fi
+    log "preflight: P0/vmlinuz updated to $host_kver"
+  fi
+  if [[ $mod_ver != "$host_kver" ]]; then
+    local msrc=""
+    msrc=$(find "/lib/modules/$host_kver" -name 'virtiofs.ko*' 2>/dev/null | head -1 || true)
+    if [[ -z $msrc ]]; then
+      prep_blocked "no virtiofs.ko module for host $host_kver under /lib/modules"
+      return 2
+    fi
+    mkdir -p "$(dirname "$mod")" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "creating $(dirname "$mod") failed"
+      return "$rc"
+    fi
+    local mtmp="$TOOLS/virtiofs.ko.tmp"
+    case "$msrc" in
+      *.zst) zstd -dq -c "$msrc" > "$mtmp" 2>>"$logf" ;;
+      *.xz)  xz -dc "$msrc" > "$mtmp" 2>>"$logf" ;;
+      *.gz)  gzip -dc "$msrc" > "$mtmp" 2>>"$logf" ;;
+      *)     cp "$msrc" "$mtmp" >>"$logf" 2>&1 ;;
+    esac
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f "$mtmp" >>"$logf" 2>&1 || true
+      prep_failed "$rc" "decompressing module $msrc failed"
+      return "$rc"
+    fi
+    mv "$mtmp" "$mod" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f "$mtmp" >>"$logf" 2>&1 || true
+      prep_failed "$rc" "installing $mod failed"
+      return "$rc"
+    fi
+    log "preflight: P0/irfs2 virtiofs.ko updated to $host_kver from $msrc"
+  fi
+  return 0
+}
+
+prepare_p0_probes() { # <logf>
+  local logf=$1
+  prep_reset
+  local p0fix="$P0/rootfs/p0fix"
+  local changed=0 rc=0
+  if [[ ! -e $p0fix/orig || ! -e $p0fix/hardlink || ! -L $p0fix/symlink || \
+        ! -p $p0fix/fifo || ! -S $p0fix/sock ]]; then
+    log "preflight: creating P0 p0fix probes in $p0fix"
+    rm -rf "$p0fix" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "removing stale $p0fix failed"
+      return "$rc"
+    fi
+    mkdir -p "$p0fix" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "creating $p0fix failed"
+      return "$rc"
+    fi
+    (
+      set -e
+      cd "$p0fix" || exit 1
+      printf 'payload\n' > orig
+      ln orig hardlink
+      ln -s orig symlink
+      mkfifo fifo
+      python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("sock")'
+    ) >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "creating P0 p0fix probes failed"
+      return "$rc"
+    fi
+    changed=1
+  fi
+  local xattr_now
+  xattr_now=$(python3 -c 'import os,sys
+try: sys.stdout.write(os.getxattr(sys.argv[1], "user.gate2").decode())
+except OSError: pass' "$p0fix/xattrprobe" 2>/dev/null || true)
+  if [[ $xattr_now != "gate2-xattr-value" ]]; then
+    log "preflight: preparing P0 p0fix xattr probe"
+    printf 'xattr probe content\n' > "$p0fix/xattrprobe" 2>>"$logf"
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "writing $p0fix/xattrprobe failed"
+      return "$rc"
+    fi
+    python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.gate2", sys.argv[2].encode())' \
+      "$p0fix/xattrprobe" "gate2-xattr-value" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "setting user.gate2 xattr on $p0fix/xattrprobe failed"
+      return "$rc"
+    fi
+    changed=1
+  fi
+  if [[ $changed == 1 && -f $P0/boot-workbench.rafs ]]; then
+    log "preflight: P0 p0fix changed; removing stale $P0/boot-workbench.rafs to force repack"
+    rm -f "$P0/boot-workbench.rafs" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      prep_failed "$rc" "removing stale $P0/boot-workbench.rafs failed"
+      return "$rc"
+    fi
+  fi
+  return 0
+}
+
+stage_preflight() {
+  local logf="$LOGS/preflight.log"
+  local rc=0
+  : > "$logf" 2>/dev/null
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    write_status preflight FAIL "$rc" "cannot create preflight log $logf (rc=$rc)"
+    return $?
+  fi
+  log "preflight: preparing $B"
+  mkdir -p "$P0" "$SANDBOX_BASE" "$SOCKETS" "$TMP" "$OUT" "$EVIDENCE" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    write_status preflight FAIL "$rc" "creating preflight directories failed (rc=$rc see $logf)"
+    return $?
+  fi
+  if [[ ! -e $P0/vmlinuz ]]; then
+    if [[ -d $P0_SRC ]]; then
+      log "preflight: copying P0 fixture $P0_SRC -> $P0"
+      cp -a "$P0_SRC/." "$P0/" >>"$logf" 2>&1
+      rc=$?
+      if [[ $rc -ne 0 ]]; then
+        write_status preflight FAIL "$rc" "copying P0 fixture $P0_SRC -> $P0 failed (rc=$rc see $logf)"
+        return $?
+      fi
+    else
+      log "preflight: P0 source missing: $P0_SRC"
+    fi
+  fi
+  if [[ $FC_FIXTURE == "$B/fixtures/fc-fixture" && \
+        ! -e $FC_FIXTURE/fsdig8__pytest-5631/boot.rafs && -d $FC_FIXTURE_SRC ]]; then
+    log "preflight: copying fc fixture $FC_FIXTURE_SRC -> $FC_FIXTURE"
+    mkdir -p "$FC_FIXTURE" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      write_status preflight FAIL "$rc" "creating fc fixture dir $FC_FIXTURE failed (rc=$rc see $logf)"
+      return $?
+    fi
+    cp -a "$FC_FIXTURE_SRC/." "$FC_FIXTURE/" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      write_status preflight FAIL "$rc" "copying fc fixture $FC_FIXTURE_SRC -> $FC_FIXTURE failed (rc=$rc see $logf)"
+      return $?
+    fi
+  fi
+  if [[ ! -x $P0/irfs2/bin/xattr_probe && -x $P0_SRC/irfs2/bin/xattr_probe ]]; then
+    mkdir -p "$P0/irfs2/bin" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      write_status preflight FAIL "$rc" "creating $P0/irfs2/bin failed (rc=$rc see $logf)"
+      return $?
+    fi
+    cp -a "$P0_SRC/irfs2/bin/xattr_probe" "$P0/irfs2/bin/xattr_probe" >>"$logf" 2>&1
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+      write_status preflight FAIL "$rc" "copying xattr_probe $P0_SRC/irfs2/bin/xattr_probe failed (rc=$rc see $logf)"
+      return $?
+    fi
+  fi
+  mkdir -p "$P0/workbench/bin" >>"$logf" 2>&1
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    write_status preflight FAIL "$rc" "creating $P0/workbench/bin failed (rc=$rc see $logf)"
+    return $?
+  fi
+  local b
+  for b in sqlite3 mini_build exec_probe vfs_bench wfile; do
+    if [[ -x $P0/rootfs/usr/local/bin/$b && ! -e $P0/workbench/bin/$b ]]; then
+      cp -a "$P0/rootfs/usr/local/bin/$b" "$P0/workbench/bin/$b" >>"$logf" 2>&1
+      rc=$?
+      if [[ $rc -ne 0 ]]; then
+        write_status preflight FAIL "$rc" "copying workbench binary $b failed (rc=$rc see $logf)"
+        return $?
+      fi
+    fi
+  done
+  prepare_tools "$logf"
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_fail_report "$rc"
+    return $?
+  fi
   resolve_fc || true
   resolve_upstream_nydusd || true
   resolve_nydus_image || true
   [[ -n ${FC_BIN:-} ]] && export FC_BIN
   export_common_env
+
+  # Complete the P0 fixture: gate9c/gate9d switch_root into the layer and
+  # need a full rootfs (bash/loader/coreutils), the p0fix probe set and the
+  # workbench RAFS image (gate3-init/bench corpus/probes) in addition to the
+  # base boot.rafs. Missing prerequisites are BLOCKED; executed preparation
+  # command failures are FAIL with their nonzero rc propagated to main.
+  prepare_p0_rootfs "$logf"
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_fail_report "$rc"
+    return $?
+  fi
+  prepare_p0_kernel "$logf"
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_fail_report "$rc"
+    return $?
+  fi
+  prepare_p0_probes "$logf"
+  rc=$?
+  if [[ $rc -ne 0 ]]; then
+    prep_fail_report "$rc"
+    return $?
+  fi
+  if [[ -z ${NYDUS_IMAGE_BIN:-} || ! -x $NYDUS_IMAGE_BIN || ! -d $P0/rootfs/usr ]]; then
+    write_status preflight BLOCKED 2 "missing prerequisite: cannot build workbench fixture: nydus-image=${NYDUS_IMAGE_BIN:-missing} or $P0/rootfs/usr missing"
+    return 0
+  fi
+  log "preflight: ensuring workbench fixture under $P0"
+  local wrc=0
+  OUT="$P0" CARGO_TARGET_DIR="$TARGET" NYDUS_IMAGE_BIN="$NYDUS_IMAGE_BIN" \
+    NYDUS_IMAGE="$NYDUS_IMAGE_BIN" \
+    bash "$ROOT/scripts/build-workbench-fixture.sh" >>"$logf" 2>&1 || wrc=$?
+  if [[ $wrc -ne 0 ]]; then
+    write_status preflight FAIL "$wrc" "workbench fixture build failed rc=$wrc see $logf"
+    return $?
+  fi
 
   local kvm=0 uffd=0 docker_ok=0
   kvm_ok && kvm=1
@@ -303,8 +764,11 @@ stage_preflight() {
   # fixture hashes: key files plus deterministic tree manifests
   {
     hash_files /dev/stdout \
-      "$P0/vmlinuz" "$P0/boot.rafs" "$P0/irfs2/bin/busybox" \
+      "$P0/vmlinuz" "$P0/boot.rafs" "$P0/boot-workbench.rafs" \
+      "$P0/irfs2/bin/busybox" "$P0/irfs2/bin/xattr_probe" \
       "$P0/irfs2/lib/modules/virtiofs.ko" "$P0/rootfs/p0probe" \
+      "$P0/rootfs/p0fix/orig" "$P0/rootfs/p0fix/hardlink" \
+      "$P0/rootfs/p0fix/xattrprobe" "$P0/workbench/bench.tar" \
       "$FC_FIXTURE/vmlinuz" "$FC_FIXTURE/irfs.cpio.gz" \
       "$FC_FIXTURE/fsdig8__pytest-5631/boot.rafs" \
       "$FC_FIXTURE/p162__mem/boot.rafs" \
@@ -317,12 +781,19 @@ stage_preflight() {
   } > "$EVIDENCE/fixture-hashes.txt" 2>>"$logf"
   local missing=""
   local f
-  for f in "$P0/vmlinuz" "$P0/boot.rafs" "$P0/irfs2/bin/busybox" \
-           "$P0/irfs2/lib/modules/virtiofs.ko" "$P0/rootfs/p0probe"; do
+  for f in "$P0/vmlinuz" "$P0/boot.rafs" "$P0/boot-workbench.rafs" \
+           "$P0/irfs2/bin/busybox" "$P0/irfs2/bin/xattr_probe" \
+           "$P0/irfs2/lib/modules/virtiofs.ko" "$P0/rootfs/p0probe" \
+           "$P0/rootfs/p0fix/orig" "$P0/rootfs/p0fix/hardlink" \
+           "$P0/rootfs/p0fix/xattrprobe" "$P0/workbench/bench.tar"; do
     [[ -e $f ]] || missing="$missing $f"
   done
+  [[ -L $P0/rootfs/p0fix/symlink ]] || missing="$missing $P0/rootfs/p0fix/symlink"
+  [[ -p $P0/rootfs/p0fix/fifo ]] || missing="$missing $P0/rootfs/p0fix/fifo"
+  [[ -S $P0/rootfs/p0fix/sock ]] || missing="$missing $P0/rootfs/p0fix/sock"
   [[ -n $(ls -A "$P0/blobs" 2>/dev/null) ]] || missing="$missing $P0/blobs(empty)"
   for f in "$FC_FIXTURE/fsdig8__pytest-5631/boot.rafs" \
+           "$FC_FIXTURE/$GATE14_INSTANCE/boot.rafs" \
            "$FC_FIXTURE/irfs.cpio.gz" "$FC_FIXTURE/vmlinuz"; do
     [[ -e $f ]] || missing="$missing $f"
   done
@@ -723,8 +1194,9 @@ stage_gate14() {
     record_uffd_blocked_gate gate14 "agentvfs-fc prepare requires /dev/userfaultfd before any cell"
     return
   fi
-  if [[ ! -e $FC_FIXTURE/fsdig8__pytest-5631/boot.rafs ]]; then
-    write_status gate14 BLOCKED 2 "fixture missing: $FC_FIXTURE/fsdig8__pytest-5631/boot.rafs"
+  local g14_inst=$GATE14_INSTANCE
+  if [[ ! -e $FC_FIXTURE/$g14_inst/boot.rafs ]]; then
+    write_status gate14 BLOCKED 2 "fixture missing: $FC_FIXTURE/$g14_inst/boot.rafs"
     return
   fi
   local logf="$LOGS/gate14.log"
@@ -732,15 +1204,50 @@ stage_gate14() {
   rm -rf "$gdir"
   mkdir -p "$gdir"
   local rc=0
-  log "gate14: single legacy cell ${MEASURE_INSTANCE} linear (UFFD available)"
+  # gate14's harness resolves its default frozen trajectory inside the repo
+  # worktree. Synthetic/extra instance trajectories (e.g. p162__mem) live in
+  # the external MEASURE_FROZEN dir; when the repo worktree lacks one, stage a
+  # byte-identical gate14+harness copy under the evidence root (symlinked
+  # benchmark files, external frozen symlink) so the script's REPO resolves
+  # there without writing into the repository.
+  local g14_root="$ROOT"
+  local g14_script="$ROOT/scripts/gate14-agent-state-matrix.sh"
+  local frozen_repo="$ROOT/benchmarks/trajectory-gen/frozen/$g14_inst.steps.jsonl"
+  local frozen_ext="$MEASURE_FROZEN/$g14_inst.steps.jsonl"
+  if [[ ! -e $frozen_repo && -e $frozen_ext ]]; then
+    local shadow="$gdir/shadow-repo"
+    rm -rf "$shadow"
+    mkdir -p "$shadow/scripts" "$shadow/benchmarks/agent-state" \
+             "$shadow/benchmarks/trajectory-gen/frozen"
+    cp "$ROOT/scripts/gate14-agent-state-matrix.sh" \
+       "$shadow/scripts/gate14-agent-state-matrix.sh"
+    local entry base
+    for entry in "$ROOT/benchmarks/agent-state"/*; do
+      base=$(basename "$entry")
+      [[ $base == "__pycache__" || $base == harness.py ]] && continue
+      ln -s "$entry" "$shadow/benchmarks/agent-state/$base"
+    done
+    cp "$ROOT/benchmarks/agent-state/harness.py" "$shadow/benchmarks/agent-state/harness.py"
+    for entry in "$ROOT/benchmarks/trajectory-gen/frozen"/*; do
+      base=$(basename "$entry")
+      ln -s "$entry" "$shadow/benchmarks/trajectory-gen/frozen/$base"
+    done
+    ln -s "$frozen_ext" "$shadow/benchmarks/trajectory-gen/frozen/$g14_inst.steps.jsonl"
+    g14_root="$shadow"
+    g14_script="$shadow/scripts/gate14-agent-state-matrix.sh"
+    log "gate14: repo frozen missing $g14_inst.steps.jsonl; using external $frozen_ext via shadow root $shadow"
+  fi
+  log "gate14: single legacy cell ${g14_inst} linear (UFFD available)"
   (
-    cd "$ROOT" || exit 1
+    cd "$g14_root" || exit 1
     OUT="$gdir" GATE14_SKIP_REGRESSION=1 GATE14_RUNS=1 GATE14_VERIF=0 \
-      GATE14_INSTANCES="$MEASURE_INSTANCE" GATE14_ARMS=agentvfs-fc \
+      GATE14_INSTANCES="$g14_inst" GATE14_ARMS=agentvfs-fc \
       GATE14_SHAPES=linear \
+      AGENTVFS_FC_DAX="${PHASE0_MEASURE_DAX:-0}" \
+      AGENTVFS_FC_DAX_SHARED_CACHE="${PHASE0_MEASURE_DAX_SHARED_CACHE:-0}" \
       CARGO_TARGET_DIR="$TARGET" TMPDIR="$TMP" \
       PYTHONDONTWRITEBYTECODE=1 \
-      bash scripts/gate14-agent-state-matrix.sh
+      bash "$g14_script"
   ) >"$logf" 2>&1 || rc=$?
   if [[ $rc -eq 0 ]] && grep -q 'GATE14_PASS' "$logf"; then
     write_status gate14 PASS 0 "$(grep 'GATE14_PASS' "$logf" | tail -1)"
@@ -965,6 +1472,7 @@ stage_measure() {
       export AGENTVFS_FC_RESTORE=uffd
     fi
     export AGENTVFS_FC_DAX="${PHASE0_MEASURE_DAX:-0}"
+    export AGENTVFS_FC_DAX_SHARED_CACHE="${PHASE0_MEASURE_DAX_SHARED_CACHE:-0}"
     python3 benchmarks/agent-state/phase0_measure.py \
       --adapter agentvfs-fc --instance "$MEASURE_INSTANCE" \
       --shape "$MEASURE_SHAPE" --out-dir "$outdir" \
@@ -1019,6 +1527,7 @@ abba_one() { # <label> <mode> <metrics:0|1> <outroot> <fixture>
       export AGENTVFS_FC_RESTORE=uffd
     fi
     export AGENTVFS_FC_DAX="${PHASE0_MEASURE_DAX:-0}"
+    export AGENTVFS_FC_DAX_SHARED_CACHE="${PHASE0_MEASURE_DAX_SHARED_CACHE:-0}"
     python3 benchmarks/agent-state/harness.py \
       --adapter agentvfs-fc --instance "$MEASURE_INSTANCE" \
       --shape "$MEASURE_SHAPE" --out-dir "$cellroot" \
@@ -1358,6 +1867,7 @@ stage_selftest() {
   }
   selftest_bg_env() { # <case-dir>
     export PHASE0_BASE="$1" PHASE0_P0="$P0" PHASE0_P0_SRC="$P0_SRC"
+    export PHASE0_P0_ROOTFS_SRC="$P0_ROOTFS_SRC"
     export AGENTVFS_FC_FIXTURE="$FC_FIXTURE" FC_BIN="${FC_BIN:-}"
     export PHASE0_SKIP_GATE9C=1
   }
@@ -1431,10 +1941,63 @@ PY
   printf 'blocked_only\t0\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
 
+  # 5) executed preflight preparation failure (build-workbench bash fails 9)
+  #    must be FAIL with rc 9, propagate through main, and still run summary
+  d="$root/preflight-exec-fail"
+  prep_selftest_case "$d"
+  mkdir -p "$d/p0/rootfs/bin" "$d/p0/rootfs/lib64" "$d/p0/rootfs/usr/bin" \
+           "$d/p0/irfs2/lib/modules" "$d/bin"
+  printf '%s\n' "$P0_ROOTFS_SRC" > "$d/p0/.p0-rootfs-source"
+  ln -s "$P0_ROOTFS_SRC/bin/bash" "$d/p0/rootfs/bin/bash"
+  ln -s "$P0_ROOTFS_SRC/lib64/ld-linux-x86-64.so.2" "$d/p0/rootfs/lib64/ld-linux-x86-64.so.2"
+  ln -s "$P0_ROOTFS_SRC/usr/bin/env" "$d/p0/rootfs/usr/bin/env"
+  ln -s "$P0_ROOTFS_SRC/usr/bin/sha256sum" "$d/p0/rootfs/usr/bin/sha256sum"
+  cp "$P0/vmlinuz" "$d/p0/vmlinuz"
+  cp "$P0/irfs2/lib/modules/virtiofs.ko" "$d/p0/irfs2/lib/modules/virtiofs.ko"
+  printf '#!/bin/sh\necho selftest-build-workbench-fail >&2\nexit 9\n' > "$d/bin/bash"
+  chmod +x "$d/bin/bash"
+  rc=0
+  (selftest_bg_env "$d"
+   export PHASE0_P0="$d/p0" PHASE0_P0_SRC="$d/no-p0-src"
+   export PATH="$d/bin:$PATH"
+   /bin/bash "$script" preflight summary) > "$root/preflight-exec-fail.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 9 ]] || ok=0
+  [[ $(cut -f1 "$d/status/preflight.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/preflight.status" 2>/dev/null) == 9 ]] || ok=0
+  grep -q 'workbench fixture build failed rc=9' "$d/status/preflight.status" 2>/dev/null || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  grep -q 'continuing requested stages' "$root/preflight-exec-fail.log" || ok=0
+  python3 - "$d/evidence/phase0-baseline-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["preflight"]["status"] == "FAIL", doc["stages"]["preflight"]
+assert doc["stages"]["preflight"]["rc"] == 9, doc["stages"]["preflight"]
+PY
+  printf 'preflight_exec_fail\t9\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+
+  # 6) real missing prerequisite (no complete P0 rootfs source) is BLOCKED,
+  #    not FAIL, and does not make main exit nonzero
+  d="$root/preflight-blocked-missing"
+  prep_selftest_case "$d"
+  rc=0
+  (selftest_bg_env "$d"
+   export PHASE0_P0="$d/p0" PHASE0_P0_SRC="$d/no-p0-src"
+   export PHASE0_P0_ROOTFS_SRC="$d/no-rootfs-src"
+   /bin/bash "$script" preflight summary) > "$root/preflight-blocked-missing.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 0 ]] || ok=0
+  [[ $(cut -f1 "$d/status/preflight.status" 2>/dev/null) == BLOCKED ]] || ok=0
+  grep -q 'missing prerequisite' "$d/status/preflight.status" 2>/dev/null || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  printf 'preflight_blocked_missing\t0\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
+
   if [[ $failures -eq 0 ]]; then
-    write_status selftest PASS 0 "cases=4 failures=0 evidence=$tsv"
+    write_status selftest PASS 0 "cases=6 failures=0 evidence=$tsv"
   else
-    write_status selftest FAIL 1 "cases=4 failures=$failures evidence=$tsv"
+    write_status selftest FAIL 1 "cases=6 failures=$failures evidence=$tsv"
   fi
 }
 
@@ -1477,6 +2040,9 @@ main() {
     stages=(preflight contract rust clippy build host gates measure abba summary)
   fi
   local overall=0 stage_rc=0 s
+  # Copy external tools first so path resolution prefers the evidence-local
+  # copies under $TOOLS over the fallback checkout.
+  prepare_tools
   # Always resolve common paths up front.
   resolve_fc || true
   resolve_upstream_nydusd || true

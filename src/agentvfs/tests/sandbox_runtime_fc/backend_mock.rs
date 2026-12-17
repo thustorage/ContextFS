@@ -1181,22 +1181,12 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
     bind_stale_socket(&paths.nydusd_api_socket);
     bind_stale_socket(&paths.firecracker_api_socket);
     let (_, orphan_id) = spawn_orphan_sleep();
-    let (keep_pid, keep_id) = spawn_orphan_sleep();
-    let fake_reused = ProcessIdentity {
-        pid: keep_id.pid,
-        start_time_ticks: keep_id.start_time_ticks.wrapping_add(123_456),
-    };
     let record = ProcessStateRecord::new("sb-orphan")
         .with_generation(1)
         .with_process(
             ProcessRecord::new("firecracker", "firecracker", ProcessStateStatus::Running)
                 .with_identity(orphan_id)
                 .with_socket(paths.firecracker_api_socket.clone()),
-        )
-        .with_process(
-            ProcessRecord::new("nydusd", "nydusd", ProcessStateStatus::Running)
-                .with_identity(fake_reused)
-                .with_socket(paths.vhost_socket.clone()),
         );
     ProcessStateStore::in_dir(&slot_dir)
         .write(&record)
@@ -1217,7 +1207,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
     assert!(outcome.cas.head.is_none());
     assert!(outcome.cas.published.is_empty());
     assert!(outcome.cas.durable_manifests.is_empty());
-    assert_eq!(outcome.processes.len(), 2);
+    assert_eq!(outcome.processes.len(), 1);
     for process in &outcome.processes {
         assert_eq!(process.status, ProcessStateStatus::Stopped);
     }
@@ -1225,22 +1215,52 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         .processes
         .iter()
         .any(|process| process.identity == Some(orphan_id)));
-    assert!(outcome
-        .processes
-        .iter()
-        .any(|process| process.identity == Some(fake_reused)));
     assert!(
         wait_process_gone(&orphan_id, Duration::from_secs(3)),
         "matching orphan was not killed"
-    );
-    assert!(
-        process_is_alive(&keep_id),
-        "PID-reused identity was wrongly signalled"
     );
     assert!(!paths.vhost_socket.exists());
     assert!(!paths.nydusd_api_socket.exists());
     assert!(!paths.firecracker_api_socket.exists());
     assert!(!media.fifo.exists());
+
+    // A stale record whose PID was reused must never enter group cleanup or
+    // signal the unrelated process; recover returns a cleanup error instead.
+    let (keep_pid, keep_id) = spawn_orphan_sleep();
+    let fake_reused = ProcessIdentity {
+        pid: keep_id.pid,
+        start_time_ticks: keep_id.start_time_ticks.wrapping_add(123_456),
+    };
+    let record = ProcessStateRecord::new("sb-orphan")
+        .with_generation(1)
+        .with_process(
+            ProcessRecord::new("nydusd", "nydusd", ProcessStateStatus::Running)
+                .with_identity(fake_reused)
+                .with_socket(paths.vhost_socket.clone()),
+        );
+    ProcessStateStore::in_dir(&slot_dir)
+        .write(&record)
+        .expect("write reused state");
+    let reused_op = OperationId::new("rec-reused").unwrap();
+    let reused_call = BackendCall {
+        op_id: &reused_op,
+        handle: &sb,
+        config: &config,
+        paths: &paths,
+        last_published: None,
+        committed_checkpoints: &[],
+    };
+    let error = backend
+        .recover(&reused_call)
+        .expect_err("reused identity must fail cleanup");
+    assert!(
+        matches!(error, RuntimeError::InvalidRequest { ref reason } if reason.contains("reused")),
+        "expected PID-reuse error, got {error:?}"
+    );
+    assert!(
+        process_is_alive(&keep_id),
+        "PID-reused identity was wrongly signalled"
+    );
     kill_pid(keep_pid, libc::SIGKILL);
     assert!(wait_process_gone(&keep_id, Duration::from_secs(3)));
 
@@ -1441,22 +1461,12 @@ fn mock_direct_stop_and_kill_clean_recorded_orphans() {
     ensure_fifo(&media.fifo).unwrap();
     bind_stale_socket(&paths.firecracker_api_socket);
     let (_, kill_id) = spawn_orphan_sleep();
-    let (keep_pid, keep_id) = spawn_orphan_sleep();
-    let fake_reused = ProcessIdentity {
-        pid: keep_id.pid,
-        start_time_ticks: keep_id.start_time_ticks.wrapping_add(777),
-    };
     let record = ProcessStateRecord::new("sb-kill-orphan")
         .with_generation(1)
         .with_process(
             ProcessRecord::new("firecracker", "firecracker", ProcessStateStatus::Running)
                 .with_identity(kill_id)
                 .with_socket(paths.firecracker_api_socket.clone()),
-        )
-        .with_process(
-            ProcessRecord::new("nydusd", "nydusd", ProcessStateStatus::Running)
-                .with_identity(fake_reused)
-                .with_socket(paths.vhost_socket.clone()),
         );
     ProcessStateStore::in_dir(&slot_dir)
         .write(&record)
@@ -1472,18 +1482,49 @@ fn mock_direct_stop_and_kill_clean_recorded_orphans() {
         committed_checkpoints: &[],
     };
     let killed = backend.kill(&call).expect("kill orphans");
-    assert_eq!(killed.processes.len(), 2);
-    assert!(killed
-        .processes
-        .iter()
-        .all(|process| process.status == ProcessStateStatus::Stopped));
+    assert_eq!(killed.processes.len(), 1);
+    assert_eq!(killed.processes[0].status, ProcessStateStatus::Stopped);
     assert!(wait_process_gone(&kill_id, Duration::from_secs(3)));
+    assert!(!paths.firecracker_api_socket.exists());
+    assert!(!media.fifo.exists());
+
+    // A PID-reused record makes kill return a cleanup error without
+    // signalling the unrelated process.
+    let (keep_pid, keep_id) = spawn_orphan_sleep();
+    let fake_reused = ProcessIdentity {
+        pid: keep_id.pid,
+        start_time_ticks: keep_id.start_time_ticks.wrapping_add(777),
+    };
+    let record = ProcessStateRecord::new("sb-kill-orphan")
+        .with_generation(1)
+        .with_process(
+            ProcessRecord::new("nydusd", "nydusd", ProcessStateStatus::Running)
+                .with_identity(fake_reused)
+                .with_socket(paths.vhost_socket.clone()),
+        );
+    ProcessStateStore::in_dir(&slot_dir)
+        .write(&record)
+        .expect("write reused state");
+    let reused_op = OperationId::new("kill-reused").unwrap();
+    let reused_call = BackendCall {
+        op_id: &reused_op,
+        handle: &sb,
+        config: &config,
+        paths: &paths,
+        last_published: None,
+        committed_checkpoints: &[],
+    };
+    let error = backend
+        .kill(&reused_call)
+        .expect_err("reused identity must fail cleanup");
+    assert!(
+        matches!(error, RuntimeError::InvalidRequest { ref reason } if reason.contains("reused")),
+        "expected PID-reuse error, got {error:?}"
+    );
     assert!(
         process_is_alive(&keep_id),
         "PID-reused identity was signalled"
     );
-    assert!(!paths.firecracker_api_socket.exists());
-    assert!(!media.fifo.exists());
     kill_pid(keep_pid, libc::SIGKILL);
     assert!(wait_process_gone(&keep_id, Duration::from_secs(3)));
 }

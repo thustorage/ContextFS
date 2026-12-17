@@ -267,6 +267,85 @@ fn spawn_term_ignoring_leader() -> TermIgnoringLeader {
     }
 }
 
+struct LiveGroupLeader {
+    child: Option<Child>,
+    leader: ProcessIdentity,
+    descendant: ProcessIdentity,
+}
+
+impl LiveGroupLeader {
+    fn spawn() -> Self {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("sleep 300 >/dev/null 2>&1 & echo $!; while :; do sleep 0.05; done")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command.process_group(0);
+        let mut child = command.spawn().expect("spawn live leader");
+        let stdout = child.stdout.take().expect("live leader stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("read live descendant pid");
+        let descendant_pid: u32 = line.trim().parse().expect("live descendant pid");
+        let descendant = wait_for_identity(descendant_pid);
+        let leader_pid = child.id();
+        let leader = process_identity(leader_pid).expect("live leader identity");
+        assert_eq!(
+            proc_pgrp(descendant_pid),
+            Some(leader_pid),
+            "live descendant must share the leader's process group"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(matches!(
+            observe_process(&leader).expect("observe live leader"),
+            ProcessObservation::Running { .. }
+        ));
+        assert!(matches!(
+            observe_process(&descendant).expect("observe live descendant"),
+            ProcessObservation::Running { .. }
+        ));
+        Self {
+            child: Some(child),
+            leader,
+            descendant,
+        }
+    }
+
+    fn assert_both_running(&self) {
+        assert!(
+            matches!(
+                observe_process(&self.leader).expect("observe leader"),
+                ProcessObservation::Running { .. }
+            ),
+            "unrelated leader pid {} was signalled",
+            self.leader.pid
+        );
+        assert!(
+            matches!(
+                observe_process(&self.descendant).expect("observe descendant"),
+                ProcessObservation::Running { .. }
+            ),
+            "unrelated descendant pid {} was signalled",
+            self.descendant.pid
+        );
+    }
+}
+
+impl Drop for LiveGroupLeader {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::kill(-(self.leader.pid as libc::pid_t), libc::SIGKILL) };
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = wait_process_gone(&self.descendant, Duration::from_secs(2));
+    }
+}
+
 #[test]
 fn real_zombie_leader_stop_kill_recover_cleanup() {
     let _guard = serial_guard();
@@ -751,4 +830,106 @@ fn real_service_stop_fast_reaped_leader_with_term_ignoring_descendant() {
     assert_eq!(persisted.processes.len(), 1);
     assert_eq!(persisted.processes[0].status, ProcessStateStatus::Stopped);
     drop(service);
+}
+
+#[test]
+fn real_service_pid_reused_leader_with_group_descendants_not_signalled() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("zreuse");
+    let mock = prepare_mock_sandbox(&dir, &Timeouts::mock());
+    let base_config = mock.config;
+    let state_dir = mock.state_dir;
+    let specs = [
+        ("sb-zreuse-stop", "r1", OperationBody::Stop),
+        ("sb-zreuse-kill", "r2", OperationBody::Kill),
+        ("sb-zreuse-recover", "r3", OperationBody::Recover),
+    ];
+    let mut leaders = Vec::new();
+    let mut sandboxes = Vec::new();
+    for (id, prefix, operation) in &specs {
+        let leader = LiveGroupLeader::spawn();
+        let mut config = base_config.clone();
+        config.sandbox_dir = dir.path().join(format!("{prefix}sb"));
+        config.socket_dir = dir.path().join(format!("{prefix}s"));
+        config.store = dir.path().join(format!("{prefix}st"));
+        config.nydusd.cache_dir = Some(dir.path().join(format!("{prefix}cache")));
+        assert!(config.validate().is_ok());
+        fs::create_dir_all(&config.sandbox_dir).unwrap();
+        fs::create_dir_all(&config.socket_dir).unwrap();
+        let media = sandbox_media_paths(&config);
+        ensure_fifo(&media.fifo).unwrap();
+        let sockets = config.derived_sockets().unwrap();
+        bind_stale_socket(&sockets.vhost);
+        bind_stale_socket(&sockets.nydusd_api);
+        bind_stale_socket(&sockets.firecracker_api);
+        let fake_reused = ProcessIdentity {
+            pid: leader.leader.pid,
+            start_time_ticks: leader.leader.start_time_ticks.wrapping_add(1_000_000),
+        };
+        let digest = blake3::hash(id.as_bytes()).to_hex();
+        let slot_dir = state_dir.join(format!("sb-{}-1", &digest.as_str()[..24]));
+        fs::create_dir_all(&slot_dir).unwrap();
+        let cache = json!({
+            "format": 1,
+            "handle": {"sandbox_id": id, "generation": 1},
+            "state": "failed",
+            "config": serde_json::to_value(&config).unwrap(),
+            "last_published": null,
+            "cached_head": null,
+            "cached_receipt": null,
+        });
+        let record = ProcessStateRecord::new(*id)
+            .with_generation(1)
+            .with_process(
+                ProcessRecord::new("nydusd", "nydusd", ProcessStateStatus::Running)
+                    .with_identity(fake_reused)
+                    .with_socket(sockets.vhost.clone()),
+            )
+            .with_socket(sockets.firecracker_api.clone())
+            .with_cache(cache);
+        ProcessStateStore::in_dir(&slot_dir)
+            .write(&record)
+            .expect("write PID-reused state");
+        sandboxes.push((id.to_string(), slot_dir, fake_reused, operation.clone()));
+        leaders.push(leader);
+        let _ = sockets;
+    }
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service_backend: Arc<dyn SandboxBackend> = backend.clone();
+    let service = RuntimeService::open(RuntimeServiceConfig {
+        state_dir: state_dir.clone(),
+        backend: service_backend,
+    })
+    .expect("open service for PID-reuse safety");
+    for (index, (id, slot_dir, fake_reused, operation)) in sandboxes.iter().enumerate() {
+        let sb = handle(id, 1);
+        let response =
+            service.handle_request(request(&format!("zreuse-{index}"), &sb, operation.clone()));
+        let error = match response {
+            agentvfs::sandbox_runtime::RuntimeResponse::Error { error, .. } => error,
+            agentvfs::sandbox_runtime::RuntimeResponse::Ok { receipt, .. } => {
+                panic!("PID-reused {operation:?} must not succeed: {receipt:?}")
+            }
+        };
+        assert!(
+            matches!(&error, agentvfs::sandbox_runtime::RuntimeError::InvalidRequest { reason } if reason.contains("reused")),
+            "expected PID-reuse cleanup error for {operation:?}, got {error:?}"
+        );
+        leaders[index].assert_both_running();
+        let persisted = ProcessStateStore::in_dir(slot_dir)
+            .read()
+            .expect("read persisted state")
+            .expect("state present");
+        let cache = persisted.cache.clone().expect("cache preserved");
+        assert_eq!(
+            cache["state"],
+            json!("failed"),
+            "PID-reused {operation:?} must keep Failed, not Stopped"
+        );
+        assert!(cache["config"].is_object());
+        assert_eq!(persisted.processes.len(), 1);
+        assert_eq!(persisted.processes[0].identity, Some(*fake_reused));
+    }
+    drop(service);
+    drop(leaders);
 }

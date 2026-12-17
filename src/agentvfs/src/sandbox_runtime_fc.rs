@@ -1225,14 +1225,28 @@ enum IdentityLife {
     Gone,
     Running,
     Zombie,
+    PidReused { observed_start_time_ticks: u64 },
 }
 
 fn observed_life(identity: &ProcessIdentity) -> Result<IdentityLife, RuntimeError> {
     match observe_process(identity).map_err(RuntimeError::from)? {
-        ProcessObservation::Gone | ProcessObservation::PidReused { .. } => Ok(IdentityLife::Gone),
+        ProcessObservation::Gone => Ok(IdentityLife::Gone),
         ProcessObservation::Running { .. } => Ok(IdentityLife::Running),
         ProcessObservation::Zombie { .. } => Ok(IdentityLife::Zombie),
+        ProcessObservation::PidReused {
+            observed_start_time_ticks,
+            ..
+        } => Ok(IdentityLife::PidReused {
+            observed_start_time_ticks,
+        }),
     }
+}
+
+fn pid_reused_error(identity: &ProcessIdentity, observed_start_time_ticks: u64) -> RuntimeError {
+    RuntimeError::from(ProcessError::PidReused {
+        recorded: *identity,
+        observed_start_time_ticks,
+    })
 }
 
 fn proc_pgrp_and_state(pid: u32) -> Option<(char, u32)> {
@@ -1294,14 +1308,25 @@ fn signal_process_group(pgid: u32, signal: i32) -> Result<(), RuntimeError> {
     }
 }
 
-fn signal_identity_group_if_members(
+/// Signal the leader's process group only while the recorded leader identity
+/// is observed as Running or Zombie (its recorded start time still matches).
+/// A PID-reused identity is never allowed into any group signal or scan path.
+fn signal_group_for_live_identity(
     identity: &ProcessIdentity,
     signal: i32,
 ) -> Result<(), RuntimeError> {
-    if group_other_members(identity.pid, identity.pid)? > 0 {
-        signal_process_group(identity.pid, signal)?;
+    match observed_life(identity)? {
+        IdentityLife::Running | IdentityLife::Zombie => {
+            if group_other_members(identity.pid, identity.pid)? > 0 {
+                signal_process_group(identity.pid, signal)?;
+            }
+            Ok(())
+        }
+        IdentityLife::PidReused {
+            observed_start_time_ticks,
+        } => Err(pid_reused_error(identity, observed_start_time_ticks)),
+        IdentityLife::Gone => Ok(()),
     }
-    Ok(())
 }
 
 fn wait_group_empty(pgid: u32, exclude_pid: u32, timeout: Duration) -> Result<bool, RuntimeError> {
@@ -1373,7 +1398,7 @@ fn terminate_running_identity(
 ) -> Result<(), RuntimeError> {
     if let Some(term_ms) = term_grace_ms {
         signal_process_identity(identity, libc::SIGTERM)?;
-        signal_identity_group_if_members(identity, libc::SIGTERM)?;
+        signal_group_for_live_identity(identity, libc::SIGTERM)?;
         let deadline = Instant::now() + Duration::from_millis(term_ms.max(1));
         loop {
             match observed_life(identity)? {
@@ -1389,6 +1414,11 @@ fn terminate_running_identity(
                         false,
                     );
                 }
+                IdentityLife::PidReused {
+                    observed_start_time_ticks,
+                } => {
+                    return Err(pid_reused_error(identity, observed_start_time_ticks));
+                }
                 IdentityLife::Running => {}
             }
             let now = Instant::now();
@@ -1398,13 +1428,30 @@ fn terminate_running_identity(
             std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
         }
     }
-    signal_process_identity(identity, libc::SIGKILL)?;
-    signal_identity_group_if_members(identity, libc::SIGKILL)?;
+    match observed_life(identity)? {
+        IdentityLife::Running => {
+            signal_process_identity(identity, libc::SIGKILL)?;
+            signal_group_for_live_identity(identity, libc::SIGKILL)?;
+        }
+        IdentityLife::Gone | IdentityLife::Zombie => {
+            return cleanup_group_members(identity, None, kill_grace_ms, false);
+        }
+        IdentityLife::PidReused {
+            observed_start_time_ticks,
+        } => {
+            return Err(pid_reused_error(identity, observed_start_time_ticks));
+        }
+    }
     let deadline = Instant::now() + Duration::from_millis(kill_grace_ms.max(1));
     loop {
         match observed_life(identity)? {
             IdentityLife::Gone | IdentityLife::Zombie => {
                 return cleanup_group_members(identity, None, remaining_ms(deadline), false);
+            }
+            IdentityLife::PidReused {
+                observed_start_time_ticks,
+            } => {
+                return Err(pid_reused_error(identity, observed_start_time_ticks));
             }
             IdentityLife::Running => {}
         }
@@ -1425,6 +1472,9 @@ fn terminate_identity(
     kill_grace_ms: u64,
 ) -> Result<(), RuntimeError> {
     match observed_life(identity)? {
+        IdentityLife::PidReused {
+            observed_start_time_ticks,
+        } => Err(pid_reused_error(identity, observed_start_time_ticks)),
         IdentityLife::Gone | IdentityLife::Zombie => {
             cleanup_group_members(identity, term_grace_ms, kill_grace_ms, true)
         }

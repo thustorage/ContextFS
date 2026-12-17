@@ -15,6 +15,10 @@ name = "agentvfs-repo"
 path = "src/bin/agentvfs_repo.rs"
 
 [[bin]]
+name = "agentvfs-sandbox"
+path = "src/bin/agentvfs_sandbox.rs"
+
+[[bin]]
 name = "store_dump"
 path = "src/bin/store_dump.rs"
 

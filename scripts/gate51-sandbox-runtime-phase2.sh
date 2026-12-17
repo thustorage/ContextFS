@@ -4318,9 +4318,9 @@ else:
             if not stat.S_ISREG(st.st_mode):
                 provenance_errors.append(f"binary-copies.tsv:{line_no}: copy is not a regular file for {name}")
                 row_ok = False
-            if (st.st_mode & 0o777) != 0o555:
+            if stat.S_IMODE(st.st_mode) != 0o555:
                 provenance_errors.append(
-                    f"binary-copies.tsv:{line_no}: copy mode {oct(st.st_mode & 0o777)} != 0o555 for {name}")
+                    f"binary-copies.tsv:{line_no}: copy mode {oct(stat.S_IMODE(st.st_mode))} != 0o555 for {name}")
                 row_ok = False
             if st.st_nlink != 1:
                 provenance_errors.append(
@@ -5142,15 +5142,18 @@ for row in rows:
     name = row[0]
     if name == "agentvfs-sandbox":
         row[6] = zm
+        os.chmod(tb / name, 0o2555)  # setgid special bit on base 0555
     elif name == "nydusd":
         row[3] = str(root / "wrong-destination" / name)
     elif name == "agentvfs-repo":
         row[2] = row[4]
+        os.chmod(tb / name, 0o1555)  # sticky special bit on base 0555
     elif name == "store_dump":
         row[5] = "2"
         os.link(tb / name, root / "extra-hardlink")
+        os.chmod(tb / name, 0o644)  # plain writable mode
     elif name == "memsnap":
-        os.chmod(tb / name, 0o644)
+        os.chmod(tb / name, 0o4555)  # setuid special bit on base 0555
     elif name == "firecracker":
         (tb / name).unlink()
         os.symlink(str(tb / "agentvfs-sandbox"), tb / name)
@@ -5168,7 +5171,8 @@ errs = "\n".join(doc["provenance"]["errors"])
 assert doc["provenance"]["ok"] is False, doc["provenance"]
 for needle in ("copy sha256 mismatch", "!= expected destination", "source_inode equals copy_inode",
                "recorded links 2 != 1", "copy link count 2 != 1", "copy mode 0o644 != 0o555",
-               "copy is a symlink for firecracker"):
+               "copy mode 0o4555 != 0o555", "copy mode 0o2555 != 0o555",
+               "copy mode 0o1555 != 0o555", "copy is a symlink for firecracker"):
     assert needle in errs, (needle, errs)
 assert any(b.startswith("binary provenance:") for b in doc["blockers"]), doc["blockers"]
 assert doc["phase2_claimed"] is False, doc["phase2_claimed"]

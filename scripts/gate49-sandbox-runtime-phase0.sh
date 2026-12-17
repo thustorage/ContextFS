@@ -10,6 +10,10 @@
 # Preflight completes the P0 fixture (complete rootfs, host-matching guest
 # kernel/virtiofs module, p0fix probes and the workbench RAFS/ext4 images),
 # including from pre-existing partial fixture copies, without sudo.
+# The host stage runs every host test including the self-contained
+# fixture_freshness_test (synthetic inputs in its temp tree). gate9e pulls
+# the three pinned Docker images if absent (no sudo) and runs its nested
+# regression block (gate9d/gate9c/Rust/clippy/FC unit tests) by default.
 #
 # The runner never uses sudo and never writes build/test output into the
 # repository. Legacy gates/measurement cells are labelled legacy_baseline and
@@ -47,6 +51,7 @@
 #   PHASE0_GATE14_INSTANCE  gate14 cell instance (default $PHASE0_MEASURE_INSTANCE)
 #   PHASE0_SKIP_ABBA        1 skips the instrumentation off/on ABBA stage
 #   PHASE0_SKIP_GATE9C      1 skips gate9c even if prerequisites exist
+#   PHASE0_GATE9E_REGRESS   0 skips the gate9e nested regression block (default 1)
 set -uo pipefail
 
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -84,6 +89,7 @@ MEASURE_SHAPE=${PHASE0_MEASURE_SHAPE:-linear}
 MEASURE_FROZEN=${PHASE0_MEASURE_FROZEN:-/mnt/disk/pando-sandbox-opt/p162-frozen}
 PHASE0_BUILD_RELEASE=${PHASE0_BUILD_RELEASE:-1}
 PHASE0_FALLBACK_REPO=${PHASE0_FALLBACK_REPO:-/home/zzh/agentvfs-public}
+GATE9E_DOCKER_IMAGES=(dragonflyoss/scheduler:v2.5.1 dragonflyoss/client:v1.4.5 nginx:1.27-alpine)
 TOOLS=$B/tools
 BUILD_LOGGED=0
 
@@ -972,15 +978,8 @@ stage_host() {
     python3 benchmarks/agent-state/fork_suffix_test.py || rc=1
   run_host_test wedge_scan_test \
     python3 benchmarks/agent-state/wedge_scan_test.py || rc=1
-  if [[ -e $ROOT/benchmarks/automationbench-gen/frozen/sales.qualify_lead.steps.jsonl ]]; then
-    run_host_test fixture_freshness_test \
-      python3 benchmarks/agent-state/fixture_freshness_test.py || rc=1
-  else
-    printf '%s\t%s\t%s\t%s\n' fixture_freshness_test BLOCKED \
-      "missing gitignored benchmarks/automationbench-gen/frozen/*.steps.jsonl in worktree" \
-      "$LOGS/host-fixture_freshness_test.log" >> "$EVIDENCE/host-tests.tsv"
-    log "host: fixture_freshness_test BLOCKED (missing gitignored automationbench-gen frozen data in worktree)"
-  fi
+  run_host_test fixture_freshness_test \
+    python3 benchmarks/agent-state/fixture_freshness_test.py || rc=1
   (cd "$ROOT" && gcc -static -O2 -o "$TMP/rbapply" benchmarks/agent-state/rbapply.c) \
     >"$LOGS/host-rbapply-build.log" 2>&1 || rc=1
   if [[ -x $TMP/rbapply ]]; then
@@ -1153,15 +1152,48 @@ stage_gate9e() {
     return
   fi
   if ! uffd_ok; then
-    record_uffd_blocked_gate gate9e "docker images dragonflyoss/scheduler:v2.5.1, dragonflyoss/client:v1.4.5, nginx:1.27-alpine are also absent"
+    record_uffd_blocked_gate gate9e
     return
   fi
-  local missing_imgs="" img
-  for img in dragonflyoss/scheduler:v2.5.1 dragonflyoss/client:v1.4.5 nginx:1.27-alpine; do
+  if ! docker info >/dev/null 2>&1; then
+    write_status gate9e BLOCKED 2 "docker daemon unusable"
+    return
+  fi
+  local dlog="$LOGS/gate9e-docker-pull.log"
+  : > "$dlog" 2>/dev/null || true
+  local img failed_img="" failed_tail
+  for img in "${GATE9E_DOCKER_IMAGES[@]}"; do
+    if docker image inspect "$img" >/dev/null 2>&1; then
+      continue
+    fi
+    log "gate9e: pulling missing docker image $img"
+    if ! docker pull "$img" >> "$dlog" 2>&1; then
+      failed_img=$img
+      break
+    fi
+  done
+  {
+    for img in "${GATE9E_DOCKER_IMAGES[@]}"; do
+      printf '%s\t%s\n' "$img" \
+        "$(docker image inspect -f '{{.Id}}' "$img" 2>/dev/null || echo MISSING)"
+    done
+  } > "$EVIDENCE/gate9e-docker-images.txt"
+  if [[ -n $failed_img ]]; then
+    failed_tail=$(tail -n 2 "$dlog" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)
+    write_status gate9e BLOCKED 2 "docker pull failed for $failed_img: ${failed_tail:-see $dlog}"
+    return
+  fi
+  local missing_imgs=""
+  for img in "${GATE9E_DOCKER_IMAGES[@]}"; do
     docker image inspect "$img" >/dev/null 2>&1 || missing_imgs="$missing_imgs $img"
   done
-  if [[ -n $missing_imgs ]] || ! docker info >/dev/null 2>&1; then
-    write_status gate9e BLOCKED 2 "docker blocked: missing images${missing_imgs:- or daemon unusable}"
+  if [[ -n $missing_imgs ]]; then
+    write_status gate9e BLOCKED 2 "docker blocked: missing images$missing_imgs"
+    return
+  fi
+  local regress=${PHASE0_GATE9E_REGRESS:-1}
+  if [[ $regress == 1 && ! -f $ROOT/thirdparty/firecracker/Cargo.toml ]]; then
+    write_status gate9e BLOCKED 2 "thirdparty/firecracker submodule not initialized (required by gate9e nested r5)"
     return
   fi
   local logf="$LOGS/gate9e.log"
@@ -1169,11 +1201,11 @@ stage_gate9e() {
   rm -rf "$gdir"
   mkdir -p "$gdir"
   local rc=0
-  log "gate9e: OUT=$gdir P0=$P0 FC_BIN=${FC_BIN:-} bash scripts/gate9e-fc-crosshost.sh"
+  log "gate9e: OUT=$gdir P0=$P0 FC_BIN=${FC_BIN:-} REGRESS=$regress bash scripts/gate9e-fc-crosshost.sh"
   (
     cd "$ROOT" || exit 1
     OUT="$gdir" P0="$P0" FC_BIN="${FC_BIN:-}" \
-      GATE9E_REGRESS="${PHASE0_GATE9E_REGRESS:-0}" \
+      GATE9E_REGRESS="$regress" \
       CARGO_TARGET_DIR="$TARGET" TMPDIR="$TMP" \
       PYTHONDONTWRITEBYTECODE=1 \
       bash scripts/gate9e-fc-crosshost.sh
@@ -1730,7 +1762,7 @@ PY
 
 stage_summary() {
   OUTROOT="$B" python3 - <<'PY'
-import json, os, re, time
+import json, os, re, subprocess, time
 from pathlib import Path
 B = Path(os.environ["OUTROOT"])
 status_dir = B / "status"
@@ -1778,7 +1810,16 @@ if uffd_p.is_file() and uffd_p.read_text().strip().startswith("BLOCKED"):
     blockers.append(uffd_p.read_text().strip())
 if pre.get("docker_ok") == "0":
     blockers.append("docker daemon unavailable")
-images = pre.get("docker_images", "")
+images = ""
+try:
+    r = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode == 0:
+        images = ",".join(line for line in r.stdout.splitlines() if line)
+except Exception:
+    pass
+if not images:
+    images = pre.get("docker_images", "")
 for img in ("dragonflyoss/scheduler:v2.5.1", "dragonflyoss/client:v1.4.5", "nginx:1.27-alpine"):
     if img not in images:
         blockers.append(f"docker image missing: {img}")
@@ -1794,6 +1835,8 @@ for name, info in stages.items():
         continue
     if info["status"] in ("FAIL", "PARTIAL"):
         blockers.append(f"stage {name} {info['status']}: {info['note']}")
+    elif info["status"] == "BLOCKED":
+        blockers.append(f"stage {name} BLOCKED: {info['note']}")
 summary = {
     "schema_version": "phase0-baseline-summary-v1",
     "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

@@ -1318,25 +1318,30 @@ fn wait_group_empty(pgid: u32, exclude_pid: u32, timeout: Duration) -> Result<bo
     }
 }
 
-/// A verified zombie leader has already exited: do not signal it or wait for
-/// its parent to reap it. The zombie still pins its pgid, so any remaining
-/// process-group descendants are terminated through that group id instead.
-fn cleanup_zombie_group(
+/// Remaining process-group members are always cleaned up before an identity
+/// is considered stopped. `term_grace_ms` covers the TERM window (skipping
+/// the TERM signal itself when `send_term` is false because the caller
+/// already signalled the group), then escalation uses SIGKILL for all
+/// remaining members. A non-empty group at the deadline is a StopTimeout so
+/// the service retains Failed + the recorded identity instead of committing
+/// Stopped with live descendants.
+fn cleanup_group_members(
     identity: &ProcessIdentity,
     term_grace_ms: Option<u64>,
     kill_grace_ms: u64,
+    send_term: bool,
 ) -> Result<(), RuntimeError> {
     let pgid = identity.pid;
+    if group_other_members(pgid, identity.pid)? == 0 {
+        return Ok(());
+    }
     if let Some(term_ms) = term_grace_ms {
-        if group_other_members(pgid, identity.pid)? == 0 {
-            return Ok(());
+        if send_term {
+            signal_process_group(pgid, libc::SIGTERM)?;
         }
-        signal_process_group(pgid, libc::SIGTERM)?;
         if wait_group_empty(pgid, identity.pid, Duration::from_millis(term_ms.max(1)))? {
             return Ok(());
         }
-    } else if group_other_members(pgid, identity.pid)? == 0 {
-        return Ok(());
     }
     if group_other_members(pgid, identity.pid)? > 0 {
         signal_process_group(pgid, libc::SIGKILL)?;
@@ -1354,6 +1359,13 @@ fn cleanup_zombie_group(
     Ok(())
 }
 
+fn remaining_ms(deadline: Instant) -> u64 {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    u64::try_from(remaining.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
 fn terminate_running_identity(
     identity: &ProcessIdentity,
     term_grace_ms: Option<u64>,
@@ -1365,13 +1377,17 @@ fn terminate_running_identity(
         let deadline = Instant::now() + Duration::from_millis(term_ms.max(1));
         loop {
             match observed_life(identity)? {
-                IdentityLife::Gone => return Ok(()),
-                IdentityLife::Zombie => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let remaining_ms = u64::try_from(remaining.as_millis())
-                        .unwrap_or(u64::MAX)
-                        .max(1);
-                    return cleanup_zombie_group(identity, Some(remaining_ms), kill_grace_ms);
+                IdentityLife::Gone | IdentityLife::Zombie => {
+                    // The leader stopped, but group descendants may still be
+                    // alive (for example a fast-reaped leader with a
+                    // TERM-ignoring descendant). Keep checking the group and
+                    // finish the remaining grace/escalation window.
+                    return cleanup_group_members(
+                        identity,
+                        Some(remaining_ms(deadline)),
+                        kill_grace_ms,
+                        false,
+                    );
                 }
                 IdentityLife::Running => {}
             }
@@ -1387,13 +1403,8 @@ fn terminate_running_identity(
     let deadline = Instant::now() + Duration::from_millis(kill_grace_ms.max(1));
     loop {
         match observed_life(identity)? {
-            IdentityLife::Gone => return Ok(()),
-            IdentityLife::Zombie => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let remaining_ms = u64::try_from(remaining.as_millis())
-                    .unwrap_or(u64::MAX)
-                    .max(1);
-                return cleanup_zombie_group(identity, None, remaining_ms);
+            IdentityLife::Gone | IdentityLife::Zombie => {
+                return cleanup_group_members(identity, None, remaining_ms(deadline), false);
             }
             IdentityLife::Running => {}
         }
@@ -1414,8 +1425,9 @@ fn terminate_identity(
     kill_grace_ms: u64,
 ) -> Result<(), RuntimeError> {
     match observed_life(identity)? {
-        IdentityLife::Gone => Ok(()),
-        IdentityLife::Zombie => cleanup_zombie_group(identity, term_grace_ms, kill_grace_ms),
+        IdentityLife::Gone | IdentityLife::Zombie => {
+            cleanup_group_members(identity, term_grace_ms, kill_grace_ms, true)
+        }
         IdentityLife::Running => terminate_running_identity(identity, term_grace_ms, kill_grace_ms),
     }
 }

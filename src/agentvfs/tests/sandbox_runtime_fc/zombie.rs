@@ -222,6 +222,51 @@ fn prepare_zombie_backend(
     (config, paths, media, slot_dir)
 }
 
+struct TermIgnoringLeader {
+    identity: ProcessIdentity,
+    descendant: ProcessIdentity,
+    leader: Option<Child>,
+}
+
+fn spawn_term_ignoring_leader() -> TermIgnoringLeader {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("trap 'exit 0' TERM; (trap '' TERM; exec sleep 300) >/dev/null 2>&1 & echo $!; while :; do sleep 0.05; done")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command.process_group(0);
+    let mut leader = command.spawn().expect("spawn term-ignoring leader");
+    let stdout = leader.stdout.take().expect("leader stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read descendant pid");
+    let descendant_pid: u32 = line.trim().parse().expect("descendant pid");
+    let descendant = wait_for_identity(descendant_pid);
+    let leader_pid = leader.id();
+    let identity = process_identity(leader_pid).expect("leader identity");
+    assert_eq!(
+        proc_pgrp(descendant_pid),
+        Some(leader_pid),
+        "descendant must share the leader's process group"
+    );
+    kill_pid(descendant_pid, libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        matches!(
+            observe_process(&descendant).expect("observe descendant"),
+            ProcessObservation::Running { .. }
+        ),
+        "descendant must ignore TERM"
+    );
+    TermIgnoringLeader {
+        identity,
+        descendant,
+        leader: Some(leader),
+    }
+}
+
 #[test]
 fn real_zombie_leader_stop_kill_recover_cleanup() {
     let _guard = serial_guard();
@@ -534,5 +579,176 @@ fn real_zombie_service_stop_kill_recover() {
         }
         drop(zombie);
     }
+    drop(service);
+}
+
+#[test]
+fn real_reaped_leader_still_cleans_term_ignoring_group_descendant() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("zgone");
+    let mut fixture = spawn_term_ignoring_leader();
+    let leader_pid = fixture.identity.pid;
+    kill_pid(leader_pid, libc::SIGKILL);
+    let mut leader = fixture.leader.take().expect("leader child");
+    leader.wait().expect("reap leader immediately");
+    assert!(matches!(
+        observe_process(&fixture.identity).expect("observe reaped leader"),
+        ProcessObservation::Gone | ProcessObservation::PidReused { .. }
+    ));
+    assert!(matches!(
+        observe_process(&fixture.descendant).expect("observe descendant"),
+        ProcessObservation::Running { .. }
+    ));
+    assert_eq!(proc_pgrp(fixture.descendant.pid), Some(leader_pid));
+
+    let mut timeouts = Timeouts::mock();
+    timeouts.term_grace_ms = 200;
+    timeouts.kill_grace_ms = 1_000;
+    let (config, paths, media, _slot) =
+        prepare_zombie_backend(&dir, "sb-zgone", &timeouts, "nydusd", fixture.identity);
+    let backend = FirecrackerBackend::new();
+    let op_id = OperationId::new("zgone-stop").unwrap();
+    let sb = handle("sb-zgone", 1);
+    let call = BackendCall {
+        op_id: &op_id,
+        handle: &sb,
+        config: &config,
+        paths: &paths,
+        last_published: None,
+        committed_checkpoints: &[],
+    };
+    let started = Instant::now();
+    let outcome = backend
+        .stop(&call)
+        .expect("reaped leader stop must still clean the group descendant");
+    assert_eq!(outcome.processes.len(), 1);
+    assert_eq!(outcome.processes[0].status, ProcessStateStatus::Stopped);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_400),
+        "reaped leader stop exceeded term+kill grace: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            observe_process(&fixture.descendant).expect("observe descendant after stop"),
+            ProcessObservation::Gone | ProcessObservation::PidReused { .. }
+        ),
+        "TERM-ignoring descendant survived reaped-leader stop"
+    );
+    assert!(!paths.vhost_socket.exists());
+    assert!(!media.fifo.exists());
+}
+
+#[test]
+fn real_service_stop_fast_reaped_leader_with_term_ignoring_descendant() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("zfast");
+    let mut timeouts = Timeouts::mock();
+    timeouts.term_grace_ms = 200;
+    timeouts.kill_grace_ms = 1_000;
+    let fixture = spawn_term_ignoring_leader();
+    let leader_identity = fixture.identity;
+    let descendant = fixture.descendant;
+    let leader = fixture.leader.expect("leader child");
+    // Reap the leader immediately once it exits on TERM, so the service sees
+    // Running -> Gone while the TERM-ignoring descendant is still alive.
+    let reaper = std::thread::spawn(move || {
+        let mut leader = leader;
+        leader.wait().expect("reaper waits leader")
+    });
+
+    let mock = prepare_mock_sandbox(&dir, &timeouts);
+    let base_config = mock.config;
+    let state_dir = mock.state_dir;
+    let id = "sb-zfast";
+    let mut config = base_config;
+    config.sandbox_dir = dir.join("ksb");
+    config.socket_dir = dir.join("ks");
+    config.store = dir.join("kst");
+    config.nydusd.cache_dir = Some(dir.join("kcache"));
+    assert!(config.validate().is_ok());
+    fs::create_dir_all(&config.sandbox_dir).unwrap();
+    fs::create_dir_all(&config.socket_dir).unwrap();
+    let media = sandbox_media_paths(&config);
+    ensure_fifo(&media.fifo).unwrap();
+    let sockets = config.derived_sockets().unwrap();
+    bind_stale_socket(&sockets.vhost);
+    bind_stale_socket(&sockets.nydusd_api);
+    bind_stale_socket(&sockets.firecracker_api);
+    let digest = blake3::hash(id.as_bytes()).to_hex();
+    let slot_dir = state_dir.join(format!("sb-{}-1", &digest.as_str()[..24]));
+    fs::create_dir_all(&slot_dir).unwrap();
+    let cache = json!({
+        "format": 1,
+        "handle": {"sandbox_id": id, "generation": 1},
+        "state": "failed",
+        "config": serde_json::to_value(&config).unwrap(),
+        "last_published": null,
+        "cached_head": null,
+        "cached_receipt": null,
+    });
+    let record = ProcessStateRecord::new(id)
+        .with_generation(1)
+        .with_process(
+            ProcessRecord::new("nydusd", "nydusd", ProcessStateStatus::Running)
+                .with_identity(leader_identity)
+                .with_socket(sockets.vhost.clone()),
+        )
+        .with_socket(sockets.firecracker_api.clone())
+        .with_cache(cache);
+    ProcessStateStore::in_dir(&slot_dir)
+        .write(&record)
+        .expect("write running leader state");
+
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service_backend: Arc<dyn SandboxBackend> = backend.clone();
+    let service = RuntimeService::open(RuntimeServiceConfig {
+        state_dir: state_dir.clone(),
+        backend: service_backend,
+    })
+    .expect("open service for fast-reap stop");
+    let sb = handle(id, 1);
+    let started = Instant::now();
+    let receipt = expect_lifecycle(expect_ok(service.handle_request(request(
+        "zfast-stop",
+        &sb,
+        OperationBody::Stop,
+    ))));
+    assert_eq!(receipt.state, SandboxState::Stopped);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "fast-reap stop exceeded grace windows: {:?}",
+        started.elapsed()
+    );
+    // Stop may only report Stopped after the group is empty: the
+    // TERM-ignoring descendant must already be gone at response time.
+    assert!(
+        matches!(
+            observe_process(&descendant).expect("observe descendant"),
+            ProcessObservation::Gone | ProcessObservation::PidReused { .. }
+        ),
+        "service committed Stopped while the TERM-ignoring descendant survived: {:?}",
+        observe_process(&descendant).expect("observe descendant")
+    );
+    let status = reaper.join().expect("reaper thread joins");
+    assert!(
+        status.success(),
+        "leader did not exit cleanly on TERM: {status:?}"
+    );
+    assert!(matches!(
+        observe_process(&leader_identity).expect("observe leader"),
+        ProcessObservation::Gone | ProcessObservation::PidReused { .. }
+    ));
+    assert!(!is_socket(&sockets.vhost) && !sockets.vhost.exists());
+    assert!(!is_socket(&sockets.nydusd_api) && !sockets.nydusd_api.exists());
+    assert!(!is_socket(&sockets.firecracker_api) && !sockets.firecracker_api.exists());
+    assert!(!media.fifo.exists());
+    let persisted = ProcessStateStore::in_dir(&slot_dir)
+        .read()
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.cache.unwrap()["state"], json!("stopped"));
+    assert_eq!(persisted.processes.len(), 1);
+    assert_eq!(persisted.processes[0].status, ProcessStateStatus::Stopped);
     drop(service);
 }

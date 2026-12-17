@@ -806,12 +806,19 @@ fn apply_inherited_fds(inherited: &[InheritedFd]) -> io::Result<()> {
 }
 
 /// One source fd made available to a spawned child at a fixed target fd
-/// number. The child duplicates `source` onto `target` in `pre_exec`
-/// (`dup2`, which clears `FD_CLOEXEC`) before exec, so the caller can refer
-/// to the deterministic `target` number in the child's arguments (for
-/// example `--memfd-fd 10`). The caller must keep `source` open until
-/// [`ProcessSupervisor::spawn`] returns; the parent's descriptor is never
-/// modified or closed.
+/// number. Before spawning, the supervisor duplicates each caller-owned
+/// `source` into a private `FD_CLOEXEC` descriptor above every target number,
+/// so `source` may equal `target`, equal another pair's target, or repeat
+/// across pairs without `dup2` ever clobbering a live source. The child then
+/// `dup2`s each normalized source onto its `target` in `pre_exec` (clearing
+/// `FD_CLOEXEC` on the target) and closes the normalized copies before exec.
+/// The caller can therefore refer to the deterministic `target` number in the
+/// child's arguments (for example `--memfd-fd 10`). The caller must keep
+/// `source` open until [`ProcessSupervisor::spawn`] returns; the caller's
+/// descriptors are never modified or closed, and the private duplicates are
+/// closed once spawn returns (on success or failure). Free target numbers are
+/// transiently held open by private `FD_CLOEXEC` copies during spawn so
+/// `Command`'s internal pipe descriptors cannot allocate onto a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InheritedFd {
     pub source: RawFd,
@@ -886,8 +893,10 @@ impl ProcessSpec {
     }
 
     /// Make the caller-owned `source` fd available to the child at the fixed
-    /// fd number `target` (see [`InheritedFd`]). The caller must keep the
-    /// source fd open until [`ProcessSupervisor::spawn`] returns.
+    /// fd number `target` (see [`InheritedFd`]). Sources may match their own
+    /// target, another pair's target, or repeat across pairs; targets must be
+    /// distinct and at least fd 3. The caller must keep the source fd open
+    /// until [`ProcessSupervisor::spawn`] returns.
     pub fn inherit_fd(mut self, source: RawFd, target: RawFd) -> Self {
         self.inherited_fds.push(InheritedFd { source, target });
         self
@@ -979,14 +988,6 @@ impl ProcessSpec {
                         ),
                     });
                 }
-                if other.target == fd.source {
-                    return Err(ProcessError::InvalidSpec {
-                        reason: format!(
-                            "inherited fd target {} of pair {other_index} collides with source {} of pair {index}",
-                            other.target, fd.source
-                        ),
-                    });
-                }
             }
         }
         if let Some(dir) = &self.current_dir {
@@ -999,7 +1000,97 @@ impl ProcessSpec {
         Ok(())
     }
 
-    fn build_command(&self) -> Result<Command, ProcessError> {
+    fn normalize_inherited_fds(
+        &self,
+        program: &str,
+    ) -> Result<(Vec<InheritedFd>, Vec<OwnedFd>), ProcessError> {
+        if self.inherited_fds.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let max_target = self
+            .inherited_fds
+            .iter()
+            .map(|fd| fd.target)
+            .max()
+            .unwrap_or(2);
+        let min_source = max_target.saturating_add(1).max(3);
+        let mut normalized = Vec::with_capacity(self.inherited_fds.len());
+        let mut owned = Vec::with_capacity(self.inherited_fds.len());
+        for fd in &self.inherited_fds {
+            let flags = unsafe { libc::fcntl(fd.source, libc::F_GETFD) };
+            if flags < 0 {
+                return Err(ProcessError::SpawnFailed {
+                    program: program.to_string(),
+                    reason: format!(
+                        "inherited fd source {} is not open: {}",
+                        fd.source,
+                        io::Error::last_os_error()
+                    ),
+                });
+            }
+            let dup = unsafe { libc::fcntl(fd.source, libc::F_DUPFD_CLOEXEC, min_source) };
+            if dup < 0 {
+                return Err(ProcessError::SpawnFailed {
+                    program: program.to_string(),
+                    reason: format!(
+                        "failed to normalize inherited fd source {}: {}",
+                        fd.source,
+                        io::Error::last_os_error()
+                    ),
+                });
+            }
+            let owned_fd = unsafe { OwnedFd::from_raw_fd(dup) };
+            if dup <= max_target {
+                return Err(ProcessError::SpawnFailed {
+                    program: program.to_string(),
+                    reason: format!(
+                        "no free descriptor above inherited fd target {max_target} for source {}",
+                        fd.source
+                    ),
+                });
+            }
+            normalized.push(InheritedFd {
+                source: owned_fd.as_raw_fd(),
+                target: fd.target,
+            });
+            owned.push(owned_fd);
+        }
+        Ok((normalized, owned))
+    }
+
+    fn reserve_free_target(
+        anchor: RawFd,
+        target: RawFd,
+        program: &str,
+    ) -> Result<Option<OwnedFd>, ProcessError> {
+        for _ in 0..8 {
+            if unsafe { libc::fcntl(target, libc::F_GETFD) } >= 0 {
+                return Ok(None);
+            }
+            let dup = unsafe { libc::fcntl(anchor, libc::F_DUPFD_CLOEXEC, target) };
+            if dup < 0 {
+                return Err(ProcessError::SpawnFailed {
+                    program: program.to_string(),
+                    reason: format!(
+                        "failed to reserve inherited fd target {target}: {}",
+                        io::Error::last_os_error()
+                    ),
+                });
+            }
+            if dup == target {
+                return Ok(Some(unsafe { OwnedFd::from_raw_fd(dup) }));
+            }
+            unsafe {
+                libc::close(dup);
+            }
+        }
+        Err(ProcessError::SpawnFailed {
+            program: program.to_string(),
+            reason: format!("could not reserve inherited fd target {target}"),
+        })
+    }
+
+    fn build_command(&self) -> Result<(Command, Vec<OwnedFd>), ProcessError> {
         self.validate()?;
         let program = self.program.display().to_string();
         let stdin = self
@@ -1018,17 +1109,16 @@ impl ProcessSpec {
         };
         let stdout = map_output("stdout", &self.stdout)?;
         let stderr = map_output("stderr", &self.stderr)?;
-        for fd in &self.inherited_fds {
-            let flags = unsafe { libc::fcntl(fd.source, libc::F_GETFD) };
-            if flags < 0 {
-                return Err(ProcessError::SpawnFailed {
-                    program: program.clone(),
-                    reason: format!(
-                        "inherited fd source {} is not open: {}",
-                        fd.source,
-                        io::Error::last_os_error()
-                    ),
-                });
+        let (normalized, mut guards) = self.normalize_inherited_fds(&program)?;
+        if let Some(anchor) = normalized.first().map(|fd| fd.source) {
+            // Command allocates its internal stdio/error pipes from free fds;
+            // hold any free target number open until spawn returns so those
+            // pipes cannot land on a target. The child pre_exec replaces the
+            // guard copy with the normalized source via dup2.
+            for fd in &self.inherited_fds {
+                if let Some(guard) = Self::reserve_free_target(anchor, fd.target, &program)? {
+                    guards.push(guard);
+                }
             }
         }
         let mut command = Command::new(&self.program);
@@ -1051,16 +1141,20 @@ impl ProcessSpec {
         if self.own_process_group {
             command.process_group(0);
         }
-        if !self.inherited_fds.is_empty() {
-            let inherited = self.inherited_fds.clone();
+        if !normalized.is_empty() {
+            let inherited = normalized;
             // SAFETY: the pre_exec closure only performs async-signal-safe
             // dup2/fcntl/close syscalls on validated descriptor numbers; it
-            // allocates nothing and touches no shared locks after fork.
+            // allocates nothing and touches no shared locks after fork. Every
+            // normalized source is a distinct fd above all targets, so the
+            // dup2 order cannot clobber another live source. Free targets are
+            // held open by caller-side CLOEXEC guards until spawn completes so
+            // Command's internal pipes/error pipe can never land on a target.
             unsafe {
                 command.pre_exec(move || apply_inherited_fds(&inherited));
             }
         }
-        Ok(command)
+        Ok((command, guards))
     }
 }
 
@@ -1342,8 +1436,10 @@ impl ProcessSupervisor {
     /// and reaps the child before returning the structured error.
     pub fn spawn(&mut self, spec: &ProcessSpec) -> Result<ProcessHandle, ProcessError> {
         let program = spec.program.display().to_string();
-        let mut command = spec.build_command()?;
-        let mut child = command.spawn().map_err(|error| ProcessError::SpawnFailed {
+        let (mut command, inherited_guards) = spec.build_command()?;
+        let spawned = command.spawn();
+        drop(inherited_guards);
+        let mut child = spawned.map_err(|error| ProcessError::SpawnFailed {
             program: program.clone(),
             reason: error.to_string(),
         })?;

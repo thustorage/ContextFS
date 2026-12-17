@@ -13,7 +13,7 @@
 //!             original sequential path). A file input advertising the
 //!             mapped-ram capability is split by the fixed-offset codec
 //!             (Phase 11 Design item 3); stdin is legacy streams only
-//!        memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes>) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]
+//!        memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>]) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]]
 //!          -> Phase 9d: split a raw Firecracker mem file (headerless guest
 //!             RAM) into the store; prints the manifest hash. --fs-root
 //!             names the paired FS tree; 'none' records an explicit
@@ -27,8 +27,10 @@
 //!             FC process's guest_mem memfd instead of a mem file: the fd
 //!             arrives inherited (--memfd-fd; the adapter brokered it via
 //!             pidfd_open/pidfd_getfd — siblings cannot, under yama=1),
-//!             --pid names the FC process whose /proc maps the regions
-//!             come from, --mem-size the guest RAM size; present =
+//!             --maps-fd optionally supplies the same identity-bound
+//!             /proc/<fc-pid>/maps text inherited from the ancestor
+//!             (otherwise --pid's /proc maps are read), --mem-size the
+//!             guest RAM size; present =
 //!             mincore on this split's own RO mapping. --mem-file is not
 //!             given in this mode (the memfd is the page source).
 //!             --dirty-bitmap <path> (live+incremental only, no parentless
@@ -42,7 +44,7 @@
 //!             stack — the module doc on memsnap_fc has the terms; a
 //!             lineage that restores must union another dirty source or
 //!             keep the mincore census
-//!        memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]
+//!        memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>] [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]
 //!          -> Phase 56: the pre-fault census over a PAUSED FC process —
 //!             the safe pre-fault set for the stale-safe live split:
 //!             mincore-absent ∩ pagemap-bit-62-swapped (pages the split
@@ -220,8 +222,8 @@ use agentvfs::{CasError, Result};
 fn usage() -> ! {
     eprintln!(
         "usage: memsnap split [--hash-threads N] <vmstate> <store-root> ('-' = stdin, legacy streams only)\n\
-         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--dirty-bitmap <path>]) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]] [--defer-land]\n\
-         \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
+         \x20      memsnap split --firecracker (--mem-file <path> | --live --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>] [--dirty-bitmap <path>]) --vmstate <path> --store <dir> --fs-root <hex|none> [--hash-threads N] [--incremental [--parent-manifest <hex>]] [--defer-land]\n\
+         \x20      memsnap prefault-plan --firecracker --pid <fc-pid> --memfd-fd <n> --mem-size <bytes> [--maps-fd <n>] [--pagemap-fd <n>] [--smaps-fd <n>] [--parent-manifest <hex> --store <dir>]\n\
          \x20      memsnap join [--light <lazy-block>] [--format legacy|mapped-ram] <manifest-hex> <store-root> <out-stream>\n\
          \x20      memsnap join --firecracker --manifest <hex> --store <dir> --out <path>\n\
          \x20      memsnap export <manifest-hex> <store-root> <out-file> (a v4 source exports as the resolved dense-v3 artifact; prints its artifact_mhash)\n\
@@ -253,6 +255,26 @@ fn bad_usage(what: &str) -> CasError {
 
 fn fc_bad_usage(what: &str) -> CasError {
     CasError::InvalidInput(format!("memsnap --firecracker: {what}"))
+}
+
+const INHERITED_MAPS_READ_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Read the ancestor-brokered `/proc/<pid>/maps` text from an inherited fd
+/// with a bounded read; the fd is owned and closed on return.
+fn read_inherited_maps_fd(fd: i32) -> Result<String> {
+    if fd < 0 {
+        return Err(fc_bad_usage("--maps-fd: negative fd"));
+    }
+    let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+    let mut bytes = Vec::new();
+    file.take(INHERITED_MAPS_READ_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(CasError::Io)?;
+    if bytes.len() as u64 > INHERITED_MAPS_READ_LIMIT {
+        return Err(fc_bad_usage("--maps-fd: maps text exceeds the bounded read"));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| fc_bad_usage(&format!("--maps-fd: non-UTF-8 maps text: {e}")))
 }
 
 /// Load + validate the serve's hints against the manifest being served.
@@ -322,7 +344,10 @@ fn thint_pairs(m: &Manifest, t: &Thint) -> Vec<(usize, Vec<u8>)> {
 /// mappings dropped), prints `captured <mhash>` and blocks on stdin; on
 /// EOF or a `land` line it takes the p70 append epoch, replays the buffer,
 /// writes the mtail + manifest, commits, prints `landed <mhash>` and
-/// exits — the VM's pause window is the capture alone.
+/// exits — the VM's pause window is the capture alone. A `discard`/`abort`
+/// line drops the buffered capture without touching the store and exits
+/// cleanly (the Phase 2 safe pre-land abort; the caller keeps stdin open
+/// until the child is gone so no EOF-triggered land can race the kill).
 fn fc_split_cmd(args: &[String]) -> Result<()> {
     let (mut mem_file, mut vmstate, mut store, mut fs_root) = (None, None, None, None);
     let mut parent: Option<String> = None;
@@ -330,6 +355,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     let mut live = false;
     let mut defer_land = false;
     let mut dirty_bitmap: Option<PathBuf> = None;
+    let mut maps_fd: Option<i32> = None;
     let (mut live_pid, mut live_fd, mut live_size) = (None, None, None);
     let mut threads = default_hash_threads();
     let mut i = 3; // args[1] = "split", args[2] = "--firecracker"
@@ -401,6 +427,17 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                     val(i)?
                         .parse()
                         .map_err(|_| fc_bad_usage("--mem-size: not a number"))?,
+                );
+                i += 2;
+            }
+            "--maps-fd" => {
+                if !live {
+                    return Err(fc_bad_usage("--maps-fd requires --live"));
+                }
+                maps_fd = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--maps-fd: not a number"))?,
                 );
                 i += 2;
             }
@@ -492,7 +529,13 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     if let Some((pid, fd, mem_size)) = live {
         // p46: no mem file is opened or read — the pages come from the
         // brokered memfd fd, the regions from the FC process's maps.
-        let regions = parse_guest_mem_maps(pid, mem_size)?;
+        let regions = match maps_fd {
+            Some(fd) => {
+                let maps = read_inherited_maps_fd(fd)?;
+                agentvfs::sandbox_runtime_capture::parse_guest_mem_maps_text(&maps, mem_size)?
+            }
+            None => parse_guest_mem_maps(pid, mem_size)?,
+        };
         let memfd = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
         let out = match dirty_log {
             // the dirty-bitmap contract: the FC API body IS the present set
@@ -535,8 +578,14 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                 loop {
                     line.clear();
                     let n = stdin.read_line(&mut line).map_err(CasError::Io)?;
-                    if n == 0 || line.trim() == "land" {
+                    let trimmed = line.trim();
+                    if n == 0 || trimmed == "land" {
                         break;
+                    }
+                    if trimmed == "abort" || trimmed == "discard" {
+                        // Safe pre-land abort: drop the buffered capture with
+                        // no store mutation and exit cleanly.
+                        return Ok(());
                     }
                 }
                 let h = capture.land(&mut store)?;
@@ -598,7 +647,7 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
 fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     let (mut pid, mut memfd_fd, mut mem_size, mut pagemap_fd, mut smaps_fd) =
         (None, None, None, None, None);
-    let (mut parent_hex, mut store_dir) = (None, None);
+    let (mut parent_hex, mut store_dir, mut maps_fd) = (None, None, None);
     let mut i = 3; // args[1] = "prefault-plan", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -618,6 +667,14 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
             "--mem-size" => {
                 mem_size =
                     Some(val(i)?.parse().map_err(|_| fc_bad_usage("--mem-size: not a number"))?);
+                i += 2;
+            }
+            "--maps-fd" => {
+                maps_fd = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--maps-fd: not a number"))?,
+                );
                 i += 2;
             }
             "--pagemap-fd" => {
@@ -747,7 +804,13 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
     // run before the pause without moving residency — but the adapter
     // runs it in-pause by design (the photographed instant is the one
     // the pre-fault and the split's re-walk see).
-    let spans = parse_guest_mem_maps_va(pid, mem_size)?;
+    let spans = match maps_fd {
+        Some(fd) => {
+            let maps = read_inherited_maps_fd(fd)?;
+            agentvfs::sandbox_runtime_capture::parse_guest_mem_maps_va_text(&maps, mem_size)?
+        }
+        None => parse_guest_mem_maps_va(pid, mem_size)?,
+    };
     // SAFETY: both fds arrive inherited from the adapter (pidfd_getfd),
     // owned from here on. pagemap falls back to the direct path for the
     // ancestor case; a masked-bits pagemap is caught loudly in the
@@ -2700,6 +2763,27 @@ mod tests {
             "--fs-root", "none",
         ]);
         assert!(e.contains("--defer-land requires --incremental"), "{e}");
+    }
+
+    #[test]
+    fn maps_fd_requires_live() {
+        let e = run(&[
+            "split", "--firecracker", "--maps-fd", "3",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none", "--incremental",
+        ]);
+        assert!(e.contains("--maps-fd requires --live"), "{e}");
+    }
+
+    #[test]
+    fn maps_fd_requires_its_value() {
+        let e = run(&[
+            "split", "--firecracker", "--live", "--pid", "1",
+            "--memfd-fd", "3", "--mem-size", "4096",
+            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
+            "--fs-root", "none", "--incremental", "--maps-fd",
+        ]);
+        assert!(e.contains("flag missing its value"), "{e}");
     }
 
     #[test]

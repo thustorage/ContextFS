@@ -62,7 +62,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -112,6 +112,12 @@ pub enum ProcessError {
     },
     PidfdFailed {
         pid: u32,
+        errno: i32,
+        reason: String,
+    },
+    PidfdGetfdFailed {
+        pid: u32,
+        target_fd: RawFd,
         errno: i32,
         reason: String,
     },
@@ -240,6 +246,15 @@ impl fmt::Display for ProcessError {
             ProcessError::PidfdFailed { pid, errno, reason } => {
                 write!(f, "pidfd_open({pid}) failed (errno {errno}): {reason}")
             }
+            ProcessError::PidfdGetfdFailed {
+                pid,
+                target_fd,
+                errno,
+                reason,
+            } => write!(
+                f,
+                "pidfd_getfd(pid {pid}, fd {target_fd}) failed (errno {errno}): {reason}"
+            ),
             ProcessError::ProcUnavailable { pid, reason } => {
                 write!(f, "cannot read /proc/{pid}/stat: {reason}")
             }
@@ -568,6 +583,77 @@ fn open_pidfd(pid: u32) -> Result<OwnedFd, ProcessError> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
+/// Open a pidfd for a recorded (pid, start_time_ticks) identity after
+/// verifying the identity is observed as running, then re-verify after the
+/// pidfd is open. A zombie, gone process, or reused PID is refused; the
+/// returned pidfd pins the exact process for later pidfd operations such as
+/// [`pidfd_getfd`].
+pub fn open_verified_pidfd(identity: &ProcessIdentity) -> Result<OwnedFd, ProcessError> {
+    validate_identity(identity)?;
+    match observe_process(identity)? {
+        ProcessObservation::Running { .. } => {}
+        ProcessObservation::Zombie { .. } => {
+            return Err(ProcessError::ProcUnavailable {
+                pid: identity.pid,
+                reason: "process is a zombie, not running".into(),
+            })
+        }
+        ProcessObservation::Gone => {
+            return Err(ProcessError::ProcUnavailable {
+                pid: identity.pid,
+                reason: "process is gone".into(),
+            })
+        }
+        ProcessObservation::PidReused {
+            observed_start_time_ticks,
+            ..
+        } => {
+            return Err(ProcessError::PidReused {
+                recorded: *identity,
+                observed_start_time_ticks,
+            })
+        }
+    }
+    let pidfd = open_pidfd(identity.pid)?;
+    match process_identity(identity.pid) {
+        Ok(observed) if observed == *identity => Ok(pidfd),
+        Ok(observed) => Err(ProcessError::IdentityMismatch {
+            expected: *identity,
+            actual: observed,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Duplicate `target_fd` from the process pinned by `pidfd` via
+/// `pidfd_getfd(2)`. The returned error carries the target pid and errno for
+/// diagnostics; a closed/negative target is rejected before the syscall.
+pub fn pidfd_getfd(
+    pidfd: RawFd,
+    target_fd: RawFd,
+    owner_pid: u32,
+) -> Result<OwnedFd, ProcessError> {
+    if pidfd < 0 || target_fd < 0 {
+        return Err(ProcessError::PidfdGetfdFailed {
+            pid: owner_pid,
+            target_fd,
+            errno: libc::EINVAL,
+            reason: "pidfd and target fd must be non-negative".into(),
+        });
+    }
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd, target_fd, 0u32) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return Err(ProcessError::PidfdGetfdFailed {
+            pid: owner_pid,
+            target_fd,
+            errno: error.raw_os_error().unwrap_or(0),
+            reason: error.to_string(),
+        });
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 fn pidfd_send_signal_fd(pidfd_raw: i32, signal: i32) -> io::Result<()> {
     let rc = unsafe {
         libc::syscall(
@@ -620,6 +706,9 @@ pub enum StdioSpec {
     Append(PathBuf),
     /// Caller-owned fd: duplicated into the child at spawn, caller retains it.
     Fd(RawFd),
+    /// Anonymous pipe, taken by the caller after spawn with
+    /// [`ProcessSupervisor::take_stdin`] / `take_stdout` / `take_stderr`.
+    Pipe,
 }
 
 impl StdioSpec {
@@ -647,6 +736,7 @@ impl StdioSpec {
                 "Append is not valid for stdin",
             )),
             StdioSpec::Fd(raw_fd) => Ok(Stdio::from(dup_raw_fd(*raw_fd)?)),
+            StdioSpec::Pipe => Ok(Stdio::piped()),
         }
     }
 
@@ -672,6 +762,7 @@ impl StdioSpec {
                 Ok(Stdio::from(file))
             }
             StdioSpec::Fd(raw_fd) => Ok(Stdio::from(dup_raw_fd(*raw_fd)?)),
+            StdioSpec::Pipe => Ok(Stdio::piped()),
         }
     }
 }
@@ -690,6 +781,43 @@ fn dup_raw_fd(raw_fd: RawFd) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(dup) })
 }
 
+fn apply_inherited_fds(inherited: &[InheritedFd]) -> io::Result<()> {
+    for fd in inherited {
+        if fd.source == fd.target {
+            let flags = unsafe { libc::fcntl(fd.target, libc::F_GETFD) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { libc::fcntl(fd.target, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else if unsafe { libc::dup2(fd.source, fd.target) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    for fd in inherited {
+        if fd.source != fd.target && !inherited.iter().any(|other| other.target == fd.source) {
+            unsafe {
+                libc::close(fd.source);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One source fd made available to a spawned child at a fixed target fd
+/// number. The child duplicates `source` onto `target` in `pre_exec`
+/// (`dup2`, which clears `FD_CLOEXEC`) before exec, so the caller can refer
+/// to the deterministic `target` number in the child's arguments (for
+/// example `--memfd-fd 10`). The caller must keep `source` open until
+/// [`ProcessSupervisor::spawn`] returns; the parent's descriptor is never
+/// modified or closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InheritedFd {
+    pub source: RawFd,
+    pub target: RawFd,
+}
+
 /// Declarative specification of one supervised process, built on
 /// `std::process::Command`. Spawned processes default to their own process
 /// group (`process_group(0)`) so group signals reach descendants without
@@ -700,10 +828,12 @@ pub struct ProcessSpec {
     pub args: Vec<OsString>,
     pub env_clear: bool,
     pub env: Vec<(OsString, OsString)>,
+    pub env_removes: Vec<OsString>,
     pub current_dir: Option<PathBuf>,
     pub stdin: StdioSpec,
     pub stdout: StdioSpec,
     pub stderr: StdioSpec,
+    pub inherited_fds: Vec<InheritedFd>,
     pub own_process_group: bool,
 }
 
@@ -714,10 +844,12 @@ impl ProcessSpec {
             args: Vec::new(),
             env_clear: false,
             env: Vec::new(),
+            env_removes: Vec::new(),
             current_dir: None,
             stdin: StdioSpec::Null,
             stdout: StdioSpec::Null,
             stderr: StdioSpec::Null,
+            inherited_fds: Vec::new(),
             own_process_group: true,
         }
     }
@@ -743,6 +875,21 @@ impl ProcessSpec {
 
     pub fn env_clear(mut self) -> Self {
         self.env_clear = true;
+        self
+    }
+
+    /// Remove an ambient environment variable from the child's environment
+    /// (applied after inheritance and before [`ProcessSpec::env`] values).
+    pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
+        self.env_removes.push(key.into());
+        self
+    }
+
+    /// Make the caller-owned `source` fd available to the child at the fixed
+    /// fd number `target` (see [`InheritedFd`]). The caller must keep the
+    /// source fd open until [`ProcessSupervisor::spawn`] returns.
+    pub fn inherit_fd(mut self, source: RawFd, target: RawFd) -> Self {
+        self.inherited_fds.push(InheritedFd { source, target });
         self
     }
 
@@ -803,6 +950,45 @@ impl ProcessSpec {
                 });
             }
         }
+        for key in &self.env_removes {
+            let key_bytes = key.as_bytes();
+            if key_bytes.is_empty() || key_bytes.contains(&0) || key_bytes.contains(&b'=') {
+                return Err(ProcessError::InvalidSpec {
+                    reason: format!("invalid environment remove key {:?}", key),
+                });
+            }
+        }
+        for (index, fd) in self.inherited_fds.iter().enumerate() {
+            if fd.source < 3 || fd.target < 3 {
+                return Err(ProcessError::InvalidSpec {
+                    reason: format!(
+                        "inherited fd pair {index} ({}, {}) must both be >= 3",
+                        fd.source, fd.target
+                    ),
+                });
+            }
+            for (other_index, other) in self.inherited_fds.iter().enumerate() {
+                if index == other_index {
+                    continue;
+                }
+                if other.target == fd.target {
+                    return Err(ProcessError::InvalidSpec {
+                        reason: format!(
+                            "inherited fd target {} is duplicated by pairs {index} and {other_index}",
+                            fd.target
+                        ),
+                    });
+                }
+                if other.target == fd.source {
+                    return Err(ProcessError::InvalidSpec {
+                        reason: format!(
+                            "inherited fd target {} of pair {other_index} collides with source {} of pair {index}",
+                            other.target, fd.source
+                        ),
+                    });
+                }
+            }
+        }
         if let Some(dir) = &self.current_dir {
             if dir.as_os_str().as_bytes().is_empty() {
                 return Err(ProcessError::InvalidSpec {
@@ -832,10 +1018,26 @@ impl ProcessSpec {
         };
         let stdout = map_output("stdout", &self.stdout)?;
         let stderr = map_output("stderr", &self.stderr)?;
+        for fd in &self.inherited_fds {
+            let flags = unsafe { libc::fcntl(fd.source, libc::F_GETFD) };
+            if flags < 0 {
+                return Err(ProcessError::SpawnFailed {
+                    program: program.clone(),
+                    reason: format!(
+                        "inherited fd source {} is not open: {}",
+                        fd.source,
+                        io::Error::last_os_error()
+                    ),
+                });
+            }
+        }
         let mut command = Command::new(&self.program);
         command.args(&self.args);
         if self.env_clear {
             command.env_clear();
+        }
+        for key in &self.env_removes {
+            command.env_remove(key);
         }
         for (key, value) in &self.env {
             command.env(key, value);
@@ -848,6 +1050,15 @@ impl ProcessSpec {
         command.stderr(stderr);
         if self.own_process_group {
             command.process_group(0);
+        }
+        if !self.inherited_fds.is_empty() {
+            let inherited = self.inherited_fds.clone();
+            // SAFETY: the pre_exec closure only performs async-signal-safe
+            // dup2/fcntl/close syscalls on validated descriptor numbers; it
+            // allocates nothing and touches no shared locks after fork.
+            unsafe {
+                command.pre_exec(move || apply_inherited_fds(&inherited));
+            }
         }
         Ok(command)
     }
@@ -1164,6 +1375,57 @@ impl ProcessSupervisor {
             },
         );
         Ok(ProcessHandle { key, identity })
+    }
+
+    /// Take the stdin pipe of a live process spawned with
+    /// [`StdioSpec::Pipe`] for stdin. Returns `None` when the stream was not
+    /// piped or was already taken. A completed or unknown handle is an error.
+    pub fn take_stdin(
+        &mut self,
+        handle: ProcessHandle,
+    ) -> Result<Option<ChildStdin>, ProcessError> {
+        let process = self.live_process_mut(handle)?;
+        Ok(process.child.stdin.take())
+    }
+
+    /// Take the stdout pipe of a live process spawned with [`StdioSpec::Pipe`].
+    pub fn take_stdout(
+        &mut self,
+        handle: ProcessHandle,
+    ) -> Result<Option<ChildStdout>, ProcessError> {
+        let process = self.live_process_mut(handle)?;
+        Ok(process.child.stdout.take())
+    }
+
+    /// Take the stderr pipe of a live process spawned with [`StdioSpec::Pipe`].
+    pub fn take_stderr(
+        &mut self,
+        handle: ProcessHandle,
+    ) -> Result<Option<ChildStderr>, ProcessError> {
+        let process = self.live_process_mut(handle)?;
+        Ok(process.child.stderr.take())
+    }
+
+    fn live_process_mut(
+        &mut self,
+        handle: ProcessHandle,
+    ) -> Result<&mut ManagedProcess, ProcessError> {
+        if let Some(exit) = self.completed_exit(handle)? {
+            return Err(ProcessError::ChildExited {
+                child: handle.identity.pid,
+                status: exit.status_code(),
+            });
+        }
+        let Some(process) = self.live.get_mut(&handle.key) else {
+            return Err(ProcessError::UnknownProcess { key: handle.key });
+        };
+        if process.identity != handle.identity {
+            return Err(ProcessError::IdentityMismatch {
+                expected: handle.identity,
+                actual: process.identity,
+            });
+        }
+        Ok(process)
     }
 
     /// Live (not yet reaped) handles.

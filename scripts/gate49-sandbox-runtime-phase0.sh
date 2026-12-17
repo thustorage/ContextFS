@@ -1831,7 +1831,7 @@ for t in host_tests:
     if t["rc"] == "BLOCKED":
         blockers.append(f"host test blocked: {t['name']} ({t['detail']})")
 for name, info in stages.items():
-    if name in ("preflight", "summary"):
+    if name == "summary":
         continue
     if info["status"] in ("FAIL", "PARTIAL"):
         blockers.append(f"stage {name} {info['status']}: {info['note']}")
@@ -1947,6 +1947,12 @@ stage_selftest() {
   [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
   grep -q 'continuing requested stages' "$root/contract-fail.log" || ok=0
   [[ -f $d/evidence/phase0-baseline-summary.json ]] || ok=0
+  python3 - "$d/evidence/phase0-baseline-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["contract"]["status"] == "FAIL", doc["stages"]["contract"]
+assert any(b.startswith("stage contract FAIL:") for b in doc["blockers"]), doc["blockers"]
+PY
   printf 'contract_fail\t7\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
 
@@ -1967,6 +1973,8 @@ import json, sys
 doc = json.load(open(sys.argv[1]))
 assert doc["stages"]["contract"]["status"] == "FAIL", doc["stages"]["contract"]
 assert doc["stages"]["gate9c"]["status"] == "BLOCKED", doc["stages"]["gate9c"]
+assert any(b.startswith("stage contract FAIL:") for b in doc["blockers"]), doc["blockers"]
+assert any(b.startswith("stage gate9c BLOCKED:") for b in doc["blockers"]), doc["blockers"]
 PY
   printf 'mixed_fail_blocked\t7\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
@@ -1981,6 +1989,12 @@ PY
   [[ $rc -eq 0 ]] || ok=0
   [[ $(cut -f1 "$d/status/gate9c.status" 2>/dev/null) == BLOCKED ]] || ok=0
   [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  python3 - "$d/evidence/phase0-baseline-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["gate9c"]["status"] == "BLOCKED", doc["stages"]["gate9c"]
+assert any(b.startswith("stage gate9c BLOCKED:") for b in doc["blockers"]), doc["blockers"]
+PY
   printf 'blocked_only\t0\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
 
@@ -2016,6 +2030,8 @@ import json, sys
 doc = json.load(open(sys.argv[1]))
 assert doc["stages"]["preflight"]["status"] == "FAIL", doc["stages"]["preflight"]
 assert doc["stages"]["preflight"]["rc"] == 9, doc["stages"]["preflight"]
+assert any(b.startswith("stage preflight FAIL:") and "rc=9" in b
+           for b in doc["blockers"]), doc["blockers"]
 PY
   printf 'preflight_exec_fail\t9\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
@@ -2034,6 +2050,13 @@ PY
   [[ $(cut -f1 "$d/status/preflight.status" 2>/dev/null) == BLOCKED ]] || ok=0
   grep -q 'missing prerequisite' "$d/status/preflight.status" 2>/dev/null || ok=0
   [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  python3 - "$d/evidence/phase0-baseline-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["preflight"]["status"] == "BLOCKED", doc["stages"]["preflight"]
+assert any(b.startswith("stage preflight BLOCKED:") and "missing prerequisite" in b
+           for b in doc["blockers"]), doc["blockers"]
+PY
   printf 'preflight_blocked_missing\t0\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
 

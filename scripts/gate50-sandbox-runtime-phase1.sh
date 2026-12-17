@@ -82,6 +82,9 @@ log() {
 write_status() { # <stage> <STATUS> <rc> <note...>
   local stage=$1 state=$2 rc=$3; shift 3
   local note=${*:-}
+  if [[ $state == FAIL && ( -z $rc || $rc == 0 ) ]]; then
+    rc=1
+  fi
   printf '%s\t%s\t%s\n' "$state" "$rc" "$note" > "$STATUS/$stage.status"
   log "STAGE $stage: $state (rc=$rc)${note:+ — $note}"
   case "$state" in
@@ -3113,10 +3116,42 @@ assert any(b.startswith("binary provenance:") for b in doc["blockers"]), doc["bl
 PY
   printf 'provenance_mismatch\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
   [[ $ok == 1 ]] || failures=$((failures+1))
+  # 8) Cargo execution rc=0 but insufficient passed count persists FAIL rc=1 in
+  #    stage status and summary, with a nonzero aggregate invocation rc
+  d="$root/count-insufficient"
+  mkdir -p "$d/bin" "$d/tools"
+  for t in cas-digest nydus-image upstream-nydusd; do
+    [[ -x $TOOLS/$t ]] && ln -sf "$TOOLS/$t" "$d/tools/$t"
+  done
+  cat > "$d/bin/cargo" <<'SH'
+#!/bin/sh
+cat <<'OUT'
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+OUT
+exit 0
+SH
+  chmod +x "$d/bin/cargo"
+  rc=0
+  (PHASE1_BASE="$d" PATH="$d/bin:$PATH" bash "$script" contract summary) >"$root/count-insufficient.log" 2>&1 || rc=$?
+  ok=1
+  [[ $rc -eq 1 ]] || ok=0
+  [[ $(cut -f1 "$d/status/contract.status" 2>/dev/null) == FAIL ]] || ok=0
+  [[ $(cut -f2 "$d/status/contract.status" 2>/dev/null) == 1 ]] || ok=0
+  grep -q 'STAGE contract: FAIL (rc=1)' "$root/count-insufficient.log" || ok=0
+  [[ $(cut -f1 "$d/status/summary.status" 2>/dev/null) == PASS ]] || ok=0
+  python3 - "$d/evidence/phase1-acceptance-summary.json" <<'PY' || ok=0
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["stages"]["contract"]["status"] == "FAIL", doc["stages"]["contract"]
+assert doc["stages"]["contract"]["rc"] == 1, doc["stages"]["contract"]
+assert any(b.startswith("stage contract FAIL:") for b in doc["blockers"]), doc["blockers"]
+PY
+  printf 'count_insufficient\t1\t%s\t%s\n' "$rc" "$ok" >> "$tsv"
+  [[ $ok == 1 ]] || failures=$((failures+1))
   if [[ $failures -eq 0 ]]; then
-    write_status selftest PASS 0 "cases=7 failures=0 evidence=$tsv"
+    write_status selftest PASS 0 "cases=8 failures=0 evidence=$tsv"
   else
-    write_status selftest FAIL 1 "cases=7 failures=$failures evidence=$tsv"
+    write_status selftest FAIL 1 "cases=8 failures=$failures evidence=$tsv"
   fi
 }
 

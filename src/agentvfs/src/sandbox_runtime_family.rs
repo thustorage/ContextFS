@@ -1,7 +1,8 @@
 //! Phase 3 fork-family boundary for the synchronous Firecracker Runtime.
 //!
-//! This module owns two boundaries that sit beside the Phase 2 single-sandbox
-//! runtime without adding service/fork integration yet:
+//! This module owns the fork-family planning and family `memsnap serve`
+//! boundaries consumed by the Runtime fork integration in
+//! `sandbox_runtime_fc`:
 //!
 //! - typed fork-family planning from a validated landed FC `live_deferred`
 //!   root/Diff checkpoint: bounded children/handles/generations, ordered and
@@ -35,8 +36,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit::{RuntimeCompat, COMMIT_TAG};
 use crate::hash::{hash_to_hex, Hash};
+use crate::memserve;
 use crate::memsnap::{
-    manifest_head, verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
+    verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
     MANIFEST_VERSION_FC_SPARSE, PAGE_SIZE,
 };
 use crate::object_store::ObjectStore;
@@ -286,7 +288,17 @@ impl LandedForkCheckpoint {
     /// Revalidate this checkpoint token against the store and require exact
     /// field equality (manifest identity, closure, commit pairing, compat).
     pub fn validate_against_store(&self, store: &Path) -> Result<(), RuntimeError> {
-        let current = validate_landed_fork_checkpoint(store, &self.checkpoint)?;
+        self.validate_against_store_layered(store, &[])
+    }
+
+    /// Layered revalidation: the primary store plus nearest-first read-only
+    /// parent layers resolve commit, manifest head and memory closure.
+    pub fn validate_against_store_layered(
+        &self,
+        store: &Path,
+        parent_stores: &[PathBuf],
+    ) -> Result<(), RuntimeError> {
+        let current = validate_landed_fork_checkpoint_layered(store, parent_stores, &self.checkpoint)?;
         if current != *self {
             return Err(invalid(format!(
                 "fork manifest identity mismatch in store {}: planned manifest {} (depth {}, fs_root {}) vs store manifest {} (depth {}, fs_root {})",
@@ -303,6 +315,120 @@ impl LandedForkCheckpoint {
     }
 }
 
+/// Open the primary and nearest-first parent memory stores read-only for
+/// validation. Fork-child stores (primary or intermediate ancestors) may not
+/// have a `mem.pack` until their first land; those layers are skipped while
+/// duplicates/cycles across the declared chain still fail closed.
+fn open_memory_layers_for_validation(
+    store: &Path,
+    parent_stores: &[PathBuf],
+) -> Result<Vec<MemStore>, RuntimeError> {
+    let canonical = |path: &Path| -> Result<PathBuf, RuntimeError> {
+        match fs::canonicalize(path) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::path::absolute(path).map_err(|error| {
+                    invalid(format!(
+                        "resolve memory layer {}: {error}",
+                        path.display()
+                    ))
+                })
+            }
+            Err(error) => Err(invalid(format!(
+                "resolve memory layer {}: {error}",
+                path.display()
+            ))),
+        }
+    };
+    let primary = canonical(store)?;
+    let mut seen = BTreeSet::new();
+    seen.insert(primary);
+    for (index, parent) in parent_stores.iter().enumerate() {
+        let key = canonical(parent)?;
+        if !seen.insert(key) {
+            return Err(invalid(format!(
+                "memory parent layer {index} '{}' duplicates the primary store or another layer",
+                parent.display()
+            )));
+        }
+    }
+    let mut layers = Vec::with_capacity(1 + parent_stores.len());
+    for layer in std::iter::once(store.to_path_buf()).chain(parent_stores.iter().cloned()) {
+        if !layer.join("version").is_file() {
+            return Err(invalid(format!(
+                "open fork parent memory store {}: store is not initialized (missing version)",
+                layer.display()
+            )));
+        }
+        if !layer.join(crate::pack_store::MEM_PACK_FILE).is_file() {
+            // A freshly forked child has only its FS half until its first
+            // land; reads fall through to the remaining parent layers.
+            continue;
+        }
+        layers.push(MemStore::open_read_only(&layer).map_err(|error| {
+            invalid(format!(
+                "open fork parent memory store {}: {error}",
+                layer.display()
+            ))
+        })?);
+    }
+    if layers.is_empty() {
+        return Err(invalid(format!(
+            "open fork parent memory store {}: no layer in the chain has a {}",
+            store.display(),
+            crate::pack_store::MEM_PACK_FILE
+        )));
+    }
+    Ok(layers)
+}
+
+fn open_object_store_read_only_layered(
+    store: &Path,
+    parent_stores: &[PathBuf],
+) -> Result<ObjectStore, RuntimeError> {
+    let mut seen = BTreeSet::new();
+    for parent in parent_stores {
+        check_store_path(parent, "fork parent layer")?;
+        if parent == store || !seen.insert(parent.as_path()) {
+            return Err(invalid(format!(
+                "fork parent layer {} duplicates the primary store or another layer",
+                parent.display()
+            )));
+        }
+    }
+    if parent_stores.is_empty() {
+        return ObjectStore::new_pack_read_only(store).map_err(|error| {
+            invalid(format!(
+                "open fork parent store read-only {}: {error}",
+                store.display()
+            ))
+        });
+    }
+    let deepest = parent_stores
+        .last()
+        .expect("non-empty parent layers");
+    let mut parent = ObjectStore::new_pack_read_only(deepest).map_err(|error| {
+        invalid(format!(
+            "open fork parent layer read-only {}: {error}",
+            deepest.display()
+        ))
+    })?;
+    for layer in parent_stores[..parent_stores.len() - 1].iter().rev() {
+        parent = ObjectStore::new_pack_layered_read_only(layer, parent).map_err(|error| {
+            invalid(format!(
+                "open fork parent layer read-only {}: {error}",
+                layer.display()
+            ))
+        })?;
+    }
+    ObjectStore::new_pack_layered_read_only(store, parent).map_err(|error| {
+        invalid(format!(
+            "open fork parent store read-only {}: {error}",
+            store.display()
+        ))
+    })
+}
+
 /// Validate one committed landed FC `live_deferred` checkpoint from CAS:
 /// commit object pairing (`runtime_snapshot_ref == manifest`, Firecracker
 /// `RuntimeCompat`), FC dense-v3/v4-sparse manifest shape/depth, exact
@@ -313,6 +439,17 @@ impl LandedForkCheckpoint {
 /// active pending capture before validating the target.
 pub fn validate_landed_fork_checkpoint(
     store: &Path,
+    checkpoint: &CheckpointRef,
+) -> Result<LandedForkCheckpoint, RuntimeError> {
+    validate_landed_fork_checkpoint_layered(store, &[], checkpoint)
+}
+
+/// Layered form of [`validate_landed_fork_checkpoint`]: the primary store
+/// plus nearest-first read-only parent layers resolve the commit chain,
+/// manifest head and complete memory closure (nested fork chains allowed).
+pub fn validate_landed_fork_checkpoint_layered(
+    store: &Path,
+    parent_stores: &[PathBuf],
     checkpoint: &CheckpointRef,
 ) -> Result<LandedForkCheckpoint, RuntimeError> {
     checkpoint.validate()?;
@@ -332,12 +469,7 @@ pub fn validate_landed_fork_checkpoint(
         )));
     }
 
-    let objects = ObjectStore::new_pack_read_only(store).map_err(|error| {
-        invalid(format!(
-            "open fork parent store read-only {}: {error}",
-            store.display()
-        ))
-    })?;
+    let objects = open_object_store_read_only_layered(store, parent_stores)?;
     let tag = objects.object_tag(&checkpoint.commit).map_err(|error| {
         invalid(format!(
             "fork parent commit {}: {error}",
@@ -378,18 +510,15 @@ pub fn validate_landed_fork_checkpoint(
         )));
     }
 
-    let mem = MemStore::open(store).map_err(|error| {
-        invalid(format!(
-            "open fork parent memory store {}: {error}",
-            store.display()
-        ))
-    })?;
-    let head = manifest_head(&mem, &manifest).map_err(|error| {
-        invalid(format!(
-            "fork parent manifest head {}: {error}",
-            hash_to_hex(&manifest)
-        ))
-    })?;
+    let layers = open_memory_layers_for_validation(store, parent_stores)?;
+    let head = memserve::manifest_head_layered(&layers[0], &layers[1..], &manifest).map_err(
+        |error| {
+            invalid(format!(
+                "fork parent manifest head {}: {error}",
+                hash_to_hex(&manifest)
+            ))
+        },
+    )?;
     if !head.is_fc() || head.block_count != 1 || head.page_count == 0 {
         return Err(invalid(format!(
             "fork parent manifest {} is not a non-empty single-block Firecracker manifest (version {}, blocks {}, pages {})",
@@ -458,7 +587,13 @@ pub fn validate_landed_fork_checkpoint(
             runtime_compat.mem_bytes, mem_size
         )));
     }
-    let closure_records = verify_memory_closure(&mem, &[manifest]).map_err(|error| {
+    let reader = memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
+        invalid(format!(
+            "fork parent manifest closure layers {}: {error}",
+            hash_to_hex(&manifest)
+        ))
+    })?;
+    let closure_records = verify_memory_closure(&reader, &[manifest]).map_err(|error| {
         invalid(format!(
             "fork parent manifest closure {}: {error}",
             hash_to_hex(&manifest)
@@ -570,7 +705,8 @@ pub struct ForkFamilyRequest<'a> {
     pub op_id: &'a OperationId,
     pub parent: &'a SandboxHandle,
     pub store: &'a Path,
-    pub parent_store: Option<&'a Path>,
+    /// Nearest-first read-only parent memory layers (nested fork chain).
+    pub parent_stores: &'a [PathBuf],
     pub state: SandboxState,
     pub capture_mode: CaptureMode,
     pub pending: Option<&'a PendingCapture>,
@@ -593,7 +729,7 @@ impl<'a> ForkFamilyRequest<'a> {
         op_id: &'a OperationId,
         parent: &'a SandboxHandle,
         store: &'a Path,
-        parent_store: Option<&'a Path>,
+        parent_stores: &'a [PathBuf],
         context: &'a OperationContext<'a>,
         checkpoint: &'a LandedForkCheckpoint,
         children: &'a [SandboxHandle],
@@ -603,7 +739,7 @@ impl<'a> ForkFamilyRequest<'a> {
             op_id,
             parent,
             store,
-            parent_store,
+            parent_stores,
             state: context.state,
             capture_mode: context.capture_mode,
             pending: context.pending,
@@ -632,7 +768,8 @@ pub struct ForkFamilyPlan {
     pub checkpoint: LandedForkCheckpoint,
     pub identity: FamilyServeIdentity,
     pub store: PathBuf,
-    pub parent_store: Option<PathBuf>,
+    /// Nearest-first read-only parent memory layers (nested fork chain).
+    pub parent_stores: Vec<PathBuf>,
     pub children: Vec<ForkChildPlan>,
 }
 
@@ -664,12 +801,15 @@ impl ForkFamilyPlan {
     pub fn validate(&self) -> Result<(), RuntimeError> {
         validate_plan_generation(&self.parent, "parent")?;
         check_store_path(&self.store, "fork memory store")?;
-        if let Some(parent_store) = &self.parent_store {
+        let mut seen_layers: BTreeSet<&Path> = BTreeSet::new();
+        seen_layers.insert(self.store.as_path());
+        for parent_store in &self.parent_stores {
             check_store_path(parent_store, "fork parent store")?;
-            if parent_store == &self.store {
-                return Err(invalid(
-                    "fork parent_store must be a distinct parent layer, not the primary store",
-                ));
+            if !seen_layers.insert(parent_store.as_path()) {
+                return Err(invalid(format!(
+                    "fork parent_store {} duplicates the primary store or another parent layer",
+                    parent_store.display()
+                )));
             }
         }
         self.checkpoint.validate()?;
@@ -856,12 +996,15 @@ pub fn plan_fork_family(request: &ForkFamilyRequest<'_>) -> Result<ForkFamilyPla
     request.parent.validate()?;
     validate_plan_generation(request.parent, "parent")?;
     check_store_path(request.store, "fork memory store")?;
-    if let Some(parent_store) = request.parent_store {
+    let mut seen_layers: BTreeSet<&Path> = BTreeSet::new();
+    seen_layers.insert(request.store);
+    for parent_store in request.parent_stores {
         check_store_path(parent_store, "fork parent store")?;
-        if parent_store == request.store {
-            return Err(invalid(
-                "fork parent_store must be a distinct parent layer, not the primary store",
-            ));
+        if !seen_layers.insert(parent_store.as_path()) {
+            return Err(invalid(format!(
+                "fork parent_store {} duplicates the primary store or another parent layer",
+                parent_store.display()
+            )));
         }
     }
     if request.busy {
@@ -1001,7 +1144,7 @@ pub fn plan_fork_family(request: &ForkFamilyRequest<'_>) -> Result<ForkFamilyPla
         checkpoint: request.checkpoint.clone(),
         identity,
         store: request.store.to_path_buf(),
-        parent_store: request.parent_store.map(Path::to_path_buf),
+        parent_stores: request.parent_stores.to_vec(),
         children,
     };
     plan.validate()?;
@@ -1155,7 +1298,7 @@ pub fn memsnap_family_serve_spec(
         .arg(hash_to_hex(&manifest))
         .arg("--store")
         .arg(&plan.store);
-    if let Some(parent_store) = &plan.parent_store {
+    for parent_store in &plan.parent_stores {
         spec = spec.arg("--parent-store").arg(parent_store);
     }
     for child in &plan.children {
@@ -1435,20 +1578,134 @@ pub struct MemsnapFamilyServe {
     ready: ReadyInfo,
 }
 
+/// Failure returned by [`MemsnapFamilyServe::spawn_with_post_spawn`]. When
+/// post-spawn persistence or readiness fails, cleanup skips/errs killing the
+/// spawned process: `cleanup_confirmed == false` and `serve == Some(partial)`
+/// carrying the still-owned process so the caller can retain its lifetime
+/// pins (or register the partial serve) and retry reaping before releasing
+/// any CAS/GC protection. `cleanup_confirmed == true` means the serve was
+/// reaped and no process remains.
+pub struct FamilyServeSpawnFailure {
+    pub error: RuntimeError,
+    pub cleanup_confirmed: bool,
+    pub cleanup_error: Option<RuntimeError>,
+    pub serve: Option<MemsnapFamilyServe>,
+}
+
+impl From<RuntimeError> for FamilyServeSpawnFailure {
+    fn from(error: RuntimeError) -> Self {
+        Self {
+            error,
+            cleanup_confirmed: true,
+            cleanup_error: None,
+            serve: None,
+        }
+    }
+}
+
+impl From<RuntimeError> for Box<FamilyServeSpawnFailure> {
+    fn from(error: RuntimeError) -> Self {
+        Box::new(FamilyServeSpawnFailure::from(error))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAMILY_SPAWN_KILL_TIMEOUTS: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static TEST_FAMILY_READY_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_family_spawn_kill_timeouts(count: u32) {
+    TEST_FAMILY_SPAWN_KILL_TIMEOUTS.with(|remaining| remaining.set(count));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_family_spawn_ready_failure(fail: bool) {
+    TEST_FAMILY_READY_FAILURE.with(|flag| flag.set(fail));
+}
+
+fn kill_after_spawn_failure(
+    supervisor: &mut ProcessSupervisor,
+    handle: ProcessHandle,
+    kill_grace_ms: u64,
+) -> Result<(), RuntimeError> {
+    #[cfg(test)]
+    if TEST_FAMILY_SPAWN_KILL_TIMEOUTS.with(|remaining| {
+        let left = remaining.get();
+        if left > 0 {
+            remaining.set(left - 1);
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(RuntimeError::Timeout {
+            phase: "stop".into(),
+            timeout_ms: kill_grace_ms,
+        });
+    }
+    supervisor
+        .kill(handle, kill_grace_ms)
+        .map(|_| ())
+        .map_err(RuntimeError::from)
+}
+
 impl MemsnapFamilyServe {
     /// Spawn and wait for one family serve. The plan's committed landed
     /// checkpoint is revalidated against `plan.store` before any
     /// process or socket exists (manifest identity + closure + commit
     /// pairing). All planned sockets are validated collision-free, stale
     /// paths cleared and missing socket parents created, then the process is
-    /// spawned under [`ProcessSupervisor`] and awaited with a bounded
-    /// readiness deadline. Any failure kills/reaps the child, removes planned
-    /// sockets/created dirs and returns a structured error carrying the
-    /// bounded log tail.
+    /// spawned under [`ProcessSupervisor`], its identity handed to the
+    /// caller's immediate post-spawn hook (before readiness), and awaited
+    /// with a bounded readiness deadline. Any failure kills/reaps the child,
+    /// removes planned sockets/created dirs and returns a structured error
+    /// carrying the bounded log tail.
     pub fn spawn(plan: &ForkFamilyPlan, config: FamilyServeConfig) -> Result<Self, RuntimeError> {
+        match Self::spawn_with_post_spawn(plan, config, |_| Ok(())) {
+            Ok(serve) => Ok(serve),
+            Err(failure) => {
+                let FamilyServeSpawnFailure {
+                    error,
+                    cleanup_confirmed,
+                    cleanup_error,
+                    serve,
+                } = *failure;
+                if let Some(serve) = serve {
+                    eprintln!(
+                        "agentvfs: family serve {} standalone spawn cleanup unconfirmed (confirmed={cleanup_confirmed}, cleanup={cleanup_error:?}); dropping partial serve after primary error: {error}",
+                        serve.identity.serve_id
+                    );
+                    drop(serve);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Spawn and wait for one family serve, invoking `post_spawn` immediately
+    /// after the process exists and before all-socket readiness is awaited.
+    /// The hook lets the Runtime durably persist ownership of the serve
+    /// identity before any readiness/config work; a hook or readiness failure
+    /// attempts kill/reap cleanup and propagates whether that cleanup was
+    /// confirmed. When unconfirmed, the partial serve is returned so the
+    /// caller can retain its lifetime pins and retry reaping before any
+    /// CAS/GC protection is released.
+    pub fn spawn_with_post_spawn<F>(
+        plan: &ForkFamilyPlan,
+        config: FamilyServeConfig,
+        post_spawn: F,
+    ) -> Result<Self, Box<FamilyServeSpawnFailure>>
+    where
+        F: FnOnce(ProcessHandle) -> Result<(), RuntimeError>,
+    {
         plan.validate()?;
         config.validate()?;
-        plan.checkpoint.validate_against_store(&plan.store)?;
+        plan.checkpoint
+            .validate_against_store_layered(&plan.store, &plan.parent_stores)?;
 
         let socket_paths = plan.socket_paths();
         let mut created_dirs: Vec<PathBuf> = Vec::new();
@@ -1468,11 +1725,11 @@ impl MemsnapFamilyServe {
         }
         if let Err(error) = preflight {
             remove_created_dirs(&created_dirs);
-            return Err(error);
+            return Err(error.into());
         }
         if let Err(error) = create_log_parent_if_missing(&config.log_path) {
             remove_created_dirs(&created_dirs);
-            return Err(error);
+            return Err(error.into());
         }
 
         let spec = match memsnap_family_serve_spec(
@@ -1484,7 +1741,7 @@ impl MemsnapFamilyServe {
             Ok(spec) => spec,
             Err(error) => {
                 remove_created_dirs(&created_dirs);
-                return Err(error);
+                return Err(error.into());
             }
         };
         let mut supervisor = ProcessSupervisor::new();
@@ -1493,15 +1750,61 @@ impl MemsnapFamilyServe {
             Err(error) => {
                 let _ = remove_planned_sockets(&socket_paths);
                 remove_created_dirs(&created_dirs);
-                return Err(error.to_runtime_error());
+                return Err(error.to_runtime_error().into());
             }
         };
+        if let Err(error) = post_spawn(handle) {
+            let kill_grace_ms = config.stop_policy.kill_grace_ms.max(1);
+            let cleanup = kill_after_spawn_failure(&mut supervisor, handle, kill_grace_ms);
+            let _ = remove_planned_sockets(&socket_paths);
+            remove_created_dirs(&created_dirs);
+            if let Err(cleanup_error) = cleanup {
+                let partial = Self {
+                    supervisor,
+                    handle,
+                    identity: plan.identity.clone(),
+                    child_handles: plan.children.iter().map(|c| c.handle.clone()).collect(),
+                    sockets: plan.socket_pairs(),
+                    socket_paths,
+                    created_dirs,
+                    log_path: config.log_path,
+                    max_log_tail_bytes: config.max_log_tail_bytes,
+                    stop_policy: config.stop_policy,
+                    ready: ReadyInfo {
+                        waited_ms: 0,
+                        attempts: 0,
+                    },
+                };
+                return Err(Box::new(FamilyServeSpawnFailure {
+                    error,
+                    cleanup_confirmed: false,
+                    cleanup_error: Some(cleanup_error),
+                    serve: Some(partial),
+                }));
+            }
+            return Err(Box::new(FamilyServeSpawnFailure {
+                error,
+                cleanup_confirmed: true,
+                cleanup_error: None,
+                serve: None,
+            }));
+        }
         let policy = ReadyPolicy::new(config.ready_timeout_ms, FAMILY_SERVE_READY_PHASE)
             .with_poll_interval_ms(config.ready_poll_ms);
         let probe_paths = socket_paths.clone();
-        let ready = supervisor.wait_ready_with(handle, &policy, move |_| {
-            probe_paths.iter().all(|path| is_socket_file(path))
-        });
+        #[cfg(test)]
+        let injected_ready_failure = TEST_FAMILY_READY_FAILURE.with(|flag| flag.replace(false));
+        #[cfg(not(test))]
+        let injected_ready_failure = false;
+        let ready: Result<ReadyInfo, String> = if injected_ready_failure {
+            Err("injected family readiness failure".to_string())
+        } else {
+            supervisor
+                .wait_ready_with(handle, &policy, move |_| {
+                    probe_paths.iter().all(|path| is_socket_file(path))
+                })
+                .map_err(|error| error.to_string())
+        };
         match ready {
             Ok(info) => Ok(Self {
                 supervisor,
@@ -1519,13 +1822,44 @@ impl MemsnapFamilyServe {
             Err(error) => {
                 let tail =
                     read_bounded_family_log_tail(&config.log_path, config.max_log_tail_bytes);
-                let _ = supervisor.kill(handle, config.stop_policy.kill_grace_ms.max(1));
-                let _ = remove_planned_sockets(&socket_paths);
-                remove_created_dirs(&created_dirs);
-                Err(invalid(format!(
+                let error = invalid(format!(
                     "memsnap family serve not ready: {error}; bounded log tail: {}",
                     tail.trim_end()
-                )))
+                ));
+                let kill_grace_ms = config.stop_policy.kill_grace_ms.max(1);
+                let cleanup = kill_after_spawn_failure(&mut supervisor, handle, kill_grace_ms);
+                let _ = remove_planned_sockets(&socket_paths);
+                remove_created_dirs(&created_dirs);
+                if let Err(cleanup_error) = cleanup {
+                    let partial = Self {
+                        supervisor,
+                        handle,
+                        identity: plan.identity.clone(),
+                        child_handles: plan.children.iter().map(|c| c.handle.clone()).collect(),
+                        sockets: plan.socket_pairs(),
+                        socket_paths,
+                        created_dirs,
+                        log_path: config.log_path,
+                        max_log_tail_bytes: config.max_log_tail_bytes,
+                        stop_policy: config.stop_policy,
+                        ready: ReadyInfo {
+                            waited_ms: 0,
+                            attempts: 0,
+                        },
+                    };
+                    return Err(Box::new(FamilyServeSpawnFailure {
+                        error,
+                        cleanup_confirmed: false,
+                        cleanup_error: Some(cleanup_error),
+                        serve: Some(partial),
+                    }));
+                }
+                Err(Box::new(FamilyServeSpawnFailure {
+                    error,
+                    cleanup_confirmed: true,
+                    cleanup_error: None,
+                    serve: None,
+                }))
             }
         }
     }
@@ -1708,11 +2042,22 @@ impl std::fmt::Debug for MemsnapFamilyServe {
 impl Drop for MemsnapFamilyServe {
     fn drop(&mut self) {
         if self.supervisor.is_live(self.handle) {
-            let _ = self
+            if let Err(error) = self
                 .supervisor
-                .kill(self.handle, self.stop_policy.kill_grace_ms.max(1));
+                .kill(self.handle, self.stop_policy.kill_grace_ms.max(1))
+            {
+                eprintln!(
+                    "agentvfs: family serve {} drop kill not confirmed: {error}",
+                    self.identity.serve_id
+                );
+            }
         }
-        let _ = self.cleanup_sockets();
+        if let Err(error) = self.cleanup_sockets() {
+            eprintln!(
+                "agentvfs: family serve {} drop socket cleanup failed: {error}",
+                self.identity.serve_id
+            );
+        }
         self.cleanup_dirs();
     }
 }

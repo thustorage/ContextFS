@@ -484,3 +484,101 @@ fn serve_binary_live_restore_rollback_generation_and_land_wire_shapes() {
     }
     let _ = wait_child_exit(&mut child, Duration::from_secs(5));
 }
+
+#[test]
+fn fork_cli_emits_typed_request_and_prints_receipt() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("bfork");
+    let socket = dir.join("c.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind mock fork socket");
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        let (stream, _) = listener.accept().expect("accept fork client");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read fork request line");
+        let response = json!({
+            "status": "ok",
+            "op_id": "cli-fork-op",
+            "receipt": {
+                "kind": "fork",
+                "op_id": "cli-fork-op",
+                "sandbox": {"sandbox_id": "sb-parent", "generation": 1},
+                "state": "running",
+                "parent_checkpoint": {
+                    "commit": "11".repeat(32),
+                    "manifest": "22".repeat(32),
+                    "generation": 1
+                },
+                "children": [{
+                    "handle": {"sandbox_id": "child-a", "generation": 2},
+                    "outcome": {"status": "loaded", "resume_token": "resume-tok"},
+                    "load_us": 12
+                }],
+                "family_serve": {"serve_id": "family-abc", "manifest": "22".repeat(32)},
+                "timings_us": 34
+            }
+        });
+        let mut stream = stream;
+        stream
+            .write_all(format!("{}\n", response).as_bytes())
+            .expect("write fork response");
+        stream.flush().ok();
+        line
+    });
+    let output = client(
+        &socket,
+        &[
+            "fork",
+            "--sandbox-id",
+            "sb-parent",
+            "--generation",
+            "1",
+            "--op-id",
+            "cli-fork-op",
+            "--parent-commit",
+            &"11".repeat(32),
+            "--parent-generation",
+            "1",
+            "--parent-manifest",
+            &"22".repeat(32),
+            "--children",
+            "child-a:2,child-b:3",
+        ],
+    );
+    let line = server.join().expect("mock fork server joins");
+    let request: Value = serde_json::from_str(line.trim()).expect("fork request line JSON");
+    assert_eq!(request["protocol_version"], json!(1));
+    assert_eq!(request["op_id"], json!("cli-fork-op"));
+    assert_eq!(
+        request["sandbox"],
+        json!({"sandbox_id": "sb-parent", "generation": 1})
+    );
+    assert_eq!(
+        request["body"],
+        json!({
+            "kind": "fork",
+            "parent": {
+                "commit": "11".repeat(32),
+                "manifest": "22".repeat(32),
+                "generation": 1
+            },
+            "children": [
+                {"sandbox_id": "child-a", "generation": 2},
+                {"sandbox_id": "child-b", "generation": 3}
+            ]
+        })
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "client stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
+    let value: Value = serde_json::from_str(stdout.trim()).expect("fork receipt JSON");
+    assert_eq!(value["status"], json!("ok"));
+    assert_eq!(value["receipt"]["kind"], json!("fork"));
+    assert_eq!(value["receipt"]["children"][0]["outcome"]["status"], json!("loaded"));
+    assert_eq!(value["receipt"]["family_serve"]["serve_id"], json!("family-abc"));
+}

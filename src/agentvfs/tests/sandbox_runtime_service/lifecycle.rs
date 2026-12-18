@@ -357,7 +357,7 @@ fn phase2_boundaries_and_warm_pool_not_implemented() {
                 parent: target.clone(),
                 children: vec![handle("child", 1)],
             },
-            "fork in the Phase 2",
+            "fork in fs_only",
         ),
         (
             "p2-rollback-restore",

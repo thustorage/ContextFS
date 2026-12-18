@@ -296,6 +296,21 @@ pub struct PoolSettings {
     pub fc_warm: u32,
 }
 
+/// Typed selector for the fork memory-serve topology. `Family` (the default)
+/// uses one `memsnap serve` family process over all child socket pairs;
+/// `PerChild` spawns one serve per child owned by that child runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkServeMode {
+    #[default]
+    Family,
+    PerChild,
+}
+
+fn fork_serve_is_default(mode: &ForkServeMode) -> bool {
+    *mode == ForkServeMode::Family
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TimeoutSettings {
@@ -354,6 +369,8 @@ pub struct RuntimeConfigV1 {
     pub agentvfs: AgentvfsSettings,
     #[serde(default)]
     pub pool: PoolSettings,
+    #[serde(default, skip_serializing_if = "fork_serve_is_default")]
+    pub fork_serve: ForkServeMode,
     #[serde(default)]
     pub timeouts: TimeoutSettings,
     #[serde(default)]
@@ -549,6 +566,17 @@ impl RuntimeConfigV1 {
             "kill_escalation.kill_grace_ms",
             self.kill_escalation.kill_grace_ms,
         )?;
+        if self.pool.fc_warm as usize
+            > crate::sandbox_runtime_pool::MAX_WARM_POOL_CAPACITY
+        {
+            return Err(ConfigError::InvalidField {
+                field: "pool.fc_warm".into(),
+                reason: format!(
+                    "must be in 0..={}",
+                    crate::sandbox_runtime_pool::MAX_WARM_POOL_CAPACITY
+                ),
+            });
+        }
         self.validate_mem_policy()?;
         match self.vmm {
             VmmV1::Firecracker => Ok(()),

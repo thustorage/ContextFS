@@ -8,10 +8,10 @@ use std::time::Instant;
 use agentvfs::commit::RuntimeCompat;
 use agentvfs::hash::{hash_to_hex, object_hash, Hash};
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{
-    BackendCall, BackendCheckpointOutcome, BackendCreateOutcome, BackendLiveCheckpointOutcome,
-    BackendRecoverOutcome, BackendRestoreOutcome, BackendRollbackOutcome, BackendStartOutcome,
-    BackendStatusOutcome, BackendStopOutcome, LiveCheckpointCall, LiveTransactionObserver,
-    SandboxBackend,
+    BackendCall, BackendCheckpointOutcome, BackendCreateOutcome, BackendForkChildOutcome,
+    BackendForkOutcome, BackendLiveCheckpointOutcome, BackendRecoverOutcome,
+    BackendRestoreOutcome, BackendRollbackOutcome, BackendStartOutcome, BackendStatusOutcome,
+    BackendStopOutcome, ForkChildCall, LiveCheckpointCall, LiveTransactionObserver, SandboxBackend,
 };
 use agentvfs::sandbox_runtime::{
     parse_v1_config_value, CasTruth, CheckpointRef, CheckpointTimings, DirtyMode, FetchState,
@@ -256,6 +256,7 @@ pub enum CallKind {
     Stop,
     Kill,
     Recover,
+    Fork,
 }
 
 #[derive(Clone, Debug)]
@@ -395,6 +396,7 @@ struct TestBackendState {
     restore_failure: Option<RuntimeError>,
     live_after_observer_gate: Option<BlockGate>,
     pending_artifact_override: Option<PendingArtifactState>,
+    fork_children: Option<Vec<agentvfs::sandbox_runtime::ChildForkOutcome>>,
 }
 
 pub struct TestBackend {
@@ -426,6 +428,7 @@ impl TestBackend {
                 restore_failure: None,
                 live_after_observer_gate: None,
                 pending_artifact_override: None,
+                fork_children: None,
             }),
         }
     }
@@ -496,6 +499,10 @@ impl TestBackend {
 
     pub fn set_restore_failure(&self, error: Option<RuntimeError>) {
         lock(&self.state).restore_failure = error;
+    }
+
+    pub fn set_fork_children(&self, outcomes: Vec<agentvfs::sandbox_runtime::ChildForkOutcome>) {
+        lock(&self.state).fork_children = Some(outcomes);
     }
 
     pub fn block_live_after_observer(&self) -> BlockGate {
@@ -1028,6 +1035,61 @@ impl SandboxBackend for TestBackend {
             },
             manifest_depth: depth,
             processes,
+        })
+    }
+
+    fn fork(
+        &self,
+        call: &BackendCall<'_>,
+        parent: &CheckpointRef,
+        children: &[ForkChildCall],
+    ) -> Result<BackendForkOutcome, RuntimeError> {
+        self.enter(CallKind::Fork, call, None)?;
+        let state = lock(&self.state);
+        let manifest = parent.manifest.ok_or_else(|| RuntimeError::InvalidRequest {
+            reason: "fork test backend requires a parent manifest".into(),
+        })?;
+        let mut outcomes = Vec::with_capacity(children.len());
+        for (index, child) in children.iter().enumerate() {
+            let configured = state
+                .fork_children
+                .as_ref()
+                .and_then(|list| list.get(index))
+                .cloned();
+            let outcome = match configured {
+                Some(outcome) => outcome,
+                None => agentvfs::sandbox_runtime::ChildForkOutcome::Loaded {
+                    resume_token: ResumeToken::new(format!("resume-test-fork-{index}"))
+                        .expect("token"),
+                },
+            };
+            let processes = match &outcome {
+                agentvfs::sandbox_runtime::ChildForkOutcome::Loaded { .. } => state.processes.clone(),
+                agentvfs::sandbox_runtime::ChildForkOutcome::Failed { .. } => Vec::new(),
+            };
+            outcomes.push(BackendForkChildOutcome {
+                handle: child.handle.clone(),
+                outcome,
+                load_us: 10,
+                processes,
+            });
+        }
+        let family_serve = if call.config.fork_serve == agentvfs::sandbox_runtime::ForkServeMode::Family {
+            Some(agentvfs::sandbox_runtime::FamilyServeIdentity {
+                serve_id: format!("family-test-{}", call.op_id.as_str()),
+                manifest,
+            })
+        } else {
+            None
+        };
+        Ok(BackendForkOutcome {
+            children: outcomes,
+            family_serve,
+            parent_tree: object_hash(b"test-tree", call.op_id.as_str().as_bytes()),
+            manifest_depth: 0,
+            runtime_compat: test_live_compat(call.config),
+            timings_us: 42,
+            parent_processes: state.processes.clone(),
         })
     }
 

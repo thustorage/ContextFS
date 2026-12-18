@@ -2,6 +2,7 @@ mod binary;
 mod common;
 mod config;
 mod constraints;
+mod fork;
 mod health;
 mod lifecycle;
 mod live;

@@ -12,9 +12,11 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use agentvfs::inode_table::ROOT_ID;
-use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc, RB_PACK_NAME};
+use agentvfs::object_store::{MAX_PACK_PARENT_LAYERS, ObjectStore};
+use agentvfs::pack_store::{DATA_PACK_FILE, META_LOG_FILE};
+use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, RB_PACK_NAME};
 use agentvfs::working_tree::EntryKind;
-use agentvfs::{serialize_working_tree_v2, Backing, NodeKey};
+use agentvfs::{serialize_working_tree_v2, Backing, CasError, Hash, NodeKey};
 use fuse_backend_rs::abi::fuse_abi::{stat64, CreateIn, SetattrValid};
 use fuse_backend_rs::api::filesystem::{
     Context, DirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply, OpenOptions,
@@ -139,6 +141,107 @@ fn mount_at(store: &Path, cache: &Path, branch: &str) -> AgentVfs {
     let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
     let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
     AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+/// Mount config JSON with optional direct `parent_store` and nearest-first
+/// `parent_stores` chain, parsed the same double-parse way as `config_json`.
+fn layered_config_json(
+    blobs: &Path,
+    cache: &Path,
+    store: &Path,
+    branch: &str,
+    parent_store: Option<&Path>,
+    parent_stores: &[PathBuf],
+) -> String {
+    let mut agentvfs = serde_json::Map::new();
+    agentvfs.insert("store".into(), serde_json::json!(store.display().to_string()));
+    agentvfs.insert("branch".into(), serde_json::json!(branch));
+    if let Some(parent) = parent_store {
+        agentvfs.insert(
+            "parent_store".into(),
+            serde_json::json!(parent.display().to_string()),
+        );
+    }
+    if !parent_stores.is_empty() {
+        agentvfs.insert(
+            "parent_stores".into(),
+            serde_json::json!(
+                parent_stores
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    serde_json::json!({
+        "version": 2,
+        "backend": { "type": "localfs", "localfs": { "dir": blobs.display().to_string() } },
+        "cache": { "type": "blobcache", "compressed": false, "validate": false, "filecache": { "work_dir": cache.display().to_string() } },
+        "rafs": { "mode": "direct", "validate": false, "enable_xattr": true },
+        "agentvfs": serde_json::Value::Object(agentvfs),
+    })
+    .to_string()
+}
+
+fn layered_mount_parts(
+    cache: &Path,
+    store: &Path,
+    branch: &str,
+    parent_store: Option<&Path>,
+    parent_stores: &[PathBuf],
+) -> (AgentVfsMountConfig, Arc<ConfigV2>) {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = layered_config_json(
+        &f.blobs,
+        cache,
+        store,
+        branch,
+        parent_store,
+        parent_stores,
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    (doc.agentvfs, Arc::new(cfg))
+}
+
+fn mount_layered_with(
+    store: &Path,
+    cache: &Path,
+    branch: &str,
+    parent_store: Option<&Path>,
+    parent_stores: &[PathBuf],
+) -> io::Result<AgentVfs> {
+    let (mount_cfg, rafs_cfg) =
+        layered_mount_parts(cache, store, branch, parent_store, parent_stores);
+    AgentVfs::new(&mount_cfg, rafs_cfg, &fixture().bootstrap)
+}
+
+fn mount_parent(store: &Path, parent: &Path, cache: &Path, branch: &str) -> AgentVfs {
+    mount_layered_with(store, cache, branch, Some(parent), &[]).expect("layered mount")
+}
+
+fn read_ref_tree(fs: &AgentVfs, branch: &str) -> Option<Hash> {
+    let target = fs.object_store().read_ref(branch).unwrap()?;
+    Some(fs.object_store().tree_root_for_ref(&target).unwrap())
+}
+
+fn pack_store_at(dir: &Path) -> ObjectStore {
+    let store = ObjectStore::new_pack(dir);
+    store.init_layout().expect("init_layout");
+    store
+}
+
+fn checkpoint_store(store: &ObjectStore) {
+    let pending: Vec<Hash> = store.drain_pending().into_iter().collect();
+    store.fsync_pending(&pending).expect("fsync_pending");
+}
+
+fn pack_file_bytes(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(dir.join(DATA_PACK_FILE)).expect("read data.pack"),
+        std::fs::read(dir.join(META_LOG_FILE)).expect("read meta.log"),
+    )
 }
 
 /// Phase 39: a fresh mount with explicit kernel cache timeouts (the shrink
@@ -4655,4 +4758,651 @@ fn rollback_legacy_arm_fires_no_identity_barrier_hook() {
     );
     assert_eq!(ops.len(), 1);
     assert_eq!(read_file(&fs, "/a.txt").unwrap(), b"seed\n");
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 3 nested fork: recursive read-only FS parent layers
+// ---------------------------------------------------------------------------
+
+/// Legacy JSON (no `parent_stores`) parses with an empty chain and
+/// serializes without inventing the field; a nearest-first chain roundtrips
+/// in order and the ConfigV2 double-parse still ignores the side key.
+#[test]
+fn mount_config_parent_stores_roundtrip_and_defaults() {
+    let legacy = r#"{ "agentvfs": { "store": "/s", "parent_store": "/p" } }"#;
+    let doc: AgentVfsConfigDoc = serde_json::from_str(legacy).expect("legacy doc");
+    assert_eq!(doc.agentvfs.parent_store.as_deref(), Some("/p"));
+    assert!(doc.agentvfs.parent_stores.is_empty(), "absent chain = empty");
+    let reserialized = serde_json::to_string(&doc).expect("serialize legacy");
+    assert!(
+        !reserialized.contains("parent_stores"),
+        "legacy serialization omits the empty chain: {reserialized}"
+    );
+    let round: AgentVfsConfigDoc = serde_json::from_str(&reserialized).expect("legacy roundtrip");
+    assert_eq!(round.agentvfs.parent_store.as_deref(), Some("/p"));
+    assert!(round.agentvfs.parent_stores.is_empty());
+
+    let chained = r#"{
+  "version": 2,
+  "backend": { "type": "localfs", "localfs": { "dir": "/blobs" } },
+  "agentvfs": {
+    "store": "/child",
+    "parent_store": "/mid",
+    "parent_stores": ["/mid", "/root", "/deepest"]
+  }
+}"#;
+    let cfg: ConfigV2 = serde_json::from_str(chained).expect("ConfigV2 ignores side key");
+    assert_eq!(cfg.version, 2);
+    let doc: AgentVfsConfigDoc = serde_json::from_str(chained).expect("chain doc");
+    assert_eq!(doc.agentvfs.parent_store.as_deref(), Some("/mid"));
+    assert_eq!(
+        doc.agentvfs.parent_stores,
+        vec![
+            "/mid".to_string(),
+            "/root".to_string(),
+            "/deepest".to_string()
+        ],
+        "nearest-first order preserved"
+    );
+    let json = serde_json::to_string(&doc).expect("serialize chain");
+    let round: AgentVfsConfigDoc = serde_json::from_str(&json).expect("chain roundtrip");
+    assert_eq!(round.agentvfs.parent_store, doc.agentvfs.parent_store);
+    assert_eq!(round.agentvfs.parent_stores, doc.agentvfs.parent_stores);
+    assert_eq!(round.agentvfs.store, "/child");
+}
+
+/// The bounded ObjectStore helper composes nearest-first read-only parent
+/// roots recursively; a miss in the nearer layers falls through all the way
+/// to the deepest one, and an object absent everywhere is Missing.
+#[test]
+fn parent_chain_helper_resolves_nearest_first_with_missing_fallthrough() {
+    let tmp = tempfile::tempdir().unwrap();
+    let near_dir = tmp.path().join("near");
+    let mid_dir = tmp.path().join("mid");
+    let deep_dir = tmp.path().join("deep");
+    let primary_dir = tmp.path().join("primary");
+
+    let near = pack_store_at(&near_dir);
+    let h_near = near.write_blob(b"near-layer object").unwrap();
+    checkpoint_store(&near);
+    drop(near);
+    let mid = pack_store_at(&mid_dir);
+    let h_mid = mid.write_blob(b"mid-layer object").unwrap();
+    checkpoint_store(&mid);
+    drop(mid);
+    let deep = pack_store_at(&deep_dir);
+    let h_deep = deep.write_blob(b"deep-layer object").unwrap();
+    checkpoint_store(&deep);
+    drop(deep);
+
+    let empty: Vec<PathBuf> = Vec::new();
+    assert!(
+        ObjectStore::open_pack_parent_chain_read_only(&primary_dir, &empty)
+            .unwrap()
+            .is_none(),
+        "no parent roots = no chain"
+    );
+
+    let chain = ObjectStore::open_pack_parent_chain_read_only(
+        &primary_dir,
+        &[near_dir.clone(), mid_dir.clone(), deep_dir.clone()],
+    )
+    .expect("open chain")
+    .expect("non-empty chain");
+    assert_eq!(chain.read_blob(&h_near).unwrap(), b"near-layer object");
+    assert_eq!(chain.read_blob(&h_mid).unwrap(), b"mid-layer object");
+    assert_eq!(
+        chain.read_blob(&h_deep).unwrap(),
+        b"deep-layer object",
+        "a miss in the two nearer layers falls through to the deepest"
+    );
+    assert!(chain.object_exists(&h_deep));
+    assert_eq!(chain.object_tag(&h_deep).unwrap(), b"blob");
+
+    let missing = whole_blob_hash(b"absent from every layer");
+    let err = chain.read_blob(&missing).unwrap_err();
+    assert!(
+        matches!(err, CasError::Missing(_)),
+        "an object absent from every layer is Missing, got {err:?}"
+    );
+}
+
+/// Duplicates (including symlink aliases), a primary/parent cycle and an
+/// over-deep chain all fail closed with InvalidInput before serving reads.
+#[test]
+fn parent_chain_helper_fails_closed_on_duplicates_cycles_and_depth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mid_dir = tmp.path().join("mid");
+    let deep_dir = tmp.path().join("deep");
+    for dir in [&mid_dir, &deep_dir] {
+        let store = pack_store_at(dir);
+        store.write_blob(b"seed").unwrap();
+        checkpoint_store(&store);
+    }
+    let primary = tmp.path().join("primary");
+
+    let err = ObjectStore::open_pack_parent_chain_read_only(
+        &primary,
+        &[mid_dir.clone(), mid_dir.clone()],
+    )
+    .err()
+    .expect("duplicate parent layer must fail");
+    match &err {
+        CasError::InvalidInput(message) => assert!(
+            message.contains("duplicate"),
+            "duplicate message: {message}"
+        ),
+        other => panic!("expected InvalidInput duplicate, got {other:?}"),
+    }
+
+    let mid_link = tmp.path().join("mid-link");
+    std::os::unix::fs::symlink(&mid_dir, &mid_link).expect("symlink");
+    let err = ObjectStore::open_pack_parent_chain_read_only(
+        &primary,
+        &[mid_dir.clone(), mid_link.clone()],
+    )
+    .err()
+    .expect("a symlink alias is a duplicate layer");
+    match &err {
+        CasError::InvalidInput(message) => assert!(
+            message.contains("duplicate"),
+            "symlink duplicate message: {message}"
+        ),
+        other => panic!("expected InvalidInput duplicate, got {other:?}"),
+    }
+
+    let err =
+        ObjectStore::open_pack_parent_chain_read_only(&mid_dir, std::slice::from_ref(&mid_dir))
+            .err()
+            .expect("a store cannot be its own parent");
+    match &err {
+        CasError::InvalidInput(message) => assert!(
+            message.contains("cycle"),
+            "self-parent cycle message: {message}"
+        ),
+        other => panic!("expected InvalidInput cycle, got {other:?}"),
+    }
+
+    let chain = ObjectStore::open_pack_parent_chain_read_only(
+        &primary,
+        &[mid_dir.clone(), deep_dir.clone()],
+    )
+    .expect("distinct chain opens")
+    .expect("non-empty chain");
+    assert!(chain.object_exists(&whole_blob_hash(b"seed")));
+
+    let too_deep: Vec<PathBuf> = (0..=MAX_PACK_PARENT_LAYERS)
+        .map(|index| tmp.path().join(format!("layer-{index}")))
+        .collect();
+    let err = ObjectStore::open_pack_parent_chain_read_only(&primary, &too_deep)
+        .err()
+        .expect("over-deep chain fails before opening any layer");
+    match &err {
+        CasError::InvalidInput(message) => assert!(
+            message.contains("depth") && message.contains("bound"),
+            "depth message: {message}"
+        ),
+        other => panic!("expected InvalidInput depth, got {other:?}"),
+    }
+    let at_bound: Vec<PathBuf> = too_deep[..MAX_PACK_PARENT_LAYERS].to_vec();
+    let err = ObjectStore::open_pack_parent_chain_read_only(&primary, &at_bound)
+        .err()
+        .expect("a missing layer still fails the open");
+    assert!(
+        matches!(err, CasError::Io(_)),
+        "the depth bound itself accepts {MAX_PACK_PARENT_LAYERS} layers: {err:?}"
+    );
+}
+
+/// A corrupt object in a nearer layer stops the read (Corrupt, never a
+/// quiet fallthrough to the valid deeper copy); corruption inside a
+/// committed layer fails the open itself.
+#[test]
+fn parent_chain_corrupt_layer_fails_closed_without_fallthrough() {
+    use std::os::unix::fs::FileExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let near_dir = tmp.path().join("near");
+    let far_dir = tmp.path().join("far");
+    let payload = b"content-addressed payload present in both layers";
+    let near = pack_store_at(&near_dir);
+    let near_hash = near.write_blob(payload).unwrap();
+    let near_other = near.write_blob(b"near-only valid object").unwrap();
+    checkpoint_store(&near);
+    drop(near);
+    let far = pack_store_at(&far_dir);
+    let far_hash = far.write_blob(payload).unwrap();
+    assert_eq!(near_hash, far_hash, "same content, same object hash");
+    let far_only = far.write_blob(b"far-only valid object").unwrap();
+    checkpoint_store(&far);
+    drop(far);
+
+    let chain = ObjectStore::open_pack_parent_chain_read_only(
+        &tmp.path().join("primary"),
+        &[near_dir.clone(), far_dir.clone()],
+    )
+    .expect("open chain")
+    .expect("chain");
+    assert_eq!(chain.read_blob(&near_hash).unwrap(), payload.as_slice());
+
+    // Corrupt the nearest layer's record tag in place: the object is in its
+    // index, so the read hits corrupt data there and must NOT fall through
+    // to the valid deepest copy.
+    let near_ro = ObjectStore::new_pack_read_only(&near_dir).expect("near read-only");
+    let (_, offset, _) = near_ro
+        .list_index_entries()
+        .unwrap()
+        .into_iter()
+        .find(|(hash, _, _)| hash == &near_hash)
+        .expect("near index entry");
+    drop(near_ro);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(near_dir.join(DATA_PACK_FILE))
+        .expect("open data.pack for corruption");
+    file.write_all_at(b"xxxx", offset + 9).expect("corrupt tag");
+    drop(file);
+    let err = chain.read_blob(&near_hash).unwrap_err();
+    assert!(
+        matches!(err, CasError::Corrupt(_)),
+        "corrupt nearer layer must stop the read, got {err:?}"
+    );
+    assert_eq!(
+        chain.read_blob(&near_other).unwrap(),
+        b"near-only valid object"
+    );
+    assert_eq!(
+        chain.read_blob(&far_only).unwrap(),
+        b"far-only valid object"
+    );
+
+    // Corruption in a committed parent layer (with its open-time caches in
+    // place) also fails closed when read through the chain.
+    let bad_dir = tmp.path().join("bad");
+    let bad = pack_store_at(&bad_dir);
+    let bad_hash = bad.write_blob(b"committed parent object").unwrap();
+    checkpoint_store(&bad);
+    bad.write_ref("main", &bad_hash).unwrap();
+    let (_, bad_offset, _) = bad
+        .list_index_entries()
+        .unwrap()
+        .into_iter()
+        .find(|(hash, _, _)| hash == &bad_hash)
+        .expect("bad index entry");
+    drop(bad);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(bad_dir.join(DATA_PACK_FILE))
+        .expect("open bad data.pack");
+    file.write_all_at(b"xxxx", bad_offset + 9)
+        .expect("corrupt committed tag");
+    drop(file);
+    let bad_chain =
+        ObjectStore::open_pack_parent_chain_read_only(&tmp.path().join("primary"), &[bad_dir])
+            .expect("open committed parent")
+            .expect("chain");
+    let err = bad_chain
+        .read_blob(&bad_hash)
+        .expect_err("a corrupt committed parent object must fail closed");
+    assert!(
+        matches!(err, CasError::Corrupt(_)),
+        "corrupt committed parent layer must fail closed, got {err:?}"
+    );
+}
+
+/// Composed read-only parent layers refuse every mutation and keep their
+/// backing stores byte-identical; refs stay layer-local.
+#[test]
+fn parent_chain_is_read_only_and_refuses_mutations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let near_dir = tmp.path().join("near");
+    let far_dir = tmp.path().join("far");
+    let near = pack_store_at(&near_dir);
+    let h_near = near.write_blob(b"near mutation seed").unwrap();
+    near.write_ref("main", &h_near).unwrap();
+    checkpoint_store(&near);
+    drop(near);
+    let far = pack_store_at(&far_dir);
+    let h_far = far.write_blob(b"far mutation seed").unwrap();
+    far.write_ref("main", &h_far).unwrap();
+    far.write_ref("deep", &h_far).unwrap();
+    checkpoint_store(&far);
+    drop(far);
+
+    let near_bytes = pack_file_bytes(&near_dir);
+    let far_bytes = pack_file_bytes(&far_dir);
+
+    let chain = ObjectStore::open_pack_parent_chain_read_only(
+        &tmp.path().join("primary"),
+        &[near_dir.clone(), far_dir.clone()],
+    )
+    .expect("open chain")
+    .expect("chain");
+
+    // Refs stay layer-local: the chain's ref view is the nearest layer's.
+    assert_eq!(chain.read_ref("main").unwrap(), Some(h_near));
+    assert_eq!(chain.read_ref("deep").unwrap(), None);
+
+    let fresh = b"mutation attempt through the read-only chain";
+    assert!(chain.write_blob(fresh).is_err(), "write_blob must fail");
+    assert!(
+        chain.write_ref("main", &whole_blob_hash(fresh)).is_err(),
+        "write_ref must fail"
+    );
+    assert!(chain.delete_ref("main").is_err(), "delete_ref must fail");
+    assert!(chain.compact().is_err(), "compact must fail");
+    assert_eq!(
+        pack_file_bytes(&near_dir),
+        near_bytes,
+        "nearest layer untouched"
+    );
+    assert_eq!(
+        pack_file_bytes(&far_dir),
+        far_bytes,
+        "deepest layer untouched"
+    );
+
+    // A single parent opened read-only also refuses writes.
+    let far_ro = ObjectStore::new_pack_read_only(&far_dir).expect("read-only parent");
+    assert!(far_ro.write_blob(fresh).is_err());
+    assert!(far_ro.write_ref("main", &h_far).is_err());
+    assert!(far_ro.delete_ref("deep").is_err());
+    assert_eq!(pack_file_bytes(&far_dir), far_bytes);
+}
+
+/// Three-layer FS object resolution through a mounted grandchild
+/// (writable child over [middle, grandparent]) plus nearest-layer
+/// precedence, child-local refs, read-only parent immutability and a
+/// read-only `new_view` over the same chain.
+#[test]
+fn layered_mount_three_layer_resolution_precedence_and_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gp_dir = tmp.path().join("gp");
+    let mid_dir = tmp.path().join("mid");
+    let child_dir = tmp.path().join("child");
+
+    let gp = mount_at(&gp_dir, &tmp.path().join("cache-gp"), "main");
+    write_file(&gp, "/root.txt", b"grandparent-root").unwrap();
+    write_file(&gp, "/grandparent-only.txt", b"grandparent-only").unwrap();
+    write_file(&gp, "/etc/issue", b"grandparent-issue").unwrap();
+    let root_gp = gp.commit().unwrap();
+
+    // Middle forks over the grandparent via the legacy single parent_store.
+    let mid = mount_parent(&mid_dir, &gp_dir, &tmp.path().join("cache-mid"), "main");
+    mid.rollback(&root_gp).unwrap();
+    assert_eq!(read_file(&mid, "/root.txt").unwrap(), b"grandparent-root");
+    write_file(&mid, "/mid.txt", b"middle-file").unwrap();
+    write_file(&mid, "/etc/issue", b"middle-issue").unwrap();
+    let root_mid = mid.commit().unwrap();
+    assert_ne!(root_mid, root_gp);
+
+    let gp_bytes = pack_file_bytes(&gp_dir);
+    let mid_bytes = pack_file_bytes(&mid_dir);
+
+    // Grandchild mounts over the full nearest-first chain [middle, grandparent].
+    let chain = vec![mid_dir.clone(), gp_dir.clone()];
+    let child = mount_layered_with(
+        &child_dir,
+        &tmp.path().join("cache-child"),
+        "main",
+        None,
+        &chain,
+    )
+    .expect("grandchild mount over chain");
+    child.rollback(&root_mid).unwrap();
+
+    // Three-layer FS object resolution: middle tree/blobs, grandparent
+    // tree/blobs (only in the deepest store), and the RAFS base.
+    assert_eq!(read_file(&child, "/root.txt").unwrap(), b"grandparent-root");
+    assert_eq!(
+        read_file(&child, "/grandparent-only.txt").unwrap(),
+        b"grandparent-only"
+    );
+    assert_eq!(read_file(&child, "/mid.txt").unwrap(), b"middle-file");
+    assert_eq!(read_file(&child, "/hello.txt").unwrap(), HELLO_CONTENT);
+    // Nearest-layer precedence: middle's /etc/issue shadows grandparent's.
+    assert_eq!(read_file(&child, "/etc/issue").unwrap(), b"middle-issue");
+
+    // Child-local writes shadow every parent layer and stay child-local.
+    write_file(&child, "/etc/issue", b"child-issue").unwrap();
+    write_file(&child, "/child.txt", b"child-only").unwrap();
+    let root_child = child.commit().unwrap();
+    assert_eq!(read_file(&child, "/etc/issue").unwrap(), b"child-issue");
+    assert_eq!(read_file(&child, "/root.txt").unwrap(), b"grandparent-root");
+    assert_eq!(read_file(&child, "/mid.txt").unwrap(), b"middle-file");
+
+    // Read-only parents are byte-identical after the child mount, writes
+    // and commit; their refs and content are untouched.
+    assert_eq!(
+        pack_file_bytes(&gp_dir),
+        gp_bytes,
+        "grandparent store untouched"
+    );
+    assert_eq!(
+        pack_file_bytes(&mid_dir),
+        mid_bytes,
+        "middle store untouched"
+    );
+    assert_eq!(read_ref_tree(&gp, "main"), Some(root_gp));
+    assert_eq!(read_ref_tree(&mid, "main"), Some(root_mid));
+    assert_eq!(read_ref_tree(&child, "main"), Some(root_child));
+
+    // Read-only parent handles refuse mutations outright.
+    let mid_ro = ObjectStore::new_pack_read_only(&mid_dir).expect("mid read-only");
+    assert!(mid_ro.write_blob(b"parent-mutation-attempt").is_err());
+    assert!(mid_ro.write_ref("main", &root_mid).is_err());
+    assert!(mid_ro.compact().is_err());
+    drop(mid_ro);
+
+    drop(child);
+
+    // new_view over the same chain sees all three layers from the child root.
+    let f = fixture();
+    let (view_cfg, view_rafs) = layered_mount_parts(
+        &tmp.path().join("cache-view"),
+        &child_dir,
+        "main",
+        Some(&mid_dir),
+        &chain,
+    );
+    let view = AgentVfs::new_view(&view_cfg, view_rafs, &f.bootstrap, &root_child)
+        .expect("new_view over chain");
+    assert_eq!(read_file(&view, "/root.txt").unwrap(), b"grandparent-root");
+    assert_eq!(
+        read_file(&view, "/grandparent-only.txt").unwrap(),
+        b"grandparent-only"
+    );
+    assert_eq!(read_file(&view, "/mid.txt").unwrap(), b"middle-file");
+    assert_eq!(read_file(&view, "/etc/issue").unwrap(), b"child-issue");
+    assert_eq!(read_file(&view, "/hello.txt").unwrap(), HELLO_CONTENT);
+    assert!(
+        view.object_store().write_blob(b"view-write-attempt").is_err(),
+        "new_view's store chain is read-only"
+    );
+    drop(view);
+
+    // The view at the middle root resolves its grandparent layer too and
+    // hides later child-local paths.
+    let (view_cfg, view_rafs) = layered_mount_parts(
+        &tmp.path().join("cache-view-mid"),
+        &child_dir,
+        "main",
+        None,
+        &chain,
+    );
+    let view_mid = AgentVfs::new_view(&view_cfg, view_rafs, &f.bootstrap, &root_mid)
+        .expect("new_view at middle root over chain");
+    assert_eq!(
+        read_file(&view_mid, "/root.txt").unwrap(),
+        b"grandparent-root"
+    );
+    assert_eq!(read_file(&view_mid, "/etc/issue").unwrap(), b"middle-issue");
+    let err = lp(&view_mid, "/child.txt").expect_err("child-local path absent at middle root");
+    assert_eq!(errno(&err), libc::ENOENT);
+}
+
+/// `parent_store` and `parent_stores` must agree on the direct parent;
+/// disagreement, duplicates, a primary/parent cycle, an empty entry and an
+/// over-deep chain all fail closed at mount, while both-field agreement and
+/// a chain-only config both resolve the full chain.
+#[test]
+fn layered_mount_parent_store_chain_agreement_and_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gp_dir = tmp.path().join("gp");
+    let mid_dir = tmp.path().join("mid");
+    let gp = mount_at(&gp_dir, &tmp.path().join("cache-gp"), "main");
+    write_file(&gp, "/root.txt", b"gp-root").unwrap();
+    let root_gp = gp.commit().unwrap();
+    let mid = mount_parent(&mid_dir, &gp_dir, &tmp.path().join("cache-mid"), "main");
+    mid.rollback(&root_gp).unwrap();
+    write_file(&mid, "/mid.txt", b"mid-file").unwrap();
+    let root_mid = mid.commit().unwrap();
+    let chain = vec![mid_dir.clone(), gp_dir.clone()];
+
+    // Direct parent agreeing with the nearest chain entry mounts and reads
+    // through the whole chain.
+    let both_dir = tmp.path().join("both");
+    let both = mount_layered_with(
+        &both_dir,
+        &tmp.path().join("cache-both"),
+        "main",
+        Some(&mid_dir),
+        &chain,
+    )
+    .expect("agreed parent_store + parent_stores");
+    both.rollback(&root_mid).unwrap();
+    assert_eq!(read_file(&both, "/root.txt").unwrap(), b"gp-root");
+    assert_eq!(read_file(&both, "/mid.txt").unwrap(), b"mid-file");
+
+    // Disagreement between direct parent and the nearest chain entry fails.
+    let err = mount_layered_with(
+        &tmp.path().join("mismatch"),
+        &tmp.path().join("cache-mismatch"),
+        "main",
+        Some(&gp_dir),
+        &chain,
+    )
+    .err()
+    .expect("parent_store != parent_stores[0] must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    let err = mount_layered_with(
+        &tmp.path().join("mismatch-order"),
+        &tmp.path().join("cache-mismatch-order"),
+        "main",
+        Some(&mid_dir),
+        &[gp_dir.clone(), mid_dir.clone()],
+    )
+    .err()
+    .expect("reversed chain disagrees with the direct parent");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    let (bad_cfg, bad_rafs) = layered_mount_parts(
+        &tmp.path().join("cache-view-mismatch"),
+        &tmp.path().join("mismatch-view"),
+        "main",
+        Some(&gp_dir),
+        &chain,
+    );
+    let err = AgentVfs::new_view(&bad_cfg, bad_rafs, &fixture().bootstrap, &root_mid)
+        .err()
+        .expect("new_view must refuse a mismatched config too");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+
+    // Duplicate, primary-cycle, empty and over-deep chains fail at mount.
+    let err = mount_layered_with(
+        &tmp.path().join("dup"),
+        &tmp.path().join("cache-dup"),
+        "main",
+        None,
+        &[mid_dir.clone(), mid_dir.clone()],
+    )
+    .err()
+    .expect("duplicate parent_stores must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    let cycle_dir = tmp.path().join("cycle-child");
+    let err = mount_layered_with(
+        &cycle_dir,
+        &tmp.path().join("cache-cycle"),
+        "main",
+        None,
+        &[cycle_dir.clone(), mid_dir.clone(), gp_dir.clone()],
+    )
+    .err()
+    .expect("the primary store listed as its own parent must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    let err = mount_layered_with(
+        &tmp.path().join("empty-entry"),
+        &tmp.path().join("cache-empty-entry"),
+        "main",
+        None,
+        &[PathBuf::from("")],
+    )
+    .err()
+    .expect("an empty parent_stores entry must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    let too_deep: Vec<PathBuf> = (0..=MAX_PACK_PARENT_LAYERS)
+        .map(|index| tmp.path().join(format!("layer-{index}")))
+        .collect();
+    let err = mount_layered_with(
+        &tmp.path().join("deep"),
+        &tmp.path().join("cache-deep"),
+        "main",
+        None,
+        &too_deep,
+    )
+    .err()
+    .expect("an over-deep parent_stores chain must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+}
+
+/// Legacy single-parent configs stay on the unchanged mount/ref/pin path:
+/// reads fall through one parent, writes stay child-local and the p112 pin
+/// is still created in the direct parent carrying its live head set.
+#[test]
+fn layered_mount_single_parent_legacy_compat_keeps_pin_behavior() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent_dir = tmp.path().join("parent");
+    let child_dir = tmp.path().join("child");
+    let parent = mount_at(&parent_dir, &tmp.path().join("cache-p"), "main");
+    write_file(&parent, "/parent.txt", b"parent-v1").unwrap();
+    write_file(&parent, "/etc/issue", b"parent-issue").unwrap();
+    let parent_root = parent.commit().unwrap();
+    let parent_bytes = pack_file_bytes(&parent_dir);
+
+    let child = mount_parent(
+        &child_dir,
+        &parent_dir,
+        &tmp.path().join("cache-c"),
+        "main",
+    );
+    child.rollback(&parent_root).unwrap();
+    assert_eq!(read_file(&child, "/parent.txt").unwrap(), b"parent-v1");
+    assert_eq!(read_file(&child, "/etc/issue").unwrap(), b"parent-issue");
+    assert_eq!(read_file(&child, "/hello.txt").unwrap(), HELLO_CONTENT);
+
+    // p112 pin behavior unchanged: the mount pins the parent's live head
+    // set under c-<store hash prefix>-<pid>.
+    let digest = blake3::hash(child_dir.to_string_lossy().as_bytes()).to_hex();
+    let pin_name = format!("c-{}-{}", &digest.as_str()[..16], std::process::id());
+    let pin_path = parent_dir.join("pins").join(&pin_name);
+    let pin_bytes = std::fs::read(&pin_path).expect("legacy child pin exists");
+    let parent_head = parent.object_store().read_ref("main").unwrap().unwrap();
+    assert_eq!(
+        pin_bytes,
+        parent_head.0.to_vec(),
+        "pin carries the parent live head set"
+    );
+
+    write_file(&child, "/child.txt", b"child-only").unwrap();
+    write_file(&child, "/etc/issue", b"child-issue").unwrap();
+    let child_root = child.commit().unwrap();
+    assert_eq!(read_file(&child, "/etc/issue").unwrap(), b"child-issue");
+    assert_eq!(read_file(&child, "/parent.txt").unwrap(), b"parent-v1");
+    assert_eq!(read_ref_tree(&parent, "main"), Some(parent_root));
+    assert_eq!(read_ref_tree(&child, "main"), Some(child_root));
+    assert_eq!(
+        pack_file_bytes(&parent_dir),
+        parent_bytes,
+        "parent data/meta untouched by the child"
+    );
 }

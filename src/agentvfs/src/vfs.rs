@@ -145,6 +145,15 @@ pub struct AgentVfsMountConfig {
     /// behavior. Caveat: never `compact()` the parent while children live.
     #[serde(default)]
     pub parent_store: Option<String>,
+    /// Phase 3 nested fork: nearest-first read-only parent pack store chain
+    /// (`[direct_parent, grandparent, ...]`). When present it is the full
+    /// lower read chain — every layer opened READ-ONLY and never written —
+    /// so a grandchild resolves objects held in the grandparent (and deeper)
+    /// layers. `parent_store`, when also present, names the direct parent
+    /// and must equal the first entry here; a mismatch fails the mount.
+    /// Absent/empty = the legacy single `parent_store` (or no parent) path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_stores: Vec<String>,
     /// Branch ref to mount (default "main"). A missing ref mounts an empty
     /// tree over the RAFS base (first boot).
     #[serde(default = "default_branch")]
@@ -608,6 +617,38 @@ pub(crate) fn map_cas(e: CasError) -> io::Error {
         }
         CasError::Io(e) => e,
     }
+}
+
+/// Effective nearest-first read-only parent chain for a mount config:
+/// `parent_stores` when present, else the legacy single `parent_store`.
+/// When both are configured the direct `parent_store` must equal the
+/// nearest `parent_stores[0]`; disagreement or an empty chain entry fails
+/// closed with `InvalidInput` before any store is opened.
+fn mount_parent_stores(cfg: &AgentVfsMountConfig) -> io::Result<Vec<String>> {
+    if cfg.parent_stores.is_empty() {
+        return Ok(cfg.parent_store.iter().cloned().collect());
+    }
+    for (index, parent) in cfg.parent_stores.iter().enumerate() {
+        if parent.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agentvfs: parent_stores[{index}] is empty"),
+            ));
+        }
+    }
+    if let Some(parent) = &cfg.parent_store {
+        let nearest = &cfg.parent_stores[0];
+        if parent != nearest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "agentvfs: parent_store {:?} disagrees with the nearest parent_stores entry {:?}",
+                    parent, nearest
+                ),
+            ));
+        }
+    }
+    Ok(cfg.parent_stores.clone())
 }
 
 /// Strict hex decode (the tree_delta ops carry xattr values as hex; the
@@ -3419,15 +3460,20 @@ impl AgentVfs {
             }
         }
 
+        let parent_stores = mount_parent_stores(cfg)?;
         let mut store_pin = None;
-        let store = match &cfg.parent_store {
+        let store = match ObjectStore::open_pack_parent_chain_read_only(
+            Path::new(&cfg.store),
+            &parent_stores,
+        )
+        .map_err(map_cas)?
+        {
             // Phase 6 sandbox fork: the child appends only to its own pack
-            // (single-writer respected); the parent store is opened
-            // READ-ONLY and never written, serving as the lower read layer.
-            Some(parent) => {
-                let parent =
-                    ObjectStore::new_pack_read_only(Path::new(parent)).map_err(map_cas)?;
-                let child = ObjectStore::new_pack_layered(Path::new(&cfg.store), parent);
+            // (single-writer respected); the parent store (or the full
+            // nearest-first read-only parent chain) is opened READ-ONLY and
+            // never written, serving as the lower read layers.
+            Some(parent_chain) => {
+                let child = ObjectStore::new_pack_layered(Path::new(&cfg.store), parent_chain);
                 // p112: pin the parent store against GC for this child's
                 // lifetime (the pin carries the parent's live head set —
                 // the complete closure this child can reference). The id is
@@ -3641,15 +3687,17 @@ impl AgentVfs {
         bootstrap: &Path,
         root: &Hash,
     ) -> io::Result<Self> {
-        let store = match &cfg.parent_store {
-            Some(parent) => {
-                let parent =
-                    ObjectStore::new_pack_read_only(Path::new(parent)).map_err(map_cas)?;
-                Arc::new(
-                    ObjectStore::new_pack_layered_read_only(Path::new(&cfg.store), parent)
-                        .map_err(map_cas)?,
-                )
-            }
+        let parent_stores = mount_parent_stores(cfg)?;
+        let store = match ObjectStore::open_pack_parent_chain_read_only(
+            Path::new(&cfg.store),
+            &parent_stores,
+        )
+        .map_err(map_cas)?
+        {
+            Some(parent_chain) => Arc::new(
+                ObjectStore::new_pack_layered_read_only(Path::new(&cfg.store), parent_chain)
+                    .map_err(map_cas)?,
+            ),
             None => Arc::new(
                 ObjectStore::new_pack_read_only(Path::new(&cfg.store)).map_err(map_cas)?,
             ),

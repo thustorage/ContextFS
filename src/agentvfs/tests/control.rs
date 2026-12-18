@@ -14,6 +14,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use agentvfs::inode_table::ROOT_ID;
+use agentvfs::pack_store::{DATA_PACK_FILE, META_LOG_FILE};
 use agentvfs::vfs::{AgentVfs, AgentVfsConfigDoc};
 use agentvfs::{hash_to_hex, Hash};
 use fuse_backend_rs::abi::fuse_abi::{stat64, CreateIn, SetattrValid};
@@ -122,6 +123,73 @@ fn mount_at(store: &Path, cache: &Path, branch: &str) -> AgentVfs {
     let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
     let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
     AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap).expect("AgentVfs::new")
+}
+
+fn layered_config_json(
+    blobs: &Path,
+    cache: &Path,
+    store: &Path,
+    branch: &str,
+    parent_store: Option<&Path>,
+    parent_stores: &[PathBuf],
+) -> String {
+    let mut agentvfs = serde_json::Map::new();
+    agentvfs.insert("store".into(), serde_json::json!(store.display().to_string()));
+    agentvfs.insert("branch".into(), serde_json::json!(branch));
+    if let Some(parent) = parent_store {
+        agentvfs.insert(
+            "parent_store".into(),
+            serde_json::json!(parent.display().to_string()),
+        );
+    }
+    if !parent_stores.is_empty() {
+        agentvfs.insert(
+            "parent_stores".into(),
+            serde_json::json!(
+                parent_stores
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    serde_json::json!({
+        "version": 2,
+        "backend": { "type": "localfs", "localfs": { "dir": blobs.display().to_string() } },
+        "cache": { "type": "blobcache", "compressed": false, "validate": false, "filecache": { "work_dir": cache.display().to_string() } },
+        "rafs": { "mode": "direct", "validate": false, "enable_xattr": true },
+        "agentvfs": serde_json::Value::Object(agentvfs),
+    })
+    .to_string()
+}
+
+fn mount_layered_with(
+    store: &Path,
+    cache: &Path,
+    branch: &str,
+    parent_store: Option<&Path>,
+    parent_stores: &[PathBuf],
+) -> io::Result<AgentVfs> {
+    std::fs::create_dir_all(cache).expect("mkdir cache");
+    let f = fixture();
+    let json = layered_config_json(
+        &f.blobs,
+        cache,
+        store,
+        branch,
+        parent_store,
+        parent_stores,
+    );
+    let doc: AgentVfsConfigDoc = serde_json::from_str(&json).expect("agentvfs doc parse");
+    let cfg: ConfigV2 = serde_json::from_str(&json).expect("ConfigV2 parse");
+    AgentVfs::new(&doc.agentvfs, Arc::new(cfg), &f.bootstrap)
+}
+
+fn pack_file_bytes(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(dir.join(DATA_PACK_FILE)).expect("read data.pack"),
+        std::fs::read(dir.join(META_LOG_FILE)).expect("read meta.log"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2404,4 +2472,112 @@ fn merge_back_requires_recapture_when_runtime_compat_is_missing() {
         }
         other => panic!("expected recapture requirement, got {other:?}"),
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 3 nested fork: control/ref semantics over recursive parent layers
+// ---------------------------------------------------------------------------
+
+/// Rollback, commit, branch create/select and status on a grandchild mounted
+/// over the [middle, grandparent] chain: control refs stay child-local, the
+/// chain resolves every layer, and the read-only parents stay untouched.
+#[test]
+fn layered_parent_chain_rollback_commit_branch_and_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gp_dir = tmp.path().join("gp");
+    let mid_dir = tmp.path().join("mid");
+    let child_dir = tmp.path().join("child");
+
+    let gp = mount_at(&gp_dir, &tmp.path().join("cache-gp"), "main");
+    write_file(&gp, "/root.txt", b"gp-root").unwrap();
+    write_file(&gp, "/etc/issue", b"gp-issue").unwrap();
+    let root_gp = gp.commit().unwrap();
+
+    let mid = mount_layered_with(
+        &mid_dir,
+        &tmp.path().join("cache-mid"),
+        "main",
+        Some(&gp_dir),
+        &[],
+    )
+    .expect("middle mount");
+    mid.rollback(&root_gp).unwrap();
+    write_file(&mid, "/mid.txt", b"mid-file").unwrap();
+    write_file(&mid, "/etc/issue", b"mid-issue").unwrap();
+    let root_mid = mid.commit().unwrap();
+
+    let gp_bytes = pack_file_bytes(&gp_dir);
+    let mid_bytes = pack_file_bytes(&mid_dir);
+    let chain = vec![mid_dir.clone(), gp_dir.clone()];
+    let child = mount_layered_with(
+        &child_dir,
+        &tmp.path().join("cache-child"),
+        "main",
+        Some(&mid_dir),
+        &chain,
+    )
+    .expect("grandchild mount");
+    child.rollback(&root_mid).unwrap();
+    assert_eq!(read_file(&child, "/root.txt").unwrap(), b"gp-root");
+    assert_eq!(read_file(&child, "/mid.txt").unwrap(), b"mid-file");
+    assert_eq!(read_file(&child, "/etc/issue").unwrap(), b"mid-issue");
+
+    write_file(&child, "/ctl.txt", b"child-ctl").unwrap();
+    let root_child = child.commit().unwrap();
+    assert_eq!(read_ref(&child, "main"), Some(root_child));
+    assert_eq!(read_ref(&mid, "main"), Some(root_mid));
+    assert_eq!(read_ref(&gp, "main"), Some(root_gp));
+    assert_eq!(read_file(&child, "/root.txt").unwrap(), b"gp-root");
+    assert_eq!(read_file(&child, "/etc/issue").unwrap(), b"mid-issue");
+
+    // Control branches are child-local and still read through the full chain.
+    let head = child.branch_create("exp", None).expect("branch_create");
+    assert_eq!(head, root_child);
+    let selected = child.branch_select("exp").expect("branch_select");
+    assert_eq!(selected, root_child);
+    assert_eq!(read_ref(&child, "main"), Some(root_child));
+    assert_eq!(read_ref(&child, "exp"), Some(root_child));
+    let st = child.status().expect("status");
+    assert_eq!(st.branch, "exp");
+    let root_hex = hash_to_hex(&root_child);
+    assert_eq!(
+        st.refs,
+        vec![
+            ("exp".to_string(), root_hex.clone()),
+            ("main".to_string(), root_hex)
+        ]
+    );
+    assert_eq!(read_ref(&gp, "main"), Some(root_gp));
+    assert_eq!(read_ref(&mid, "main"), Some(root_mid));
+
+    write_file(&child, "/exp.txt", b"exp-only").unwrap();
+    let exp_root = child.commit().unwrap();
+    assert_eq!(read_ref(&child, "exp"), Some(exp_root));
+    assert_eq!(read_ref(&child, "main"), Some(root_child));
+    assert_eq!(read_file(&child, "/root.txt").unwrap(), b"gp-root");
+
+    drop(child);
+    // Restart on the child branch resolves every layer again from the chain.
+    let child2 = mount_layered_with(
+        &child_dir,
+        &tmp.path().join("cache-child2"),
+        "exp",
+        Some(&mid_dir),
+        &chain,
+    )
+    .expect("grandchild remount");
+    assert_eq!(child2.branch(), "exp");
+    assert_eq!(read_file(&child2, "/exp.txt").unwrap(), b"exp-only");
+    assert_eq!(read_file(&child2, "/ctl.txt").unwrap(), b"child-ctl");
+    assert_eq!(read_file(&child2, "/mid.txt").unwrap(), b"mid-file");
+    assert_eq!(read_file(&child2, "/root.txt").unwrap(), b"gp-root");
+    assert_eq!(read_file(&child2, "/etc/issue").unwrap(), b"mid-issue");
+
+    assert_eq!(pack_file_bytes(&gp_dir), gp_bytes, "grandparent untouched");
+    assert_eq!(pack_file_bytes(&mid_dir), mid_bytes, "middle untouched");
+    assert_eq!(read_ref(&gp, "main"), Some(root_gp));
+    assert_eq!(read_ref(&mid, "main"), Some(root_mid));
+    assert_eq!(read_ref(&child2, "main"), Some(root_child));
+    assert_eq!(read_ref(&child2, "exp"), Some(exp_root));
 }

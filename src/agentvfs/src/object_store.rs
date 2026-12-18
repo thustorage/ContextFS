@@ -243,6 +243,58 @@ impl ObjectStore {
         })
     }
 
+    /// Compose a nearest-first list of read-only parent pack roots into one
+    /// read-only layered read chain: `parent_roots[0]` is the nearest layer
+    /// (the top of the chain), `parent_roots.last()` the deepest. Every
+    /// layer after the deepest is opened by `new_pack_layered_read_only`
+    /// over the chain below it, so reads resolve nearest-first and only a
+    /// Missing lookup falls through; a corrupt or unreadable object in a
+    /// nearer layer stops the read instead of falling through. The chain
+    /// is bounded by `MAX_PACK_PARENT_LAYERS` and fails closed with
+    /// `InvalidInput` on a duplicate layer, a layer that resolves to
+    /// `primary_root` (a self-parent cycle), a symlink cycle, or an
+    /// over-deep chain. Returns `None` when `parent_roots` is empty.
+    pub fn open_pack_parent_chain_read_only(
+        primary_root: &Path,
+        parent_roots: &[impl AsRef<Path>],
+    ) -> Result<Option<Self>> {
+        if parent_roots.len() > MAX_PACK_PARENT_LAYERS {
+            return Err(CasError::InvalidInput(format!(
+                "parent chain depth {} exceeds the {MAX_PACK_PARENT_LAYERS}-layer bound",
+                parent_roots.len()
+            )));
+        }
+        if parent_roots.is_empty() {
+            return Ok(None);
+        }
+        let primary = canonical_layer_root(primary_root)?;
+        let mut seen = BTreeSet::new();
+        seen.insert(primary.clone());
+        for (index, root) in parent_roots.iter().enumerate() {
+            let root = root.as_ref();
+            let canonical = canonical_layer_root(root)?;
+            if canonical == primary {
+                return Err(CasError::InvalidInput(format!(
+                    "parent layer {index} '{}' resolves to the primary store '{}' — a self-parent cycle",
+                    root.display(),
+                    primary_root.display()
+                )));
+            }
+            if !seen.insert(canonical) {
+                return Err(CasError::InvalidInput(format!(
+                    "parent layer {index} '{}' duplicates the primary store or an earlier parent layer",
+                    root.display()
+                )));
+            }
+        }
+        let deepest = parent_roots[parent_roots.len() - 1].as_ref();
+        let mut chain = Self::new_pack_read_only(deepest)?;
+        for parent in parent_roots[..parent_roots.len() - 1].iter().rev() {
+            chain = Self::new_pack_layered_read_only(parent.as_ref(), chain)?;
+        }
+        Ok(Some(chain))
+    }
+
     pub fn init_layout(&self) -> Result<()> {
         match &self.backend {
             Backend::Dir => self.init_layout_dir(),
@@ -1484,6 +1536,36 @@ impl ObjectStore {
         crate::sync_seam::note(crate::sync_seam::SyncKind::DirObject);
         objects.sync_all()?;
         Ok(())
+    }
+}
+
+/// Hard cap on the read-only parent layers one store chain may stack
+/// (`open_pack_parent_chain_read_only` / `AgentVfsMountConfig::parent_stores`).
+/// Mirrors the 64-deep memory manifest parent-chain cap; a deeper chain
+/// fails closed at open.
+pub const MAX_PACK_PARENT_LAYERS: usize = 64;
+
+/// Canonical identity of a store root for layer-chain validation: symlinks
+/// resolve to their target; a root that does not exist yet falls back to its
+/// absolute spelling so a missing primary still compares against its
+/// parents before the read-only open reports the miss. Symlink cycles and
+/// other resolution errors fail closed.
+fn canonical_layer_root(root: &Path) -> Result<PathBuf> {
+    match std::fs::canonicalize(root) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::path::absolute(root).map_err(CasError::Io)
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Err(CasError::InvalidInput(
+            format!(
+                "store root '{}' forms a symlink cycle: {error}",
+                root.display()
+            ),
+        )),
+        Err(error) => Err(CasError::InvalidInput(format!(
+            "store root '{}' cannot be resolved: {error}",
+            root.display()
+        ))),
     }
 }
 

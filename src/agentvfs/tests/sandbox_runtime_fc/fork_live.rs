@@ -2469,6 +2469,266 @@ fn real_kvm_live_fork_child_nested_layers() {
     );
 }
 
+#[test]
+fn real_kvm_live_fork_child_forks_before_checkpoint_layered_chain() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("fb");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let parent_config = build_parent_config(
+        &env,
+        &dir,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    let state_dir = dir.join("state");
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &dir, &parent_config, &state_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "PRE_CKPT_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "ROOT_RAM",
+        "PRE_CKPT_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "p-root", &parent);
+    let root_commit = root.commit.unwrap();
+    let root_manifest = root.manifest.unwrap();
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+
+    // Mid child has not made any checkpoint/land of its own: its store has
+    // no mem.pack. It forks leaf from its inherited root checkpoint.
+    let mid = handle("sb-mid", 1);
+    let mid_cfg = child_config(&parent_config, dir.path(), 0, 0);
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "mid-create",
+        &mid,
+        OperationBody::Create {
+            config: Box::new(mid_cfg.clone()),
+        },
+    ))));
+    let fork_mid = fork_children(&service, "mid-fork", &parent, &root_target, &[mid.clone()]);
+    assert!(matches!(
+        fork_mid.children[0].outcome,
+        ChildForkOutcome::Loaded { .. }
+    ));
+    let (mid_fifo, mid_log, _) = fc_guest_paths(&state_dir, "sb-mid");
+    let mut mid_scanner = send_child_go(&mid_fifo, &mid_log, &quiesce, 1);
+    guest_ping(&mid_fifo, &mut mid_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &mid_fifo,
+            &mut mid_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "PRE_CKPT_ROOT"
+    );
+    guest_write(
+        &mid_fifo,
+        &mut mid_scanner,
+        "/mid-live.txt",
+        "MID_BEFORE_CKPT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &mid_fifo,
+        &mut mid_scanner,
+        "MID_RAM",
+        "MID_LIVE_RAM",
+        Duration::from_secs(10),
+    );
+    assert!(
+        !mid_cfg.store.join("mem.pack").exists(),
+        "fresh middle child must not have a mem.pack before its own land"
+    );
+
+    let leaf = handle("sb-leaf", 1);
+    let mut leaf_cfg = child_config(&parent_config, dir.path(), 1, 0);
+    leaf_cfg.parent_store = Some(mid_cfg.store.clone());
+    leaf_cfg.validate().expect("leaf config validates");
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "leaf-create",
+        &leaf,
+        OperationBody::Create {
+            config: Box::new(leaf_cfg.clone()),
+        },
+    ))));
+    let fork_leaf = fork_children(&service, "leaf-fork", &mid, &root_target, &[leaf.clone()]);
+    assert!(
+        matches!(
+            fork_leaf.children[0].outcome,
+            ChildForkOutcome::Loaded { .. }
+        ),
+        "fresh middle child must fork its inherited checkpoint: {:?}",
+        fork_leaf.children[0].outcome
+    );
+    assert!(
+        !leaf_cfg.store.join("mem.pack").exists(),
+        "fresh leaf must not have a mem.pack before its own land"
+    );
+    let leaf_nydusd_cfg: Value = serde_json::from_slice(
+        &fs::read(leaf_cfg.sandbox_dir.join("nydusd-cfg.json"))
+            .expect("read leaf nydusd config"),
+    )
+    .expect("leaf nydusd config JSON");
+    assert_eq!(
+        leaf_nydusd_cfg["agentvfs"]["parent_store"],
+        json!(mid_cfg.store.to_string_lossy())
+    );
+    assert_eq!(
+        leaf_nydusd_cfg["agentvfs"]["parent_stores"],
+        json!([
+            mid_cfg.store.to_string_lossy(),
+            parent_config.store.to_string_lossy(),
+        ])
+    );
+    let (leaf_fifo, leaf_log, _) = fc_guest_paths(&state_dir, "sb-leaf");
+    let mut leaf_scanner = send_child_go(&leaf_fifo, &leaf_log, &quiesce, 1);
+    guest_ping(&leaf_fifo, &mut leaf_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "PRE_CKPT_ROOT"
+    );
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/mid-live.txt",
+            Duration::from_secs(10)
+        ),
+        "<missing>",
+        "leaf forks the inherited root checkpoint, not mid's unlanded live writes"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "PRE_CKPT_RAM"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &mid_fifo,
+            &mut mid_scanner,
+            "MID_RAM",
+            Duration::from_secs(10)
+        ),
+        "MID_LIVE_RAM"
+    );
+
+    // Great-grandchild: leaf also forks before any own checkpoint, so the
+    // parent chain [leaf store (no mem.pack), mid store (no mem.pack), root
+    // store] must resolve the ancestor manifest through missing layers.
+    let great = handle("sb-great", 1);
+    let mut great_cfg = child_config(&parent_config, dir.path(), 2, 0);
+    great_cfg.parent_store = Some(leaf_cfg.store.clone());
+    great_cfg.validate().expect("great-grandchild config validates");
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "great-create",
+        &great,
+        OperationBody::Create {
+            config: Box::new(great_cfg.clone()),
+        },
+    ))));
+    let fork_great = fork_children(
+        &service,
+        "great-fork",
+        &leaf,
+        &root_target,
+        &[great.clone()],
+    );
+    assert!(
+        matches!(
+            fork_great.children[0].outcome,
+            ChildForkOutcome::Loaded { .. }
+        ),
+        "great-grandchild must load through missing intermediate mem layers: {:?}",
+        fork_great.children[0].outcome
+    );
+    let great_nydusd_cfg: Value = serde_json::from_slice(
+        &fs::read(great_cfg.sandbox_dir.join("nydusd-cfg.json"))
+            .expect("read great nydusd config"),
+    )
+    .expect("great nydusd config JSON");
+    assert_eq!(
+        great_nydusd_cfg["agentvfs"]["parent_stores"],
+        json!([
+            leaf_cfg.store.to_string_lossy(),
+            mid_cfg.store.to_string_lossy(),
+            parent_config.store.to_string_lossy(),
+        ])
+    );
+    let (great_fifo, great_log, _) = fc_guest_paths(&state_dir, "sb-great");
+    let mut great_scanner = send_child_go(&great_fifo, &great_log, &quiesce, 1);
+    guest_ping(&great_fifo, &mut great_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &great_fifo,
+            &mut great_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "PRE_CKPT_ROOT"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &great_fifo,
+            &mut great_scanner,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "PRE_CKPT_RAM"
+    );
+    guest_ping(&mid_fifo, &mut mid_scanner, Duration::from_secs(10));
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+
+    stop_sandbox(&service, "great-stop", &great);
+    stop_sandbox(&service, "leaf-stop", &leaf);
+    stop_sandbox(&service, "mid-stop", &mid);
+    stop_sandbox(&service, "p-stop", &parent);
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "fork-before-checkpoint",
+        json!({
+            "test": "real_kvm_live_fork_child_forks_before_checkpoint_layered_chain",
+            "root_commit": hash_to_hex(&root_commit),
+            "root_manifest": hash_to_hex(&root_manifest),
+            "leaf_chain": [
+                mid_cfg.store.to_string_lossy(),
+                parent_config.store.to_string_lossy(),
+            ],
+            "great_chain": [
+                leaf_cfg.store.to_string_lossy(),
+                mid_cfg.store.to_string_lossy(),
+                parent_config.store.to_string_lossy(),
+            ],
+        }),
+    );
+}
+
 const FC_API_PROXY_SCRIPT: &str = r#"#!/usr/bin/env python3
 import os
 import socket
@@ -3096,6 +3356,1224 @@ fn real_kvm_live_fork_pooled_active_fc_api_socket_checkpoint_pending_land() {
             "child_pooled_fc_api_socket": child_warm_socket.to_string_lossy(),
         }),
     );
+}
+
+const SLOW_FC_HELPER_SENTINEL: &str = "slow-fc-sentinel";
+const SLOW_FC_HELPER_STARTED: &str = "slow-fc-started";
+const SLOW_MEM_HELPER_SENTINEL: &str = "slow-memsnap-sentinel";
+const SLOW_MEM_HELPER_STARTED: &str = "slow-memsnap-started";
+
+fn write_slow_fc_wrapper(dir: &Path, real_fc: &Path) -> PathBuf {
+    let wrapper = dir.join("slow-fc-wrapper.py");
+    let sentinel = dir.join(SLOW_FC_HELPER_SENTINEL);
+    let started = dir.join(SLOW_FC_HELPER_STARTED);
+    let quote = |path: &Path| {
+        serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote path")
+    };
+    let script = format!(
+        "#!/usr/bin/env python3\nimport os, sys, time\nREAL={}\nSENTINEL={}\nSTARTED={}\nargs=sys.argv[1:]\nif os.path.exists(SENTINEL):\n    with open(STARTED, 'w') as handle:\n        handle.write(str(os.getpid()))\n    time.sleep(30)\nos.execv(REAL, [REAL] + args)\n",
+        quote(real_fc),
+        quote(&sentinel),
+        quote(&started)
+    );
+    fs::write(&wrapper, script).expect("write slow fc wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod slow fc wrapper");
+    wrapper
+}
+
+fn real_memsnap_binary() -> PathBuf {
+    let exe = std::env::current_exe().expect("current test exe");
+    let deps = exe.parent().expect("test exe dir");
+    let debug = deps.parent().expect("target debug dir");
+    let candidate = debug.join("memsnap");
+    assert!(
+        candidate.is_file(),
+        "memsnap binary missing at {}",
+        candidate.display()
+    );
+    candidate
+}
+
+fn write_slow_memsnap_wrapper(dir: &Path, real_memsnap: &Path) -> PathBuf {
+    let wrapper = dir.join("slow-memsnap-wrapper.py");
+    let sentinel = dir.join(SLOW_MEM_HELPER_SENTINEL);
+    let started = dir.join(SLOW_MEM_HELPER_STARTED);
+    let quote = |path: &Path| {
+        serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote path")
+    };
+    let script = format!(
+        "#!/usr/bin/env python3\nimport os, sys, time\nREAL={}\nSENTINEL={}\nSTARTED={}\nargs=sys.argv[1:]\nif os.path.exists(SENTINEL):\n    with open(STARTED, 'w') as handle:\n        handle.write(str(os.getpid()))\n    time.sleep(30)\nos.execv(REAL, [REAL] + args)\n",
+        quote(real_memsnap),
+        quote(&sentinel),
+        quote(&started)
+    );
+    fs::write(&wrapper, script).expect("write slow memsnap wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("chmod slow memsnap wrapper");
+    wrapper
+}
+
+fn state_process_value_identity(
+    state_dir: &Path,
+    sandbox_id: &str,
+    role: &str,
+) -> Option<ProcessIdentity> {
+    let value = process_state_value(state_dir, sandbox_id);
+    value["processes"].as_array().and_then(|processes| {
+        processes
+            .iter()
+            .find(|process| process["role"] == json!(role))
+            .and_then(|process| {
+                let identity = process.get("identity")?;
+                Some(ProcessIdentity {
+                    pid: identity["pid"].as_u64()? as u32,
+                    start_time_ticks: identity["start_time_ticks"].as_u64()?,
+                })
+            })
+    })
+}
+
+#[test]
+fn real_kvm_live_cold_fc_pre_ready_crash_recovery() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("fcr");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let _wrapper = write_slow_fc_wrapper(dir.path(), &env.firecracker);
+    let state_dir = dir.join("state");
+    let exe = std::env::current_exe().expect("current test exe");
+    let helper_log = dir.join("pre-ready-fc-helper.log");
+    let mut helper = Command::new(exe)
+        .args([
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "fork_live::fork_pre_ready_fc_helper",
+        ])
+        .env("AGENTVFS_FORK_PRE_READY_DIR", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&helper_log)
+                .expect("helper log"),
+        ))
+        .stderr(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("pre-ready-fc-helper.err"))
+                .expect("helper err"),
+        ))
+        .spawn()
+        .expect("spawn pre-ready fc helper");
+    let setup_path = dir.join("pre-ready-fc-ready.json");
+    assert!(
+        wait_file(&setup_path, Duration::from_secs(90)),
+        "pre-ready fc helper did not set up; log: {}",
+        fs::read_to_string(&helper_log).unwrap_or_default()
+    );
+    let setup: Value =
+        serde_json::from_slice(&fs::read(&setup_path).expect("read setup"))
+            .expect("setup JSON");
+    let root_commit =
+        agentvfs::hash::hex_to_hash_strict(setup["root_commit"].as_str().expect("commit"))
+            .expect("commit hex");
+    let root_manifest =
+        agentvfs::hash::hex_to_hash_strict(setup["root_manifest"].as_str().expect("manifest"))
+            .expect("manifest hex");
+    let started_path = dir.path().join(SLOW_FC_HELPER_STARTED);
+    assert!(
+        wait_file(&started_path, Duration::from_secs(30)),
+        "slow FC wrapper never entered the pre-readiness window"
+    );
+    let started_pid: u32 = fs::read_to_string(&started_path)
+        .expect("read started pid")
+        .trim()
+        .parse()
+        .expect("parse started pid");
+    let mut parent_config = build_parent_config_at(
+        &env,
+        dir.path(),
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    parent_config.firecracker.as_mut().unwrap().binary =
+        dir.path().join("slow-fc-wrapper.py");
+    let parent_default_fc = parent_config
+        .derived_sockets()
+        .expect("parent sockets")
+        .firecracker_api;
+    let persisted_fc = state_process_value_identity(&state_dir, "sb-parent", "firecracker")
+        .expect("persisted firecracker record before readiness");
+    assert_eq!(
+        persisted_fc.pid, started_pid,
+        "cold FC identity must be persisted before API readiness"
+    );
+    assert!(
+        !parent_default_fc.exists(),
+        "FC API socket must not exist yet in the pre-readiness window"
+    );
+    assert!(
+        matches!(
+            observe_process(&persisted_fc).expect("observe slow fc"),
+            ProcessObservation::Running { .. }
+        ),
+        "slow FC must be live while blocked before readiness"
+    );
+
+    kill_pid(helper.id(), libc::SIGKILL);
+    let status = helper.wait().expect("wait helper");
+    assert!(!status.success());
+    assert!(
+        matches!(
+            observe_process(&persisted_fc).expect("observe orphan slow fc"),
+            ProcessObservation::Running { .. }
+        ),
+        "slow FC must remain an orphan after the Runtime crash"
+    );
+    let _ = fs::remove_file(dir.path().join(SLOW_FC_HELPER_SENTINEL));
+
+    let backend2 = Arc::new(FirecrackerBackend::new());
+    let service2 = open_service(&state_dir, Arc::clone(&backend2));
+    let parent = handle("sb-parent", 1);
+    let recovered = expect_recovery(expect_ok(service2.handle_request(request(
+        "pre-ready-fc-recover",
+        &parent,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(recovered.head, Some(root_commit));
+    wait_identity_not_running(persisted_fc);
+    assert_socket_absent(&parent_default_fc);
+    let restore = expect_restore(expect_ok(service2.handle_request(request(
+        "pre-ready-fc-restore",
+        &parent,
+        OperationBody::Restore {
+            target: child_checkpoint_ref(root_commit, root_manifest, 1),
+        },
+    ))));
+    restore.validate().unwrap();
+    let (p_fifo, p_log, _) = fc_guest_paths(&state_dir, "sb-parent");
+    wait_until(Duration::from_secs(3), || Path::new(&p_fifo).exists());
+    let mut p_scanner = LogScanner::from_end(&p_log);
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &p_fifo,
+            &mut p_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "PRE_READY_ROOT"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &p_fifo,
+            &mut p_scanner,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "PRE_READY_RAM"
+    );
+    stop_sandbox(&service2, "pre-ready-fc-stop", &parent);
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "fork-pre-ready-fc",
+        json!({
+            "test": "real_kvm_live_cold_fc_pre_ready_crash_recovery",
+            "persisted_fc_pid": started_pid,
+            "root_commit": hash_to_hex(&root_commit),
+            "root_manifest": hash_to_hex(&root_manifest),
+        }),
+    );
+}
+
+#[test]
+#[ignore]
+fn fork_pre_ready_fc_helper() {
+    let Ok(dir_path) = std::env::var("AGENTVFS_FORK_PRE_READY_DIR") else {
+        return;
+    };
+    let base = PathBuf::from(dir_path);
+    let Some(env) = real_env() else {
+        return;
+    };
+    let initrd = base.join("initramfs.cpio.gz");
+    let bootstrap = base.join("boot.rafs");
+    let mut parent_config = build_parent_config_at(
+        &env,
+        &base,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    parent_config.firecracker.as_mut().unwrap().binary = base.join("slow-fc-wrapper.py");
+    parent_config.validate().expect("helper config validates");
+    let state_dir = base.join("state");
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &ForkDir { path: PathBuf::from("/nonexistent-fork-helper-dir"), transcript: Vec::new() }, &parent_config, &state_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "PRE_READY_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "ROOT_RAM",
+        "PRE_READY_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "p-root-pre-ready", &parent);
+    let root_commit = root.commit.unwrap();
+    let root_manifest = root.manifest.unwrap();
+    let target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let ready = json!({
+        "root_commit": hash_to_hex(&root_commit),
+        "root_manifest": hash_to_hex(&root_manifest),
+    });
+    let tmp = base.join("pre-ready-fc-ready.tmp");
+    fs::write(&tmp, serde_json::to_vec(&ready).unwrap()).expect("write ready tmp");
+    fs::rename(&tmp, base.join("pre-ready-fc-ready.json")).expect("publish ready");
+    fs::write(base.join(SLOW_FC_HELPER_SENTINEL), b"1").expect("enable slow fc");
+    let result = service.handle_request(request(
+        "p-restore-pre-ready",
+        &parent,
+        OperationBody::Restore { target },
+    ));
+    let error = json!({"response": format!("{result:?}")});
+    let _ = fs::write(base.join("pre-ready-fc-result.json"), serde_json::to_vec(&error).unwrap());
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+#[test]
+fn real_kvm_live_family_serve_pre_ready_crash_recovery() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("fsr");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let real_memsnap = real_memsnap_binary();
+    let wrapper = write_slow_memsnap_wrapper(dir.path(), &real_memsnap);
+    let state_dir = dir.join("state");
+    let exe = std::env::current_exe().expect("current test exe");
+    let helper_log = dir.join("pre-ready-family-helper.log");
+    let mut helper = Command::new(exe)
+        .args([
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "fork_live::fork_pre_ready_family_helper",
+        ])
+        .env("AGENTVFS_FORK_PRE_READY_DIR", dir.path())
+        .env("AGENTVFS_MEMSNAP_BIN", &wrapper)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&helper_log)
+                .expect("helper log"),
+        ))
+        .stderr(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("pre-ready-family-helper.err"))
+                .expect("helper err"),
+        ))
+        .spawn()
+        .expect("spawn pre-ready family helper");
+    let setup_path = dir.join("pre-ready-family-ready.json");
+    assert!(
+        wait_file(&setup_path, Duration::from_secs(90)),
+        "pre-ready family helper did not set up; log: {}",
+        fs::read_to_string(&helper_log).unwrap_or_default()
+    );
+    let setup: Value =
+        serde_json::from_slice(&fs::read(&setup_path).expect("read setup"))
+            .expect("setup JSON");
+    let root_commit =
+        agentvfs::hash::hex_to_hash_strict(setup["root_commit"].as_str().expect("commit"))
+            .expect("commit hex");
+    let root_manifest =
+        agentvfs::hash::hex_to_hash_strict(setup["root_manifest"].as_str().expect("manifest"))
+            .expect("manifest hex");
+    let started_path = dir.path().join(SLOW_MEM_HELPER_STARTED);
+    assert!(
+        wait_file(&started_path, Duration::from_secs(30)),
+        "slow memsnap wrapper never entered the family-serve pre-readiness window"
+    );
+    let started_pid: u32 = fs::read_to_string(&started_path)
+        .expect("read started pid")
+        .trim()
+        .parse()
+        .expect("parse started pid");
+    let parent_config = build_parent_config_at(
+        &env,
+        dir.path(),
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    let child_cfg = child_config(&parent_config, dir.path(), 0, 0);
+    let persisted_serve = state_process_value_identity(&state_dir, "sb-child", "serve")
+        .expect("family serve identity persisted by post-spawn hook");
+    assert_eq!(
+        persisted_serve.pid, started_pid,
+        "family serve identity must be persisted before all-socket readiness"
+    );
+    assert!(
+        state_process_value_identity(&state_dir, "sb-child", "firecracker").is_none(),
+        "family serve hook must run before child FC preparation"
+    );
+    assert_socket_absent(&child_cfg.socket_dir.join("srv.sock"));
+    assert_socket_absent(&child_cfg.socket_dir.join("srvb.sock"));
+    let precreated_nydusd =
+        state_process_value_identity(&state_dir, "sb-child", "nydusd")
+            .expect("pre-created child nydusd record");
+
+    kill_pid(helper.id(), libc::SIGKILL);
+    let status = helper.wait().expect("wait helper");
+    assert!(!status.success());
+    assert!(
+        matches!(
+            observe_process(&persisted_serve).expect("observe orphan family serve"),
+            ProcessObservation::Running { .. }
+        ),
+        "family serve must remain an orphan after the Runtime crash"
+    );
+    let _ = fs::remove_file(dir.path().join(SLOW_MEM_HELPER_SENTINEL));
+
+    let backend2 = Arc::new(FirecrackerBackend::new());
+    let service2 = open_service(&state_dir, Arc::clone(&backend2));
+    let parent = handle("sb-parent", 1);
+    let child = handle("sb-child", 1);
+    let child_recover = expect_recovery(expect_ok(service2.handle_request(request(
+        "pre-ready-family-recover-child",
+        &child,
+        OperationBody::Recover,
+    ))));
+    assert!(child_recover.head.is_none());
+    for identity in [persisted_serve, precreated_nydusd] {
+        wait_identity_not_running(identity);
+    }
+    assert_socket_absent(&child_cfg.socket_dir.join("srv.sock"));
+    assert_socket_absent(&child_cfg.socket_dir.join("srvb.sock"));
+    assert!(!child_cfg.sandbox_dir.join("target-pins").exists());
+    let parent_recover = expect_recovery(expect_ok(service2.handle_request(request(
+        "pre-ready-family-recover-parent",
+        &parent,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(parent_recover.head, Some(root_commit));
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let restore = expect_restore(expect_ok(service2.handle_request(request(
+        "pre-ready-family-restore-parent",
+        &parent,
+        OperationBody::Restore {
+            target: root_target.clone(),
+        },
+    ))));
+    restore.validate().unwrap();
+    let (p_fifo, p_log, _) = fc_guest_paths(&state_dir, "sb-parent");
+    wait_until(Duration::from_secs(3), || Path::new(&p_fifo).exists());
+    let mut p_scanner = LogScanner::from_end(&p_log);
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &p_fifo,
+            &mut p_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "FAMILY_PRE_ROOT"
+    );
+
+    // Retry fork cleanly with the recovered parent and a fresh child.
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+    let child2 = handle("sb-child2", 1);
+    let child2_cfg = child_config(&parent_config, dir.path(), 1, 0);
+    expect_lifecycle(expect_ok(service2.handle_request(request(
+        "pre-ready-family-child2-create",
+        &child2,
+        OperationBody::Create {
+            config: Box::new(child2_cfg.clone()),
+        },
+    ))));
+    let fork2 = fork_children(
+        &service2,
+        "pre-ready-family-child2-fork",
+        &parent,
+        &root_target,
+        &[child2.clone()],
+    );
+    assert!(matches!(
+        fork2.children[0].outcome,
+        ChildForkOutcome::Loaded { .. }
+    ));
+    let (c2_fifo, c2_log, _) = fc_guest_paths(&state_dir, "sb-child2");
+    let mut c2_scanner = send_child_go(&c2_fifo, &c2_log, &quiesce, 1);
+    guest_ping(&c2_fifo, &mut c2_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &c2_fifo,
+            &mut c2_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "FAMILY_PRE_ROOT"
+    );
+    stop_sandbox(&service2, "pre-ready-family-child2-stop", &child2);
+    stop_sandbox(&service2, "pre-ready-family-parent-stop", &parent);
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "fork-pre-ready-family",
+        json!({
+            "test": "real_kvm_live_family_serve_pre_ready_crash_recovery",
+            "persisted_serve_pid": started_pid,
+            "root_commit": hash_to_hex(&root_commit),
+            "root_manifest": hash_to_hex(&root_manifest),
+            "retry_fork": true,
+        }),
+    );
+}
+
+#[test]
+#[ignore]
+fn fork_pre_ready_family_helper() {
+    let Ok(dir_path) = std::env::var("AGENTVFS_FORK_PRE_READY_DIR") else {
+        return;
+    };
+    let base = PathBuf::from(dir_path);
+    let Some(env) = real_env() else {
+        return;
+    };
+    let initrd = base.join("initramfs.cpio.gz");
+    let bootstrap = base.join("boot.rafs");
+    let parent_config = build_parent_config_at(
+        &env,
+        &base,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    let state_dir = base.join("state");
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &ForkDir { path: PathBuf::from("/nonexistent-fork-helper-dir"), transcript: Vec::new() }, &parent_config, &state_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "FAMILY_PRE_ROOT",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "p-root-pre-ready-family", &parent);
+    let root_commit = root.commit.unwrap();
+    let root_manifest = root.manifest.unwrap();
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let child = handle("sb-child", 1);
+    let child_cfg = child_config(&parent_config, &base, 0, 0);
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "pre-ready-family-child-create",
+        &child,
+        OperationBody::Create {
+            config: Box::new(child_cfg),
+        },
+    ))));
+    let ready = json!({
+        "root_commit": hash_to_hex(&root_commit),
+        "root_manifest": hash_to_hex(&root_manifest),
+    });
+    let tmp = base.join("pre-ready-family-ready.tmp");
+    fs::write(&tmp, serde_json::to_vec(&ready).unwrap()).expect("write ready tmp");
+    fs::rename(&tmp, base.join("pre-ready-family-ready.json")).expect("publish ready");
+    fs::write(base.join(SLOW_MEM_HELPER_SENTINEL), b"1").expect("enable slow memsnap");
+    let result = service.handle_request(fork_request(
+        "pre-ready-family-fork",
+        &parent,
+        &root_target,
+        &[child],
+    ));
+    let _ = fs::write(
+        base.join("pre-ready-family-result.json"),
+        serde_json::to_vec(&json!({"response": format!("{result:?}")})).unwrap(),
+    );
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+fn runtime_pin_files(pins_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(pins_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("runtime-"))
+        })
+        .collect()
+}
+
+fn child_nydusd_pins(pins_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(pins_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("c-"))
+        })
+        .collect()
+}
+
+#[test]
+fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("fgc");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let state_dir = dir.join("state");
+    let exe = std::env::current_exe().expect("current test exe");
+    let helper_log = dir.join("gc-helper.log");
+    let mut helper = Command::new(exe)
+        .args([
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "fork_live::fork_nested_gc_helper",
+        ])
+        .env("AGENTVFS_FORK_GC_DIR", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&helper_log)
+                .expect("helper log"),
+        ))
+        .stderr(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("gc-helper.err"))
+                .expect("helper err"),
+        ))
+        .spawn()
+        .expect("spawn nested gc helper");
+    let ready_path = dir.join("gc.ready");
+    assert!(
+        wait_file(&ready_path, Duration::from_secs(120)),
+        "nested gc helper did not become ready; log: {}",
+        fs::read_to_string(&helper_log).unwrap_or_default()
+    );
+    let ready: Value =
+        serde_json::from_slice(&fs::read(&ready_path).expect("read gc ready"))
+            .expect("gc ready JSON");
+    let root_commit =
+        agentvfs::hash::hex_to_hash_strict(ready["root_commit"].as_str().expect("root commit"))
+            .expect("root commit hex");
+    let root_manifest = agentvfs::hash::hex_to_hash_strict(
+        ready["root_manifest"].as_str().expect("root manifest"),
+    )
+    .expect("root manifest hex");
+    let base_commit =
+        agentvfs::hash::hex_to_hash_strict(ready["base_commit"].as_str().expect("base commit"))
+            .expect("base commit hex");
+    let mid_commit =
+        agentvfs::hash::hex_to_hash_strict(ready["mid_commit"].as_str().expect("mid commit"))
+            .expect("mid commit hex");
+    let mid_manifest =
+        agentvfs::hash::hex_to_hash_strict(ready["mid_manifest"].as_str().expect("mid manifest"))
+            .expect("mid manifest hex");
+    let gc_refused = ready["gc_refused"].as_str().expect("gc refused text");
+    assert!(
+        gc_refused.contains("gc refused") && gc_refused.contains("live child pin"),
+        "expected live-pin GC refusal, got {gc_refused:?}"
+    );
+    let leaf_identities: Vec<ProcessIdentity> = ["leaf_fc", "leaf_nydusd", "leaf_serve"]
+        .iter()
+        .map(|key| ProcessIdentity {
+            pid: ready[key]["pid"].as_u64().expect("pid") as u32,
+            start_time_ticks: ready[key]["start_time_ticks"].as_u64().expect("ticks"),
+        })
+        .collect();
+    for identity in &leaf_identities {
+        assert!(matches!(
+            observe_process(identity).expect("observe leaf orphan"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+
+    let parent_config = build_parent_config(
+        &env,
+        &dir,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    let mid_cfg = child_config(&parent_config, dir.path(), 0, 0);
+    let mut leaf_cfg = child_config(&parent_config, dir.path(), 1, 0);
+    leaf_cfg.parent_store = Some(mid_cfg.store.clone());
+    leaf_cfg.validate().expect("leaf config validates");
+    let root_runtime_pins = runtime_pin_files(&parent_config.store.join("pins"));
+    assert!(
+        !root_runtime_pins.is_empty(),
+        "leaf lifetime target pins missing from root store"
+    );
+    for pin in &root_runtime_pins {
+        assert!(
+            pin_live_locked(pin),
+            "leaf root-layer target pin must be live-locked: {}",
+            pin.display()
+        );
+    }
+    let mid_runtime_pins = runtime_pin_files(&mid_cfg.store.join("pins"));
+    assert!(
+        !mid_runtime_pins.is_empty(),
+        "leaf lifetime target pins missing from mid store"
+    );
+    for pin in &mid_runtime_pins {
+        assert!(
+            pin_live_locked(pin),
+            "leaf mid-layer target pin must be live-locked: {}",
+            pin.display()
+        );
+    }
+    let leaf_owner_dir = leaf_cfg.sandbox_dir.join("target-pins");
+    assert!(
+        fs::read_dir(&leaf_owner_dir)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false),
+        "leaf recorded pin ownership missing"
+    );
+
+    // Crash the Runtime: leaf processes stay alive and its pin files become
+    // stale (unlocked) while their recorded roots keep protecting the closure.
+    kill_pid(helper.id(), libc::SIGKILL);
+    let status = helper.wait().expect("wait helper");
+    assert!(!status.success());
+    for identity in &leaf_identities {
+        assert!(matches!(
+            observe_process(identity).expect("observe leaf orphan after crash"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+    for pin in root_runtime_pins.iter().chain(mid_runtime_pins.iter()) {
+        assert!(
+            !pin_live_locked(pin),
+            "runtime crash must release the pin flock: {}",
+            pin.display()
+        );
+        assert!(pin.is_file(), "stale pin file must remain protected: {}", pin.display());
+    }
+    assert!(
+        fs::read_dir(&leaf_owner_dir)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false),
+        "pin ownership must remain recorded until cleanup"
+    );
+
+    // Live leaf guest still serves exact FS/RAM after stop-mid-first, parent
+    // rollback and the refused GC.
+    let (leaf_fifo, leaf_log, _) = fc_guest_paths(&state_dir, "sb-leaf");
+    let mut leaf_scanner = LogScanner::from_end(&leaf_log);
+    guest_ping(&leaf_fifo, &mut leaf_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_ROOT"
+    );
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/mid.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_MID"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "GC_ROOT_RAM"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "MID_RAM",
+            Duration::from_secs(10)
+        ),
+        "GC_MID_RAM"
+    );
+
+    // With stale pins (no live flock), GC is allowed to run but must preserve
+    // the pinned root-target closure in both FS and memory halves.
+    let root_writer = ObjectStore::new_pack(&parent_config.store);
+    root_writer.init_layout().expect("init root gc writer");
+    root_writer
+        .gc(true)
+        .expect("stale recorded pins must protect, not fail");
+    drop(root_writer);
+    let root_ro =
+        ObjectStore::new_pack_read_only(&parent_config.store).expect("open root store read-only");
+    assert_eq!(
+        root_ro.read_ref("main").expect("read root head"),
+        Some(base_commit),
+        "rollback must make the root target non-head-reachable"
+    );
+    assert!(
+        root_ro.object_exists(&root_commit),
+        "root target commit must survive stale-pin GC"
+    );
+    let root_commit_obj = root_ro.read_commit(&root_commit).expect("read root target commit");
+    assert!(
+        root_ro.object_exists(&root_commit_obj.tree),
+        "root target tree must survive stale-pin GC"
+    );
+    let root_mem =
+        MemStore::open_read_only(&parent_config.store).expect("open root memory read-only");
+    let root_head = manifest_head(&root_mem, &root_manifest).expect("root manifest survives gc");
+    assert_eq!(root_head.fs_root, root_commit_obj.tree);
+    drop(root_mem);
+    drop(root_ro);
+
+    // Cold recovery on a fresh Runtime: recover leaf kills persisted
+    // processes and removes stale pins by recorded ownership.
+    let backend2 = Arc::new(FirecrackerBackend::new());
+    let service2 = open_service(&state_dir, Arc::clone(&backend2));
+    let leaf = handle("sb-leaf", 1);
+    let recovered = expect_recovery(expect_ok(service2.handle_request(request(
+        "gc-leaf-recover",
+        &leaf,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(recovered.head, Some(mid_commit));
+    assert!(recovered.checkpoints.iter().any(|checkpoint| {
+        checkpoint.commit == mid_commit && checkpoint.manifest == Some(mid_manifest)
+    }));
+    for identity in &leaf_identities {
+        wait_identity_not_running(*identity);
+    }
+    assert!(
+        root_runtime_pins.iter().all(|pin| !pin.exists()),
+        "stale root-layer lifetime pins leaked after recover"
+    );
+    assert!(
+        mid_runtime_pins.iter().all(|pin| !pin.exists()),
+        "stale mid-layer lifetime pins leaked after recover"
+    );
+    assert!(!leaf_owner_dir.exists());
+    assert!(
+        child_nydusd_pins(&mid_cfg.store.join("pins")).is_empty(),
+        "leaf direct-parent nydusd pin leaked after recover"
+    );
+    assert!(!mid_cfg.sandbox_dir.join("target-pins").exists());
+    assert!(
+        !parent_config.store.join("pins").join("pins.lock").exists()
+            || runtime_pin_files(&parent_config.store.join("pins")).is_empty()
+    );
+
+    // Restore leaf from the layered mid checkpoint target (whose ancestor
+    // closure lives in the rolled-back root store).
+    let leaf_target = CheckpointRef {
+        commit: mid_commit,
+        manifest: Some(mid_manifest),
+        generation: 1,
+    };
+    let restore = expect_restore(expect_ok(service2.handle_request(request(
+        "gc-leaf-restore",
+        &leaf,
+        OperationBody::Restore {
+            target: leaf_target,
+        },
+    ))));
+    restore.validate().unwrap();
+    assert!(
+        !runtime_pin_files(&parent_config.store.join("pins")).is_empty(),
+        "restored leaf must re-acquire root-layer target pins"
+    );
+    let (leaf_fifo2, leaf_log2, _) = fc_guest_paths(&state_dir, "sb-leaf");
+    wait_until(Duration::from_secs(3), || Path::new(&leaf_fifo2).exists());
+    let mut leaf_scanner2 = LogScanner::from_end(&leaf_log2);
+    guest_ping(&leaf_fifo2, &mut leaf_scanner2, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &leaf_fifo2,
+            &mut leaf_scanner2,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_ROOT"
+    );
+    assert_eq!(
+        guest_read(
+            &leaf_fifo2,
+            &mut leaf_scanner2,
+            "/mid.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_MID"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &leaf_fifo2,
+            &mut leaf_scanner2,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "GC_ROOT_RAM"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &leaf_fifo2,
+            &mut leaf_scanner2,
+            "MID_RAM",
+            Duration::from_secs(10)
+        ),
+        "GC_MID_RAM"
+    );
+
+    stop_sandbox(&service2, "gc-leaf-stop", &leaf);
+    assert!(
+        runtime_pin_files(&parent_config.store.join("pins")).is_empty(),
+        "root-layer lifetime pins must be removed after leaf stop"
+    );
+    assert!(
+        runtime_pin_files(&mid_cfg.store.join("pins")).is_empty(),
+        "mid-layer lifetime pins must be removed after leaf stop"
+    );
+    assert!(child_nydusd_pins(&mid_cfg.store.join("pins")).is_empty());
+    assert!(!leaf_owner_dir.exists());
+
+    // Once pins are gone the unreachable target can finally be reclaimed:
+    // no overprotection forever.
+    let root_writer = ObjectStore::new_pack(&parent_config.store);
+    root_writer.init_layout().expect("init root gc writer");
+    root_writer.gc(true).expect("root GC after pin cleanup");
+    drop(root_writer);
+    let root_ro =
+        ObjectStore::new_pack_read_only(&parent_config.store).expect("open root read-only");
+    assert_eq!(
+        root_ro.read_ref("main").expect("read root head"),
+        Some(base_commit)
+    );
+    assert!(
+        !root_ro.object_exists(&root_commit),
+        "unreachable root target must be reclaimed once pins are removed"
+    );
+    drop(root_ro);
+
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "fork-nested-gc-pins",
+        json!({
+            "test": "real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery",
+            "root_commit": hash_to_hex(&root_commit),
+            "root_manifest": hash_to_hex(&root_manifest),
+            "base_commit": hash_to_hex(&base_commit),
+            "mid_commit": hash_to_hex(&mid_commit),
+            "mid_manifest": hash_to_hex(&mid_manifest),
+            "gc_live_refused": gc_refused,
+            "root_pin_files": root_runtime_pins.len(),
+            "mid_pin_files": mid_runtime_pins.len(),
+            "cold_recovery_restore_exact": true,
+            "reclaimed_after_stop": true,
+        }),
+    );
+}
+
+#[test]
+#[ignore]
+fn fork_nested_gc_helper() {
+    let Ok(dir_path) = std::env::var("AGENTVFS_FORK_GC_DIR") else {
+        return;
+    };
+    let base = PathBuf::from(dir_path);
+    let Some(env) = real_env() else {
+        return;
+    };
+    let initrd = base.join("initramfs.cpio.gz");
+    let bootstrap = base.join("boot.rafs");
+    let parent_config = build_parent_config_at(
+        &env,
+        &base,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    let state_dir = base.join("state");
+    let dummy_dir = ForkDir {
+        path: PathBuf::from("/nonexistent-fork-helper-dir"),
+        transcript: Vec::new(),
+    };
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &dummy_dir, &parent_config, &state_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/base.txt",
+        "GC_BASE",
+        Duration::from_secs(10),
+    );
+    let base_ckpt = checkpoint_sandbox(&service, "p-root-base", &parent);
+    let base_commit = base_ckpt.commit.unwrap();
+    let base_manifest = base_ckpt.manifest.unwrap();
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "GC_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "ROOT_RAM",
+        "GC_ROOT_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "p-root-target", &parent);
+    let root_commit = root.commit.unwrap();
+    let root_manifest = root.manifest.unwrap();
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let root_quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+
+    let mid = handle("sb-mid", 1);
+    let mid_cfg = child_config(&parent_config, &base, 0, 0);
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "gc-mid-create",
+        &mid,
+        OperationBody::Create {
+            config: Box::new(mid_cfg.clone()),
+        },
+    ))));
+    let fork_mid = fork_children(&service, "gc-mid-fork", &parent, &root_target, &[mid.clone()]);
+    assert!(matches!(
+        fork_mid.children[0].outcome,
+        ChildForkOutcome::Loaded { .. }
+    ));
+    let (mid_fifo, mid_log, _) = fc_guest_paths(&state_dir, "sb-mid");
+    let mut mid_scanner = send_child_go(&mid_fifo, &mid_log, &root_quiesce, 1);
+    guest_ping(&mid_fifo, &mut mid_scanner, Duration::from_secs(10));
+    guest_write(
+        &mid_fifo,
+        &mut mid_scanner,
+        "/mid.txt",
+        "GC_MID",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &mid_fifo,
+        &mut mid_scanner,
+        "MID_RAM",
+        "GC_MID_RAM",
+        Duration::from_secs(10),
+    );
+    let mid_ckpt = checkpoint_sandbox(&service, "gc-mid-ckpt", &mid);
+    let mid_commit = mid_ckpt.commit.unwrap();
+    let mid_manifest = mid_ckpt.manifest.unwrap();
+    let mid_target = child_checkpoint_ref(mid_commit, mid_manifest, 1);
+    let mid_quiesce = read_quiesce_sidecar(&mid_cfg, &mid_manifest);
+
+    let leaf = handle("sb-leaf", 1);
+    let mut leaf_cfg = child_config(&parent_config, &base, 1, 0);
+    leaf_cfg.parent_store = Some(mid_cfg.store.clone());
+    leaf_cfg.validate().expect("leaf config validates");
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "gc-leaf-create",
+        &leaf,
+        OperationBody::Create {
+            config: Box::new(leaf_cfg.clone()),
+        },
+    ))));
+    let fork_leaf = fork_children(&service, "gc-leaf-fork", &mid, &mid_target, &[leaf.clone()]);
+    assert!(matches!(
+        fork_leaf.children[0].outcome,
+        ChildForkOutcome::Loaded { .. }
+    ));
+    let (leaf_fifo, leaf_log, _) = fc_guest_paths(&state_dir, "sb-leaf");
+    let mut leaf_scanner = send_child_go(&leaf_fifo, &leaf_log, &mid_quiesce, 1);
+    guest_ping(&leaf_fifo, &mut leaf_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_ROOT"
+    );
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/mid.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_MID"
+    );
+
+    // Stop mid first while leaf continues; then roll parent back to the
+    // older base checkpoint so the root target is no longer head-reachable,
+    // and stop parent to free the root writer lock.
+    stop_sandbox(&service, "gc-mid-stop", &mid);
+    let rollback = expect_rollback(expect_ok(service.handle_request(request(
+        "gc-parent-rollback",
+        &parent,
+        OperationBody::Rollback {
+            target: child_checkpoint_ref(base_commit, base_manifest, 1),
+            mode: ResumeMode::Inplace,
+        },
+    ))));
+    rollback.validate().unwrap();
+    stop_sandbox(&service, "gc-parent-stop", &parent);
+    guest_ping(&leaf_fifo, &mut leaf_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_ROOT"
+    );
+    assert_eq!(
+        guest_read(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "/mid.txt",
+            Duration::from_secs(10)
+        ),
+        "GC_MID"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "GC_ROOT_RAM"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &leaf_fifo,
+            &mut leaf_scanner,
+            "MID_RAM",
+            Duration::from_secs(10)
+        ),
+        "GC_MID_RAM"
+    );
+    // Rollback moves main to the base commit; also retire any history ref
+    // that still pins the root target so it is genuinely non-head-reachable.
+    let root_writer = ObjectStore::new_pack(&parent_config.store);
+    root_writer.init_layout().expect("init root ref writer");
+    for (name, target) in root_writer.list_refs().expect("list root refs") {
+        if name != "main" && target == root_commit {
+            assert!(
+                root_writer.delete_ref(&name).expect("delete root target history ref"),
+                "history ref {name} missing during delete"
+            );
+        }
+    }
+    let root_store =
+        ObjectStore::new_pack_read_only(&parent_config.store).expect("open root store");
+    assert_eq!(
+        root_store.read_ref("main").expect("read root head"),
+        Some(base_commit)
+    );
+    assert!(
+        root_store
+            .list_refs()
+            .expect("list refs")
+            .iter()
+            .all(|(_, target)| *target != root_commit),
+        "root target must be non-head-reachable"
+    );
+    drop(root_store);
+
+    let gc_error = root_writer
+        .gc(true)
+        .expect_err("live leaf pins must refuse root GC");
+    drop(root_writer);
+    let gc_refused = gc_error.to_string();
+    assert!(
+        gc_refused.contains("gc refused") && gc_refused.contains("live child pin"),
+        "unexpected GC error: {gc_refused}"
+    );
+
+    let identity_json = |identity: ProcessIdentity| {
+        json!({"pid": identity.pid, "start_time_ticks": identity.start_time_ticks})
+    };
+    let ready = json!({
+        "base_commit": hash_to_hex(&base_commit),
+        "root_commit": hash_to_hex(&root_commit),
+        "root_manifest": hash_to_hex(&root_manifest),
+        "mid_commit": hash_to_hex(&mid_commit),
+        "mid_manifest": hash_to_hex(&mid_manifest),
+        "gc_refused": gc_refused,
+        "leaf_fc": identity_json(process_record_identity(&state_dir, "sb-leaf", "firecracker")),
+        "leaf_nydusd": identity_json(process_record_identity(&state_dir, "sb-leaf", "nydusd")),
+        "leaf_serve": identity_json(process_record_identity(&state_dir, "sb-leaf", "serve")),
+    });
+    let tmp = base.join("gc.ready.tmp");
+    fs::write(&tmp, serde_json::to_vec(&ready).unwrap()).expect("write gc ready tmp");
+    fs::rename(&tmp, base.join("gc.ready")).expect("publish gc ready");
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+    }
 }
 
 fn wait_file(path: &Path, timeout: Duration) -> bool {

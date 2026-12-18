@@ -2847,24 +2847,55 @@ fn mask_shape(shape: &ManifestShape) -> &'static str {
 }
 
 /// Open the primary memory store and its nearest-first read-only parent
-/// layers for manifest validation. A fork-child primary store may not have a
-/// `mem.pack` yet; only the parents are opened read-only in that case.
+/// layers for manifest validation. Fork-child stores (primary or intermediate
+/// ancestors) may not have a `mem.pack` yet; those layers are skipped while
+/// duplicates/cycles across the declared chain still fail closed.
 pub fn open_memory_layers_for_validation(
     store_dir: &Path,
     parent_stores: &[PathBuf],
 ) -> crate::Result<Vec<MemStore>> {
-    if !store_dir
-        .join(crate::pack_store::MEM_PACK_FILE)
-        .is_file()
-        && !parent_stores.is_empty()
-    {
-        let mut layers = Vec::with_capacity(parent_stores.len());
-        for parent in parent_stores {
-            layers.push(MemStore::open_read_only(parent)?);
+    let canonical = |path: &Path| -> crate::Result<PathBuf> {
+        match std::fs::canonicalize(path) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::path::absolute(path).map_err(crate::CasError::Io)
+            }
+            Err(error) => Err(crate::CasError::Io(error)),
         }
-        return Ok(layers);
+    };
+    let primary = canonical(store_dir)?;
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(primary);
+    for (index, parent) in parent_stores.iter().enumerate() {
+        let key = canonical(parent)?;
+        if !seen.insert(key) {
+            return Err(crate::CasError::InvalidInput(format!(
+                "memory parent layer {index} '{}' duplicates the primary store or another layer",
+                parent.display()
+            )));
+        }
     }
-    memserve::open_memory_layers_read_only(store_dir, parent_stores)
+    let mut layers = Vec::with_capacity(1 + parent_stores.len());
+    for layer in std::iter::once(store_dir.to_path_buf()).chain(parent_stores.iter().cloned()) {
+        if !layer.join("version").is_file() {
+            return Err(crate::CasError::InvalidInput(format!(
+                "memory layer {} is not initialized (missing version)",
+                layer.display()
+            )));
+        }
+        if !layer.join(crate::pack_store::MEM_PACK_FILE).is_file() {
+            continue;
+        }
+        layers.push(MemStore::open_read_only(&layer)?);
+    }
+    if layers.is_empty() {
+        return Err(crate::CasError::InvalidInput(format!(
+            "no memory layer in the chain of {} has a {}",
+            store_dir.display(),
+            crate::pack_store::MEM_PACK_FILE
+        )));
+    }
+    Ok(layers)
 }
 
 pub fn validate_landed_manifest(

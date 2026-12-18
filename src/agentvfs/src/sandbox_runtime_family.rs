@@ -42,6 +42,7 @@ use crate::memsnap::{
     MANIFEST_VERSION_FC_SPARSE, PAGE_SIZE,
 };
 use crate::object_store::ObjectStore;
+use crate::pack_store::MemStore;
 use crate::sandbox_runtime::sandbox_runtime_fc::{
     MEMSERVE_SOCK_ENV, SERVE_BACKEND_SOCKET_NAME, SERVE_FRONT_SOCKET_NAME,
 };
@@ -314,6 +315,73 @@ impl LandedForkCheckpoint {
     }
 }
 
+/// Open the primary and nearest-first parent memory stores read-only for
+/// validation. Fork-child stores (primary or intermediate ancestors) may not
+/// have a `mem.pack` until their first land; those layers are skipped while
+/// duplicates/cycles across the declared chain still fail closed.
+fn open_memory_layers_for_validation(
+    store: &Path,
+    parent_stores: &[PathBuf],
+) -> Result<Vec<MemStore>, RuntimeError> {
+    let canonical = |path: &Path| -> Result<PathBuf, RuntimeError> {
+        match fs::canonicalize(path) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::path::absolute(path).map_err(|error| {
+                    invalid(format!(
+                        "resolve memory layer {}: {error}",
+                        path.display()
+                    ))
+                })
+            }
+            Err(error) => Err(invalid(format!(
+                "resolve memory layer {}: {error}",
+                path.display()
+            ))),
+        }
+    };
+    let primary = canonical(store)?;
+    let mut seen = BTreeSet::new();
+    seen.insert(primary);
+    for (index, parent) in parent_stores.iter().enumerate() {
+        let key = canonical(parent)?;
+        if !seen.insert(key) {
+            return Err(invalid(format!(
+                "memory parent layer {index} '{}' duplicates the primary store or another layer",
+                parent.display()
+            )));
+        }
+    }
+    let mut layers = Vec::with_capacity(1 + parent_stores.len());
+    for layer in std::iter::once(store.to_path_buf()).chain(parent_stores.iter().cloned()) {
+        if !layer.join("version").is_file() {
+            return Err(invalid(format!(
+                "open fork parent memory store {}: store is not initialized (missing version)",
+                layer.display()
+            )));
+        }
+        if !layer.join(crate::pack_store::MEM_PACK_FILE).is_file() {
+            // A freshly forked child has only its FS half until its first
+            // land; reads fall through to the remaining parent layers.
+            continue;
+        }
+        layers.push(MemStore::open_read_only(&layer).map_err(|error| {
+            invalid(format!(
+                "open fork parent memory store {}: {error}",
+                layer.display()
+            ))
+        })?);
+    }
+    if layers.is_empty() {
+        return Err(invalid(format!(
+            "open fork parent memory store {}: no layer in the chain has a {}",
+            store.display(),
+            crate::pack_store::MEM_PACK_FILE
+        )));
+    }
+    Ok(layers)
+}
+
 fn open_object_store_read_only_layered(
     store: &Path,
     parent_stores: &[PathBuf],
@@ -442,12 +510,7 @@ pub fn validate_landed_fork_checkpoint_layered(
         )));
     }
 
-    let layers = memserve::open_memory_layers_read_only(store, parent_stores).map_err(|error| {
-        invalid(format!(
-            "open fork parent memory store {}: {error}",
-            store.display()
-        ))
-    })?;
+    let layers = open_memory_layers_for_validation(store, parent_stores)?;
     let head = memserve::manifest_head_layered(&layers[0], &layers[1..], &manifest).map_err(
         |error| {
             invalid(format!(
@@ -1521,11 +1584,28 @@ impl MemsnapFamilyServe {
     /// process or socket exists (manifest identity + closure + commit
     /// pairing). All planned sockets are validated collision-free, stale
     /// paths cleared and missing socket parents created, then the process is
-    /// spawned under [`ProcessSupervisor`] and awaited with a bounded
-    /// readiness deadline. Any failure kills/reaps the child, removes planned
-    /// sockets/created dirs and returns a structured error carrying the
-    /// bounded log tail.
+    /// spawned under [`ProcessSupervisor`], its identity handed to the
+    /// caller's immediate post-spawn hook (before readiness), and awaited
+    /// with a bounded readiness deadline. Any failure kills/reaps the child,
+    /// removes planned sockets/created dirs and returns a structured error
+    /// carrying the bounded log tail.
     pub fn spawn(plan: &ForkFamilyPlan, config: FamilyServeConfig) -> Result<Self, RuntimeError> {
+        Self::spawn_with_post_spawn(plan, config, |_| Ok(()))
+    }
+
+    /// Spawn and wait for one family serve, invoking `post_spawn` immediately
+    /// after the process exists and before all-socket readiness is awaited.
+    /// The hook lets the Runtime durably persist ownership of the serve
+    /// identity before any readiness/config work; a hook failure kills and
+    /// reaps the child and cleans planned sockets/dirs before returning.
+    pub fn spawn_with_post_spawn<F>(
+        plan: &ForkFamilyPlan,
+        config: FamilyServeConfig,
+        post_spawn: F,
+    ) -> Result<Self, RuntimeError>
+    where
+        F: FnOnce(ProcessHandle) -> Result<(), RuntimeError>,
+    {
         plan.validate()?;
         config.validate()?;
         plan.checkpoint
@@ -1577,6 +1657,12 @@ impl MemsnapFamilyServe {
                 return Err(error.to_runtime_error());
             }
         };
+        if let Err(error) = post_spawn(handle) {
+            let _ = supervisor.kill(handle, config.stop_policy.kill_grace_ms.max(1));
+            let _ = remove_planned_sockets(&socket_paths);
+            remove_created_dirs(&created_dirs);
+            return Err(error);
+        }
         let policy = ReadyPolicy::new(config.ready_timeout_ms, FAMILY_SERVE_READY_PHASE)
             .with_poll_interval_ms(config.ready_poll_ms);
         let probe_paths = socket_paths.clone();

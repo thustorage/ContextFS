@@ -371,6 +371,11 @@ pub enum WarmPoolError {
         slot_id: u64,
         reason: String,
     },
+    /// A claim completion handoff named a slot whose retained pool record is
+    /// absent or no longer owned by that claimed identity.
+    ClaimNotHeld {
+        slot_id: u64,
+    },
     OrphanCleanup {
         slot_id: Option<u64>,
         pid: Option<u32>,
@@ -447,6 +452,10 @@ impl fmt::Display for WarmPoolError {
             WarmPoolError::SlotDied { slot_id, reason } => {
                 write!(f, "claimed warm slot {slot_id} died: {reason}")
             }
+            WarmPoolError::ClaimNotHeld { slot_id } => write!(
+                f,
+                "claimed warm slot {slot_id} has no retained claim record to complete"
+            ),
             WarmPoolError::OrphanCleanup {
                 slot_id,
                 pid,
@@ -628,7 +637,13 @@ struct PoolInner {
     closed: bool,
     next_slot_seq: u64,
     slots: BTreeMap<u64, PoolSlot>,
+    /// Persisted records for warm/spawning slots *and* retained claim
+    /// handoffs until `complete_claim` removes them.
     records: BTreeMap<u64, SlotRecord>,
+    /// Slot ids currently handed out as claimed but whose handoff has not
+    /// completed yet. Kept in memory only; crash recovery treats every
+    /// retained record as an orphan to reap and clean.
+    claimed: BTreeSet<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -763,6 +778,7 @@ impl FcWarmPool {
                 next_slot_seq,
                 slots: BTreeMap::new(),
                 records: BTreeMap::new(),
+                claimed: BTreeSet::new(),
             }),
             initial_recovery: recovery,
         };
@@ -802,7 +818,11 @@ impl FcWarmPool {
             capacity: self.config.capacity,
             closed: inner.closed,
             next_slot_seq: inner.next_slot_seq,
-            warming: inner.records.len().saturating_sub(inner.slots.len()),
+            warming: inner
+                .records
+                .len()
+                .saturating_sub(inner.slots.len())
+                .saturating_sub(inner.claimed.len()),
             slots,
         }
     }
@@ -829,7 +849,7 @@ impl FcWarmPool {
                 .values()
                 .filter(|slot| &slot.shape == shape)
                 .count();
-            let live_total = inner.records.len();
+            let live_total = inner.records.len().saturating_sub(inner.claimed.len());
             if target <= existing {
                 return Ok(ReplenishReport {
                     shape: shape.clone(),
@@ -875,18 +895,21 @@ impl FcWarmPool {
             requested: target,
             spawned,
             live,
-            total_live: inner.records.len(),
+            total_live: inner.records.len().saturating_sub(inner.claimed.len()),
             capacity: self.config.capacity,
         })
     }
 
     /// One-shot claim of a live warm slot whose shape exactly matches
-    /// `shape`. On success the slot is removed from the pool and its
-    /// persisted record is deleted before returning ownership of its
-    /// [`ProcessSupervisor`] and [`ProcessHandle`] inside a
-    /// [`ClaimedFcSlot`]. Dead slots are cleaned first and their records are
-    /// removed only after their process is confirmed dead and files cleaned;
-    /// they are never handed out.
+    /// `shape`. On success ownership of its [`ProcessSupervisor`] and
+    /// [`ProcessHandle`] moves into a [`ClaimedFcSlot`], while its persisted
+    /// pool record is retained until the caller completes the explicit
+    /// ownership handoff (`complete_claim` / [`ClaimedFcSlot::complete_handoff`])
+    /// after its active sandbox record is durable. A crash before completion
+    /// leaves the retained record for pool-open recovery to reap and clean.
+    /// Dead slots are cleaned first and their records are removed only after
+    /// their process is confirmed dead and files cleaned; they are never
+    /// handed out.
     pub fn claim(&self, shape: &WarmPoolShape) -> Result<ClaimedFcSlot, WarmPoolError> {
         shape.validate()?;
         let mut had_matching_dead = false;
@@ -950,7 +973,6 @@ impl FcWarmPool {
                 }
             }
             let mut candidate: Option<PoolSlot> = None;
-            let mut persist_error: Option<WarmPoolError> = None;
             let mut exhaustion: Option<WarmPoolError> = None;
             {
                 let mut inner = lock_unpoisoned(&self.inner);
@@ -964,14 +986,15 @@ impl FcWarmPool {
                     .map(|(id, _)| *id);
                 if let Some(id) = matching_id {
                     if let Some(slot) = inner.slots.remove(&id) {
-                        inner.records.remove(&id);
-                        if let Err(error) = self.persist_inner(&inner) {
-                            persist_error = Some(error);
-                        }
+                        // The persisted slot record is retained until the
+                        // caller completes the explicit ownership handoff.
+                        // A crash before completion therefore remains
+                        // recoverable from the pool state alone.
+                        inner.claimed.insert(id);
                         candidate = Some(slot);
                     }
                 }
-                if candidate.is_none() && persist_error.is_none() {
+                if candidate.is_none() {
                     let live_total = inner.slots.len();
                     exhaustion = if had_matching_dead || live_total == 0 {
                         Some(WarmPoolError::Exhausted {
@@ -994,19 +1017,24 @@ impl FcWarmPool {
                     };
                 }
             }
-            if let Some(error) = persist_error {
-                if let Some(slot) = candidate {
-                    let _ = cleanup_pool_slot(slot, &self.config);
-                }
-                return Err(error);
-            }
             if let Some(slot) = candidate {
+                let slot_id = slot.slot_id;
                 let claim_deadline =
                     Instant::now() + Duration::from_millis(CLAIM_PROBE_TIMEOUT_MS);
                 if warm_api_ready_until(&slot.api_socket, claim_deadline) {
                     return Ok(ClaimedFcSlot::from_pool_slot(slot));
                 }
                 cleanup_pool_slot(slot, &self.config)?;
+                let mut inner = lock_unpoisoned(&self.inner);
+                inner.claimed.remove(&slot_id);
+                let removed = inner.records.remove(&slot_id);
+                if let Err(error) = self.persist_inner(&inner) {
+                    if let Some(record) = removed {
+                        inner.records.insert(slot_id, record);
+                    }
+                    inner.claimed.insert(slot_id);
+                    return Err(error);
+                }
                 had_matching_dead = true;
                 continue;
             }
@@ -1018,8 +1046,11 @@ impl FcWarmPool {
 
     /// Explicit cold fallback: synchronously spawn one fresh pre-boot slot
     /// of `shape` and hand ownership to the caller without placing it in the
-    /// warm pool or consuming warm capacity. On any failure the slot is
-    /// killed, reaped and cleaned before returning.
+    /// warm pool or consuming warm capacity. Its persisted pool record is
+    /// retained until the caller completes the explicit ownership handoff
+    /// (`complete_claim`), so a crash before completion stays recoverable.
+    /// On any failure the slot is killed, reaped and cleaned before
+    /// returning.
     pub fn spawn_cold(&self, shape: &WarmPoolShape) -> Result<ClaimedFcSlot, WarmPoolError> {
         shape.validate()?;
         let _replenish_guard = lock_unpoisoned(&self.replenish_lock);
@@ -1031,21 +1062,61 @@ impl FcWarmPool {
         }
         let slot_id = self.allocate_slot_id()?;
         let slot = self.spawn_warm_slot(shape, slot_id)?;
-        {
-            let mut inner = lock_unpoisoned(&self.inner);
-            inner.records.remove(&slot_id);
-            if let Err(error) = self.persist_inner(&inner) {
-                drop(inner);
-                let _ = cleanup_pool_slot(slot, &self.config);
-                return Err(error);
-            }
-        }
+        // The persisted cold-slot record is retained until the caller
+        // completes the explicit ownership handoff, so a crash before the
+        // active sandbox record is durable stays recoverable.
+        lock_unpoisoned(&self.inner).claimed.insert(slot_id);
         Ok(ClaimedFcSlot::from_pool_slot(slot))
     }
 
     /// Reap and remove dead warm slots. Returns the removed slot identities.
     pub fn prune(&self) -> Result<PruneReport, WarmPoolError> {
         self.prune_internal()
+    }
+
+    /// Number of claimed slots whose persisted pool record is still retained
+    /// awaiting the caller's explicit handoff completion.
+    pub fn pending_claims(&self) -> usize {
+        lock_unpoisoned(&self.inner).claimed.len()
+    }
+
+    /// Complete the ownership handoff for a claimed slot whose active
+    /// sandbox process record is now durable. Removes the retained pool
+    /// record only when the recorded identity matches the claimed slot.
+    /// Until this succeeds (or a crash leaves the record stale), pool
+    /// recovery reaps and cleans the slot from the retained record.
+    pub fn complete_claim(
+        &self,
+        slot_id: u64,
+        identity: ProcessIdentity,
+    ) -> Result<(), WarmPoolError> {
+        let mut inner = lock_unpoisoned(&self.inner);
+        if inner.slots.contains_key(&slot_id) || !inner.claimed.contains(&slot_id) {
+            return Err(WarmPoolError::ClaimNotHeld { slot_id });
+        }
+        let Some(record) = inner.records.get(&slot_id) else {
+            return Err(WarmPoolError::ClaimNotHeld { slot_id });
+        };
+        let Some(recorded) = record.identity else {
+            return Err(WarmPoolError::ClaimNotHeld { slot_id });
+        };
+        if recorded != identity {
+            return Err(WarmPoolError::Process {
+                slot_id: Some(slot_id),
+                error: ProcessError::IdentityMismatch {
+                    expected: recorded,
+                    actual: identity,
+                },
+            });
+        }
+        let removed = inner.records.remove(&slot_id).expect("record checked");
+        inner.claimed.remove(&slot_id);
+        if let Err(error) = self.persist_inner(&inner) {
+            inner.records.insert(slot_id, removed);
+            inner.claimed.insert(slot_id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Stop remaining warm slots one at a time, remove their files and
@@ -1486,9 +1557,12 @@ pub struct ClaimedFcSlotParts {
 
 /// Sole owner of one claimed pre-boot Firecracker slot. Moving the slot out
 /// of the pool transfers the [`ProcessSupervisor`] and its [`ProcessHandle`]
-/// together (pidfd, `/proc` identity, process group). There is no recycle
-/// path: a claimed slot can never re-enter the pool. Dropping the slot drops
-/// the supervisor, whose `Drop` is the safety net that kills/reaps the child
+/// together (pidfd, `/proc` identity, process group) while the pool retains
+/// the persisted slot record until [`ClaimedFcSlot::complete_handoff`] says
+/// the caller's active sandbox record is durable (a crash before completion
+/// is recovered from that retained record). There is no recycle path: a
+/// claimed slot can never re-enter the pool. Dropping the slot drops the
+/// supervisor, whose `Drop` is the safety net that kills/reaps the child
 /// and its owned process group.
 pub struct ClaimedFcSlot {
     slot_id: u64,
@@ -1573,6 +1647,14 @@ impl ClaimedFcSlot {
 
     pub fn supervisor_mut(&mut self) -> &mut ProcessSupervisor {
         &mut self.supervisor
+    }
+
+    /// Complete the explicit pool ownership handoff after the caller has
+    /// durably persisted its active sandbox process record. Until this is
+    /// called the pool retains the slot record for crash recovery; a crash
+    /// before completion leaves a stale record that pool open recovers.
+    pub fn complete_handoff(&self, pool: &FcWarmPool) -> Result<(), WarmPoolError> {
+        pool.complete_claim(self.slot_id, self.handle.identity)
     }
 
     pub fn fifo_file(&self) -> Option<&File> {

@@ -241,37 +241,63 @@ fn open_memory_layers_read_only_cfg(
     store: &Path,
     parent_layers: &[PathBuf],
 ) -> Result<Vec<MemStore>, RuntimeError> {
-    if !store.join(crate::pack_store::MEM_PACK_FILE).is_file() && !parent_layers.is_empty() {
-        // A fork child's primary store has no memory half until its first
-        // land (nydusd initializes only the FS pack layout). Reads resolve
-        // entirely through the read-only parent layers.
-        let primary_key = fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
-        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut layers = Vec::with_capacity(parent_layers.len());
-        for parent in parent_layers {
-            let key = fs::canonicalize(parent).unwrap_or_else(|_| parent.clone());
-            if key == primary_key || !seen.insert(key) {
-                return Err(invalid(format!(
-                    "memory parent layer {} duplicates the primary store or another layer",
-                    parent.display()
-                )));
+    let canonical = |path: &Path| -> Result<PathBuf, RuntimeError> {
+        match fs::canonicalize(path) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::path::absolute(path).map_err(|error| {
+                    invalid(format!("resolve memory layer {}: {error}", path.display()))
+                })
             }
-            layers.push(MemStore::open_read_only(parent).map_err(|error| {
-                invalid(format!(
-                    "open parent memory store {} read-only: {error}",
-                    parent.display()
-                ))
-            })?);
+            Err(error) => Err(invalid(format!(
+                "resolve memory layer {}: {error}",
+                path.display()
+            ))),
         }
-        return Ok(layers);
+    };
+    let primary_key = canonical(store)?;
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    seen.insert(primary_key);
+    for (index, parent) in parent_layers.iter().enumerate() {
+        let key = canonical(parent)?;
+        if !seen.insert(key) {
+            return Err(invalid(format!(
+                "memory parent layer {index} '{}' duplicates the primary store or another layer",
+                parent.display()
+            )));
+        }
     }
-    memserve::open_memory_layers_read_only(store, parent_layers).map_err(|error| {
-        invalid(format!(
-            "open memory store {} (layers {}): {error}",
+    let mut layers = Vec::with_capacity(1 + parent_layers.len());
+    for layer in std::iter::once(store.to_path_buf()).chain(parent_layers.iter().cloned()) {
+        if !layer.join("version").is_file() {
+            return Err(invalid(format!(
+                "open memory store {}: layer {} is not initialized (missing version)",
+                store.display(),
+                layer.display()
+            )));
+        }
+        if !layer.join(crate::pack_store::MEM_PACK_FILE).is_file() {
+            // A fork child's store has no memory half until its first land
+            // (nydusd initializes only the FS pack layout); reads fall
+            // through to the remaining read-only parent layers.
+            continue;
+        }
+        layers.push(MemStore::open_read_only(&layer).map_err(|error| {
+            invalid(format!(
+                "open memory store {} (layer {}): {error}",
+                store.display(),
+                layer.display()
+            ))
+        })?);
+    }
+    if layers.is_empty() {
+        return Err(invalid(format!(
+            "open memory store {}: no layer in the chain has a {}",
             store.display(),
-            parent_layers.len()
-        ))
-    })
+            crate::pack_store::MEM_PACK_FILE
+        )));
+    }
+    Ok(layers)
 }
 
 fn layered_manifest_head(
@@ -296,10 +322,10 @@ fn layered_verify_closure(layers: &[MemStore], manifests: &[Hash]) -> Result<usi
 
 static TARGET_PIN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Explicit GC-exclusion pins protecting a restore/fork target closure on
-/// every store layer that holds objects in it. Files are removed under the
-/// shared `pins.lock` on drop (same record-first/pin-second discipline as
-/// the repository's RestorePins); the flock is held until the files drop.
+/// Short-lived GC-exclusion pins protecting an in-flight rollback target
+/// closure on every store layer that holds objects in it. Restore/fork use
+/// the child-lifetime [`LifetimeTargetPins`] instead. Files are removed
+/// under the shared `pins.lock` on drop; the flock is held until drop.
 struct LayeredTargetPins {
     paths: Vec<PathBuf>,
     _files: Vec<File>,
@@ -390,6 +416,304 @@ impl Drop for LayeredTargetPins {
             }
         }
     }
+}
+
+const TARGET_PIN_OWNER_DIR: &str = "target-pins";
+const TARGET_PIN_OWNER_FORMAT: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetPinOwnerRecord {
+    format: u32,
+    id: String,
+    pin_paths: Vec<PathBuf>,
+    target_commit: String,
+    target_manifest: String,
+    layers: Vec<PathBuf>,
+}
+
+/// Collect the target checkpoint's complete FS-object closure across the
+/// nearest-first layered store: every commit in the target commit ancestry
+/// plus every commit tree. These are the objects a GC mark walk needs as
+/// explicit roots on each layer that holds them.
+fn collect_target_closure_roots(
+    store_root: &Path,
+    parent_layers: &[PathBuf],
+    target_commit: Hash,
+) -> Result<Vec<Hash>, RuntimeError> {
+    let objects = open_object_store_read_only_layered(store_root, parent_layers)?;
+    let mut stack = vec![target_commit];
+    let mut seen: BTreeSet<Hash> = BTreeSet::new();
+    let mut roots: Vec<Hash> = Vec::new();
+    while let Some(hash) = stack.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        if seen.len() > 8192 {
+            return Err(invalid(
+                "target checkpoint commit ancestry exceeds 8192 commits",
+            ));
+        }
+        let tag = objects.object_tag(&hash).map_err(|error| {
+            invalid(format!(
+                "read target closure object {}: {error}",
+                hash_to_hex(&hash)
+            ))
+        })?;
+        if tag.as_slice() == COMMIT_TAG {
+            let commit = objects.read_commit(&hash).map_err(|error| {
+                invalid(format!(
+                    "read target closure commit {}: {error}",
+                    hash_to_hex(&hash)
+                ))
+            })?;
+            roots.push(hash);
+            roots.push(commit.tree);
+            stack.push(commit.tree);
+            stack.extend(commit.parents);
+        } else if tag.as_slice() == b"tree" {
+            roots.push(hash);
+        } else {
+            return Err(invalid(format!(
+                "target closure root {} has unexpected tag {:?}",
+                hash_to_hex(&hash),
+                String::from_utf8_lossy(&tag)
+            )));
+        }
+    }
+    Ok(roots)
+}
+
+/// Exact-target closure pins held for a child/restore runtime's whole
+/// lifetime. Pin files are created on every layer that holds a closure
+/// object and stay live-locked until the owning runtime drops (after its
+/// processes die). The ownership sidecar is written before the pin files
+/// are created; crash leaves stale unlock-protected pins cleanable from
+/// the recorded ownership after the processes are confirmed dead.
+struct LifetimeTargetPins {
+    paths: Vec<PathBuf>,
+    files: Vec<File>,
+    owner_path: PathBuf,
+}
+
+impl LifetimeTargetPins {
+    fn acquire(
+        config: &RuntimeConfigV1,
+        parent_layers: &[PathBuf],
+        label: &str,
+        target_commit: Hash,
+        target_manifest: Hash,
+    ) -> Result<Self, RuntimeError> {
+        let closure = collect_target_closure_roots(&config.store, parent_layers, target_commit)?;
+        let id = format!(
+            "runtime-{label}-{}-{}",
+            std::process::id(),
+            TARGET_PIN_COUNTER.fetch_add(1, Ordering::SeqCst)
+        );
+        let mut planned: Vec<(PathBuf, Vec<Hash>)> = Vec::new();
+        for layer in std::iter::once(config.store.clone()).chain(parent_layers.iter().cloned()) {
+            if !layer.join("version").is_file() {
+                return Err(invalid(format!(
+                    "target pin layer {} is not initialized (missing version)",
+                    layer.display()
+                )));
+            }
+            let store = ObjectStore::new_pack_read_only(&layer).map_err(|error| {
+                invalid(format!(
+                    "open store layer {} for target pin: {error}",
+                    layer.display()
+                ))
+            })?;
+            let mut roots: Vec<Hash> = Vec::new();
+            for hash in &closure {
+                if roots.contains(hash) {
+                    continue;
+                }
+                if store.object_exists(hash) {
+                    roots.push(*hash);
+                }
+            }
+            if roots.is_empty() {
+                continue;
+            }
+            planned.push((layer, roots));
+        }
+        if planned.is_empty() {
+            return Err(invalid(format!(
+                "target checkpoint commit {} has no closure objects on any store layer",
+                hash_to_hex(&target_commit)
+            )));
+        }
+        let owner_dir = config.sandbox_dir.join(TARGET_PIN_OWNER_DIR);
+        fs::create_dir_all(&owner_dir).map_err(|error| {
+            state_io(&owner_dir, "create target pin owner dir", error)
+        })?;
+        let owner_path = owner_dir.join(format!("{id}.json"));
+        let pin_paths: Vec<PathBuf> = planned
+            .iter()
+            .map(|(layer, _)| layer.join(PINS_DIR).join(&id))
+            .collect();
+        let layers: Vec<PathBuf> = planned.iter().map(|(layer, _)| layer.clone()).collect();
+        let record = TargetPinOwnerRecord {
+            format: TARGET_PIN_OWNER_FORMAT,
+            id: id.clone(),
+            pin_paths: pin_paths.clone(),
+            target_commit: hash_to_hex(&target_commit),
+            target_manifest: hash_to_hex(&target_manifest),
+            layers,
+        };
+        let bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|error| invalid(format!("serialize target pin owner: {error}")))?;
+        let tmp = owner_path.with_extension(format!("tmp.{}", std::process::id()));
+        let write_owner = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &owner_path)?;
+            Ok(())
+        })();
+        if let Err(error) = write_owner {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&owner_path);
+            let _ = fs::remove_dir(&owner_dir);
+            return Err(state_io(&owner_path, "write target pin owner", error));
+        }
+        let mut files: Vec<File> = Vec::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for (layer, roots) in planned {
+            match create_store_pin(&layer, &id, &roots) {
+                Ok(file) => {
+                    paths.push(layer.join(PINS_DIR).join(&id));
+                    files.push(file);
+                }
+                Err(error) => {
+                    drop(files);
+                    for path in &paths {
+                        remove_pin_file(path);
+                    }
+                    let _ = fs::remove_file(&owner_path);
+                    let _ = fs::remove_dir(&owner_dir);
+                    return Err(invalid(format!(
+                        "create target pin {id} in {}: {error}",
+                        layer.display()
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            paths,
+            files,
+            owner_path,
+        })
+    }
+
+    fn owner_path(&self) -> &Path {
+        &self.owner_path
+    }
+}
+
+impl Drop for LifetimeTargetPins {
+    fn drop(&mut self) {
+        let files = std::mem::take(&mut self.files);
+        drop(files);
+        for path in &self.paths {
+            remove_pin_file(path);
+        }
+        match fs::remove_file(&self.owner_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "agentvfs: failed to remove target pin owner '{}': {error}",
+                self.owner_path.display()
+            ),
+        }
+        if let Some(dir) = self.owner_path.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Remove every recorded target pin ownership sidecar (except explicit
+/// exclusions) and its pin files after the owning sandbox processes are
+/// confirmed dead. Direct-parent nydusd pins (`c-...`) are never touched;
+/// this only removes pins listed in the runtime's recorded ownership files.
+fn remove_recorded_target_pins_except(
+    config: &RuntimeConfigV1,
+    exclude: &[&Path],
+) -> Result<(), RuntimeError> {
+    let dir = config.sandbox_dir.join(TARGET_PIN_OWNER_DIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(state_io(&dir, "scan target pin owners", error)),
+    };
+    let excluded: Vec<PathBuf> = exclude
+        .iter()
+        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+        .collect();
+    let mut remaining = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|error| state_io(&dir, "read target pin owner entry", error))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if excluded.contains(&canonical) {
+            remaining += 1;
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|error| state_io(&path, "read target pin owner", error))?;
+        let record: TargetPinOwnerRecord = serde_json::from_slice(&bytes).map_err(|error| {
+            invalid(format!(
+                "invalid target pin owner record {}: {error}",
+                path.display()
+            ))
+        })?;
+        if record.format != TARGET_PIN_OWNER_FORMAT {
+            return Err(invalid(format!(
+                "unsupported target pin owner format {} in {}",
+                record.format,
+                path.display()
+            )));
+        }
+        for pin in &record.pin_paths {
+            let owned = pin.file_name().and_then(|name| name.to_str())
+                == Some(record.id.as_str())
+                && pin
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some(PINS_DIR);
+            if !owned {
+                return Err(invalid(format!(
+                    "recorded target pin {} is not owned by {}",
+                    pin.display(),
+                    record.id
+                )));
+            }
+            remove_pin_file(pin);
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(state_io(&path, "remove target pin owner", error)),
+        }
+    }
+    if remaining == 0 {
+        let _ = fs::remove_dir(&dir);
+    }
+    Ok(())
+}
+
+fn remove_recorded_target_pins(config: &RuntimeConfigV1) -> Result<(), RuntimeError> {
+    remove_recorded_target_pins_except(config, &[])
 }
 
 fn child_nydusd_pin_path(parent_store: &Path, child_store: &Path, pid: u32) -> PathBuf {
@@ -2330,7 +2654,6 @@ struct FamilyServeState {
 struct FamilyRuntime {
     state: Mutex<FamilyServeState>,
     identity: FamilyServeIdentity,
-    handle: ProcessHandle,
     serve_identity: ProcessIdentity,
     log_path: PathBuf,
 }
@@ -2338,7 +2661,6 @@ struct FamilyRuntime {
 impl FamilyRuntime {
     fn new(serve: MemsnapFamilyServe, refs: BTreeMap<RuntimeKey, PathBuf>) -> Self {
         let identity = serve.identity().clone();
-        let handle = serve.handle();
         let serve_identity = serve.process_identity();
         let log_path = serve.log_path().to_path_buf();
         Self {
@@ -2348,7 +2670,6 @@ impl FamilyRuntime {
                 shutdown: false,
             }),
             identity,
-            handle,
             serve_identity,
             log_path,
         }
@@ -2356,10 +2677,6 @@ impl FamilyRuntime {
 
     fn identity(&self) -> &FamilyServeIdentity {
         &self.identity
-    }
-
-    fn handle(&self) -> ProcessHandle {
-        self.handle
     }
 
     fn process_identity(&self) -> ProcessIdentity {
@@ -2457,6 +2774,37 @@ struct SandboxRuntime {
     pool_id: Option<String>,
     family: Option<Arc<FamilyRuntime>>,
     family_serve_socket: Option<PathBuf>,
+    /// Exact-target closure pins held on every store layer for this
+    /// runtime's lifetime (dropped after the supervisor's processes are
+    /// dead). Stale crash pins are cleaned via their recorded ownership
+    /// sidecars.
+    target_pins: Option<LifetimeTargetPins>,
+}
+
+fn fc_record_extra_json(
+    fifo_path: &Path,
+    guest_log: &Path,
+    fc_log: &Path,
+    vhost_socket: &Path,
+    fc_api_socket: &Path,
+    claimed_slot_dir: Option<&Path>,
+    pool_id: Option<&str>,
+) -> Value {
+    let mut extra = json!({
+        "fifo": path_string(fifo_path),
+        "guest_log": path_string(guest_log),
+        "fc_log": path_string(fc_log),
+        "vhost_socket": path_string(vhost_socket),
+        "fc_api_socket": path_string(fc_api_socket),
+        "pooled": claimed_slot_dir.is_some(),
+    });
+    if let Some(slot_dir) = claimed_slot_dir {
+        extra["claimed_slot_dir"] = json!(path_string(slot_dir));
+    }
+    if let Some(pool_id) = pool_id {
+        extra["pool_id"] = json!(pool_id);
+    }
+    extra
 }
 
 impl SandboxRuntime {
@@ -2492,6 +2840,7 @@ impl SandboxRuntime {
             pool_id: None,
             family: None,
             family_serve_socket: None,
+            target_pins: None,
         }
     }
 
@@ -2519,21 +2868,15 @@ impl SandboxRuntime {
     }
 
     fn fc_record_extra(&self) -> Value {
-        let mut extra = json!({
-            "fifo": path_string(&self.fifo_path),
-            "guest_log": path_string(&self.guest_log),
-            "fc_log": path_string(&self.fc_log),
-            "vhost_socket": path_string(&self.vhost_socket),
-            "fc_api_socket": path_string(&self.fc_api_socket),
-            "pooled": self.claimed_slot_dir.is_some(),
-        });
-        if let Some(slot_dir) = &self.claimed_slot_dir {
-            extra["claimed_slot_dir"] = json!(path_string(slot_dir));
-        }
-        if let Some(pool_id) = &self.pool_id {
-            extra["pool_id"] = json!(pool_id);
-        }
-        extra
+        fc_record_extra_json(
+            &self.fifo_path,
+            &self.guest_log,
+            &self.fc_log,
+            &self.vhost_socket,
+            &self.fc_api_socket,
+            self.claimed_slot_dir.as_deref(),
+            self.pool_id.as_deref(),
+        )
     }
 
     fn mark_parked_boundary_used(&mut self, seq: u64) {
@@ -3055,6 +3398,7 @@ fn kill_live_runtime_processes(
     }
     runtime.serve_sockets = None;
     runtime.started = false;
+    runtime.target_pins.take();
     cleanup_error
 }
 
@@ -3965,6 +4309,7 @@ fn abort_live_generation(
 ) {
     let _ = kill_live_runtime_processes(runtime, config, config.kill_escalation.kill_grace_ms);
     let _ = cleanup_runtime_effective_files(runtime, config, paths, media);
+    let _ = remove_recorded_target_pins(config);
     let _ = wait_writer_lock_free(
         &config.store,
         Duration::from_millis(config.kill_escalation.kill_grace_ms.max(100)),
@@ -5155,10 +5500,13 @@ impl FirecrackerBackend {
         if let Some(pool) = removed {
             let root_dir = pool.config().root_dir.clone();
             let parent_dir = root_dir.parent().map(Path::to_path_buf);
+            let pending_claims = pool.pending_claims();
             let _ = pool.close();
-            let _ = fs::remove_dir_all(&root_dir);
-            if let Some(parent_dir) = parent_dir {
-                let _ = fs::remove_dir(parent_dir);
+            if pending_claims == 0 {
+                let _ = fs::remove_dir_all(&root_dir);
+                if let Some(parent_dir) = parent_dir {
+                    let _ = fs::remove_dir(parent_dir);
+                }
             }
         }
     }
@@ -5210,10 +5558,13 @@ impl FirecrackerBackend {
         for pool in pools {
             let root_dir = pool.config().root_dir.clone();
             let parent_dir = root_dir.parent().map(Path::to_path_buf);
+            let pending_claims = pool.pending_claims();
             let _ = pool.close();
-            let _ = fs::remove_dir_all(&root_dir);
-            if let Some(parent_dir) = parent_dir {
-                let _ = fs::remove_dir(parent_dir);
+            if pending_claims == 0 {
+                let _ = fs::remove_dir_all(&root_dir);
+                if let Some(parent_dir) = parent_dir {
+                    let _ = fs::remove_dir(parent_dir);
+                }
             }
         }
     }
@@ -5227,10 +5578,13 @@ impl FirecrackerBackend {
         self.close_all_pools();
     }
 
-    /// Spawn or claim a pre-boot Firecracker for restore/fork. A warm pool
-    /// claim consumes the slot (never returned); exhausted/wrong-shape pool
-    /// falls back to a cold spawn. The returned supervisor owns the FC
-    /// process and is transferred into the new SandboxRuntime.
+    /// Spawn or claim a pre-boot Firecracker for restore/fork. The active
+    /// sandbox process record is persisted immediately after spawn/claim and
+    /// before any readiness/config work. A warm-pool claim keeps its pool
+    /// record until that active record is durable, then completes the
+    /// explicit handoff. Exhausted/wrong-shape pools fall back to a cold
+    /// spawn. The returned supervisor owns the FC process and is transferred
+    /// into the new SandboxRuntime.
     fn prepare_fc(
         &self,
         handle: &SandboxHandle,
@@ -5257,35 +5611,84 @@ impl FirecrackerBackend {
             };
             match claimed {
                 Ok(slot) => {
+                    let mut slot = slot;
                     let pool_id = pool.config().pool_id.clone();
-                    let mut parts = slot.into_parts();
-                    let fifo = match parts.fifo.take() {
+                    let slot_id = slot.slot_id();
+                    let identity = slot.identity();
+                    let keep_grace_ms = config.kill_escalation.kill_grace_ms;
+                    let slot_dir = slot.slot_dir().to_path_buf();
+                    let api_socket = slot.api_socket().to_path_buf();
+                    let fifo_path = slot.fifo_path().to_path_buf();
+                    let guest_log = slot.guest_log().to_path_buf();
+                    let fc_log = slot.fc_log().to_path_buf();
+                    let vhost_socket = slot_dir.join(NYDUSD_VHOST_SOCKET_NAME);
+                    let fifo = match slot.take_fifo() {
                         Some(fifo) => fifo,
-                        None => open_fifo_nonblocking(&parts.fifo_path)?,
+                        None => match open_fifo_nonblocking(&fifo_path) {
+                            Ok(fifo) => fifo,
+                            Err(error) => {
+                                let _ = slot.kill(keep_grace_ms);
+                                let _ = slot.cleanup_runtime_files();
+                                remove_claimed_slot_dir(config, &slot_dir);
+                                let _ = pool.complete_claim(slot_id, identity);
+                                return Err(error);
+                            }
+                        },
                     };
-                    match observe_process(&parts.handle.identity).map_err(RuntimeError::from)? {
+                    match observe_process(&identity).map_err(RuntimeError::from)? {
                         ProcessObservation::Running { .. } => {}
                         _ => {
-                            let _ = parts
-                                .supervisor
-                                .kill(parts.handle, config.kill_escalation.kill_grace_ms);
-                            remove_claimed_slot_dir(config, &parts.slot_dir);
+                            let _ = slot.kill(keep_grace_ms);
+                            let _ = slot.cleanup_runtime_files();
+                            remove_claimed_slot_dir(config, &slot_dir);
+                            let _ = pool.complete_claim(slot_id, identity);
                             return Err(RuntimeError::ChildExited {
-                                child: u64::from(parts.handle.identity.pid),
+                                child: u64::from(identity.pid),
                                 status: 0,
                             });
                         }
                     }
+                    let extra = fc_record_extra_json(
+                        &fifo_path,
+                        &guest_log,
+                        &fc_log,
+                        &vhost_socket,
+                        &api_socket,
+                        Some(&slot_dir),
+                        Some(&pool_id),
+                    );
+                    let fc_handle = slot.process_handle();
+                    if let Err(error) = merge_spawned_process_extra(
+                        handle,
+                        paths,
+                        "firecracker",
+                        fc_handle,
+                        api_socket.clone(),
+                        Some(extra),
+                    ) {
+                        let _ = slot.kill(keep_grace_ms);
+                        let _ = slot.cleanup_runtime_files();
+                        remove_claimed_slot_dir(config, &slot_dir);
+                        let _ = pool.complete_claim(slot_id, identity);
+                        return Err(error);
+                    }
+                    if let Err(error) = slot.complete_handoff(&pool) {
+                        let _ = slot.kill(keep_grace_ms);
+                        let _ = slot.cleanup_runtime_files();
+                        remove_claimed_slot_dir(config, &slot_dir);
+                        return Err(error.into());
+                    }
+                    let parts = slot.into_parts();
                     return Ok(PreparedFc {
                         supervisor: parts.supervisor,
                         fc_handle: parts.handle,
                         fifo,
-                        fifo_path: parts.fifo_path,
-                        guest_log: parts.guest_log,
-                        fc_log: parts.fc_log,
-                        fc_api_socket: parts.api_socket.clone(),
-                        vhost_socket: parts.slot_dir.join(NYDUSD_VHOST_SOCKET_NAME),
-                        claimed_slot_dir: Some(parts.slot_dir),
+                        fifo_path,
+                        guest_log,
+                        fc_log,
+                        fc_api_socket: api_socket,
+                        vhost_socket,
+                        claimed_slot_dir: Some(slot_dir),
                         pool_id: Some(pool_id),
                     });
                 }
@@ -5307,6 +5710,27 @@ impl FirecrackerBackend {
         let spec = firecracker_process_spec(config, paths, &fifo, handle.sandbox_id.as_str())?;
         let fc_handle = supervisor.spawn(&spec).map_err(RuntimeError::from)?;
         let api_socket = paths.firecracker_api_socket.clone();
+        let extra = fc_record_extra_json(
+            &media.fifo,
+            &media.guest_log,
+            &media.firecracker_log,
+            &paths.vhost_socket,
+            &api_socket,
+            None,
+            None,
+        );
+        if let Err(error) = merge_spawned_process_extra(
+            handle,
+            paths,
+            "firecracker",
+            fc_handle,
+            api_socket.clone(),
+            Some(extra),
+        ) {
+            let _ = supervisor.kill(fc_handle, config.kill_escalation.kill_grace_ms);
+            let _ = remove_socket_file(&api_socket);
+            return Err(error);
+        }
         let ready_timeout = config.timeouts.ready_ms;
         let policy =
             ReadyPolicy::new(ready_timeout, "firecracker-restore-socket").with_poll_interval_ms(20);
@@ -5341,6 +5765,7 @@ impl FirecrackerBackend {
         config: &RuntimeConfigV1,
         paths: &SandboxPaths,
         media: &SandboxMediaPaths,
+        preserve_pin_owners: &[&Path],
     ) -> Result<(), RuntimeError> {
         let kill_grace_ms = config.kill_escalation.kill_grace_ms;
         let key = Self::key(call.handle);
@@ -5360,10 +5785,12 @@ impl FirecrackerBackend {
             if let Some(error) = files_error {
                 return Err(error);
             }
+            remove_recorded_target_pins_except(config, preserve_pin_owners)?;
         } else {
             let persisted = read_persisted_processes(paths);
             cleanup_orphan_records(&persisted, None, kill_grace_ms)?;
             cleanup_persisted_runtime_files(&persisted, config, paths, media)?;
+            remove_recorded_target_pins_except(config, preserve_pin_owners)?;
         }
         wait_writer_lock_free(
             &config.store,
@@ -5469,15 +5896,22 @@ impl FirecrackerBackend {
         verify_vmstate_tail(&vmstate, &tail_hash, MAX_VMSTATE_BYTES)?;
         let quiesce = read_quiesce_sidecar(config, &manifest)?;
 
-        let _target_pins = LayeredTargetPins::acquire(
-            &config.store,
+        let restore_pins = LifetimeTargetPins::acquire(
+            config,
             &parent_layers,
             "restore",
-            &[target.commit, commit.tree, manifest],
+            target.commit,
+            manifest,
         )?;
 
         let stop_started = Instant::now();
-        self.stop_generation_for_restore(call, config, paths, &media)?;
+        self.stop_generation_for_restore(
+            call,
+            config,
+            paths,
+            &media,
+            &[restore_pins.owner_path()],
+        )?;
         timings.stop_us = elapsed_us(stop_started);
 
         let operation_timeout = config.timeouts.operation_ms;
@@ -5489,8 +5923,15 @@ impl FirecrackerBackend {
         validate_socket_path(&serve_back).map_err(RuntimeError::from)?;
 
         let mut runtime = match self.prepare_fc(call.handle, config, paths, &media) {
-            Ok(prepared) => SandboxRuntime::from_prepared(prepared),
-            Err(error) => return Err(error),
+            Ok(prepared) => {
+                let mut runtime = SandboxRuntime::from_prepared(prepared);
+                runtime.target_pins = Some(restore_pins);
+                runtime
+            }
+            Err(error) => {
+                drop(restore_pins);
+                return Err(error);
+            }
         };
         if let Err(error) = write_nydusd_config_with_options(
             config,
@@ -5510,22 +5951,6 @@ impl FirecrackerBackend {
         let fc_handle = runtime
             .firecracker
             .ok_or_else(|| invalid("prepared firecracker process missing"))?;
-        if let Err(error) = merge_spawned_process_extra(
-            call.handle,
-            paths,
-            "firecracker",
-            fc_handle,
-            runtime.fc_api_socket.clone(),
-            Some(runtime.fc_record_extra()),
-        ) {
-            let _ = kill_live_runtime_processes(&mut runtime, config, kill_grace_ms);
-            let _ = cleanup_runtime_effective_files(&runtime, config, paths, &media);
-            let _ = wait_writer_lock_free(
-                &config.store,
-                Duration::from_millis(kill_grace_ms.max(100)),
-            );
-            return Err(error);
-        }
 
         let restore_result = (|| -> Result<(RecoveryTimings, u32), RuntimeError> {
             let mut inner_timings = RecoveryTimings::default();
@@ -5978,6 +6403,7 @@ impl FirecrackerBackend {
         let key = Self::key(call.handle);
         let mut records: Vec<ProcessRecord> = Vec::new();
         let mut cleanup_error: Option<RuntimeError> = None;
+        let mut processes_reaped = true;
         if let Some(runtime_arc) = self.remove_runtime(call.handle) {
             let mut runtime = lock_unpoisoned(&runtime_arc);
             let firecracker_identity = runtime.firecracker.map(|handle| handle.identity);
@@ -5994,6 +6420,7 @@ impl FirecrackerBackend {
             let fc_api_socket = runtime.fc_api_socket.clone();
             let fc_extra = runtime.fc_record_extra();
             if let Some(error) = kill_live_runtime_processes(&mut runtime, config, kill_grace_ms) {
+                processes_reaped = false;
                 cleanup_error.get_or_insert(error);
             }
             if let Some(identity) = nydusd_identity {
@@ -6040,6 +6467,7 @@ impl FirecrackerBackend {
         } else {
             let persisted = read_persisted_processes(paths);
             if let Err(error) = cleanup_orphan_records(&persisted, None, kill_grace_ms) {
+                processes_reaped = false;
                 cleanup_error.get_or_insert(error);
             }
             for record in &persisted {
@@ -6055,6 +6483,11 @@ impl FirecrackerBackend {
                 cleanup_error.get_or_insert(error);
             }
             records = persisted.iter().map(stopped_from_record).collect();
+        }
+        if processes_reaped {
+            if let Err(error) = remove_recorded_target_pins(config) {
+                cleanup_error.get_or_insert(error);
+            }
         }
         self.close_pool(call.handle);
         if let Err(error) = wait_writer_lock_free(
@@ -6139,6 +6572,7 @@ impl FirecrackerBackend {
         family_mode: bool,
         child_pair: &ChildSocketPair,
         memsnap_binary: &Path,
+        child_pins: Option<LifetimeTargetPins>,
     ) -> Result<ForkChildLoad, RuntimeError> {
         let config = &child.config;
         let paths = &child.paths;
@@ -6161,6 +6595,7 @@ impl FirecrackerBackend {
         )?;
         let prepared = self.prepare_fc(&child.handle, config, paths, &media)?;
         let mut runtime = SandboxRuntime::from_prepared(prepared);
+        runtime.target_pins = child_pins;
         if let Err(error) = write_nydusd_config_with_options(
             config,
             &media.nydusd_config,
@@ -6175,14 +6610,6 @@ impl FirecrackerBackend {
             let fc_handle = runtime
                 .firecracker
                 .ok_or_else(|| invalid("prepared firecracker process missing"))?;
-            merge_spawned_process_extra(
-                &child.handle,
-                paths,
-                "firecracker",
-                fc_handle,
-                runtime.fc_api_socket.clone(),
-                Some(runtime.fc_record_extra()),
-            )?;
             if family_mode {
                 let Some(family) = family else {
                     return Err(invalid("family serve runtime missing for family-mode fork"));
@@ -6759,12 +7186,32 @@ impl FirecrackerBackend {
             .map(|child| ChildSocketPair::for_socket_dir(&child.config.socket_dir))
             .collect::<Result<_, _>>()?;
 
-        let _target_pins = LayeredTargetPins::acquire(
-            &config.store,
-            &parent_layers,
-            "fork",
-            &[parent_checkpoint.commit, checkpoint.tree(), manifest],
-        )?;
+        // Acquire the child-lifetime exact-target closure pins on every
+        // layer (including ancestor checkpoint closure) before the family
+        // serve or any child process can read the layered stores. The pins
+        // are moved into each loaded child runtime and dropped only after
+        // its processes die; crash leaves stale pins recorded for cleanup.
+        let mut child_pin_sets: Vec<Option<LifetimeTargetPins>> =
+            Vec::with_capacity(children.len());
+        for child in children {
+            match LifetimeTargetPins::acquire(
+                &child.config,
+                &child.parent_store_layers,
+                "fork",
+                parent_checkpoint.commit,
+                manifest,
+            ) {
+                Ok(pins) => child_pin_sets.push(Some(pins)),
+                Err(error) => {
+                    child_pin_sets.clear();
+                    return Err(error);
+                }
+            }
+        }
+        let child_pins: Vec<Mutex<Option<LifetimeTargetPins>>> = child_pin_sets
+            .into_iter()
+            .map(Mutex::new)
+            .collect();
 
         let family_arc: Option<Arc<FamilyRuntime>> = if family_mode {
             let child_handles: Vec<SandboxHandle> =
@@ -6791,30 +7238,40 @@ impl FirecrackerBackend {
                 .join(FAMILY_SERVE_LOG_FILE);
             let family_config = FamilyServeConfig::from_runtime_limits(
                 memsnap_binary.clone(),
-                family_log,
+                family_log.clone(),
                 &config.timeouts,
                 &config.kill_escalation,
             )
             .with_working_dir(config.sandbox_dir.clone());
-            let serve = MemsnapFamilyServe::spawn(&plan, family_config)?;
+            let serve_id = plan.identity.serve_id.clone();
+            let serve_log = family_log.clone();
+            let serve = MemsnapFamilyServe::spawn_with_post_spawn(
+                &plan,
+                family_config,
+                |serve_handle| {
+                    let extra = json!({
+                        "family_serve_id": serve_id,
+                        "log": path_string(&serve_log),
+                    });
+                    for (child, pair) in children.iter().zip(child_pairs.iter()) {
+                        merge_spawned_process_extra(
+                            &child.handle,
+                            &child.paths,
+                            "serve",
+                            serve_handle,
+                            pair.front.clone(),
+                            Some(extra.clone()),
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
             let refs: BTreeMap<RuntimeKey, PathBuf> = children
                 .iter()
                 .zip(child_pairs.iter())
                 .map(|(child, pair)| (Self::key(&child.handle), pair.front.clone()))
                 .collect();
             let family = Arc::new(FamilyRuntime::new(serve, refs));
-            for (child, pair) in children.iter().zip(child_pairs.iter()) {
-                if let Err(error) = merge_spawned_process(
-                    &child.handle,
-                    &child.paths,
-                    "serve",
-                    family.handle(),
-                    pair.front.clone(),
-                ) {
-                    family.shutdown();
-                    return Err(error);
-                }
-            }
             Some(family)
         } else {
             None
@@ -6845,9 +7302,12 @@ impl FirecrackerBackend {
                     if index >= children.len() {
                         break;
                     }
+                    let child_pins_for_index =
+                        lock_unpoisoned(&child_pins[index]).take();
                     let attempt = if let Some(error) =
                         lock_unpoisoned(&pre_failures[index]).take()
                     {
+                        drop(child_pins_for_index);
                         ForkChildAttempt {
                             result: Err(error),
                             load_us: 0,
@@ -6863,6 +7323,7 @@ impl FirecrackerBackend {
                             family_mode,
                             &child_pairs[index],
                             &memsnap_binary,
+                            child_pins_for_index,
                         );
                         ForkChildAttempt {
                             result,
@@ -7046,6 +7507,7 @@ fn cleanup_failed_fork_child(
         remove_child_nydusd_pin(&child.config, identity.pid);
     }
     let _ = cleanup_runtime_effective_files(runtime, &child.config, &child.paths, media);
+    let _ = remove_recorded_target_pins(&child.config);
     let _ = wait_writer_lock_free(
         &child.config.store,
         Duration::from_millis(kill_grace_ms.clamp(100, 3_000)),
@@ -8089,6 +8551,7 @@ impl SandboxBackend for FirecrackerBackend {
                     }
                 }
             }
+            runtime.target_pins.take();
             let _ = cleanup_runtime_effective_files(&runtime, config, paths, &media);
             if let Some(record) = serve_record {
                 in_memory_records.push(record);
@@ -8115,6 +8578,7 @@ impl SandboxBackend for FirecrackerBackend {
             }
         }
         cleanup_persisted_runtime_files(&persisted, config, paths, &media)?;
+        remove_recorded_target_pins(config)?;
         wait_writer_lock_free(
             &config.store,
             Duration::from_millis(kill_grace_ms.clamp(100, 5_000)),

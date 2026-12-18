@@ -438,6 +438,14 @@ fn cleanup_claimed(mut slot: agentvfs::sandbox_runtime_pool::ClaimedFcSlot) {
     }
 }
 
+fn complete_and_cleanup(
+    pool: &FcWarmPool,
+    slot: agentvfs::sandbox_runtime_pool::ClaimedFcSlot,
+) {
+    slot.complete_handoff(pool).expect("complete claim handoff");
+    cleanup_claimed(slot);
+}
+
 fn assert_no_leaks(area: &TestArea, baseline_fds: usize, root_dir: &Path, pool_id: &str) {
     let mentioning_root = processes_mentioning(root_dir);
     let mentioning_sockets = processes_mentioning(&area.socket_dir);
@@ -855,12 +863,30 @@ fn real_warm_ready_claim_ownership_and_one_shot_ids() {
     assert_eq!(claimed.slot_dir(), slot.slot_dir.as_path());
     assert!(claimed.fifo_file().is_some());
     assert_eq!(pool.status().slots.len(), 0);
-    assert!(
-        state_processes(&state_snapshot(&root_dir)).is_empty(),
-        "claimed slot must be removed from pool state before handoff"
+    assert_eq!(pool.pending_claims(), 1);
+    let retained = state_snapshot(&root_dir);
+    let retained_processes = state_processes(&retained);
+    assert_eq!(
+        retained_processes.len(),
+        1,
+        "claimed slot record must stay retained until explicit handoff completion"
+    );
+    assert_eq!(retained_processes[0]["key"], "slot-1");
+    assert_eq!(retained_processes[0]["role"], "firecracker-warm");
+    assert_eq!(
+        retained_processes[0]["identity"]["pid"],
+        slot.identity.pid
     );
 
     let mut claimed = claimed;
+    claimed
+        .complete_handoff(&pool)
+        .expect("complete claim handoff after active record");
+    assert_eq!(pool.pending_claims(), 0);
+    assert!(
+        state_processes(&state_snapshot(&root_dir)).is_empty(),
+        "completed handoff must remove the retained pool record"
+    );
     let closed = pool.close().expect("close pool with claimed slot");
     assert_eq!(closed.slots_closed, 0);
     // Ownership transferred: closing the pool must not kill the claimed FC.
@@ -885,6 +911,9 @@ fn real_warm_ready_claim_ownership_and_one_shot_ids() {
     assert_eq!(status.slots[0].slot_id, 2, "slot ids must never be reused");
     let claimed2 = reopened.claim(&shape).expect("claim slot 2");
     assert_eq!(claimed2.slot_id(), 2);
+    claimed2
+        .complete_handoff(&reopened)
+        .expect("complete reopened claim handoff");
     cleanup_claimed(claimed2);
     reopened.close().expect("close reopened pool");
     drop(pool);
@@ -1005,8 +1034,12 @@ fn real_wrong_shape_backpressure_and_exhaustion_are_explicit() {
         pool.claim(&shape_b),
         Err(WarmPoolError::Exhausted { .. })
     ));
-    cleanup_claimed(slot1);
-    cleanup_claimed(slot2);
+    assert_eq!(pool.pending_claims(), 2);
+    assert_eq!(state_processes(&state_snapshot(&root_dir)).len(), 2);
+    complete_and_cleanup(&pool, slot1);
+    complete_and_cleanup(&pool, slot2);
+    assert_eq!(pool.pending_claims(), 0);
+    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
 
     let refill_b = pool.replenish(&shape_b, 1).expect("replenish shape B");
     assert_eq!(refill_b.spawned, 1);
@@ -1017,7 +1050,7 @@ fn real_wrong_shape_backpressure_and_exhaustion_are_explicit() {
     ));
     let slot_b = pool.claim(&shape_b).expect("claim shape B");
     assert_eq!(slot_b.slot_id(), 3);
-    cleanup_claimed(slot_b);
+    complete_and_cleanup(&pool, slot_b);
     pool.close().expect("close pool");
 
     area.write_evidence(
@@ -1076,7 +1109,8 @@ fn real_slot_death_is_pruned_and_never_claimed() {
     let claimed = pool.claim(&shape).expect("claim surviving slot");
     assert_eq!(claimed.slot_id(), 2);
     assert_eq!(claimed.identity(), slot2.identity);
-    cleanup_claimed(claimed);
+    assert_eq!(pool.pending_claims(), 1);
+    complete_and_cleanup(&pool, claimed);
     assert!(matches!(
         pool.claim(&shape),
         Err(WarmPoolError::Exhausted { .. })
@@ -1177,10 +1211,13 @@ fn real_concurrent_claims_are_one_shot() {
     assert_eq!(slot_ids, BTreeSet::from([1, 2]));
     assert_eq!(identities, initial);
     assert!(pool.status().slots.is_empty());
-    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
+    assert_eq!(pool.pending_claims(), 2);
+    assert_eq!(state_processes(&state_snapshot(&root_dir)).len(), 2);
     for slot in claimed_slots {
-        cleanup_claimed(slot);
+        complete_and_cleanup(&pool, slot);
     }
+    assert_eq!(pool.pending_claims(), 0);
+    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
 
     // Single slot, eight concurrent claimers: exactly one owner.
     pool.replenish(&shape, 1).expect("replenish one slot");
@@ -1215,7 +1252,9 @@ fn real_concurrent_claims_are_one_shot() {
     assert_eq!(winners.len(), 1);
     assert_eq!(losers, 7);
     assert_eq!(winners[0].slot_id(), 3);
-    cleanup_claimed(winners.remove(0));
+    let winner = winners.remove(0);
+    assert_eq!(pool.pending_claims(), 1);
+    complete_and_cleanup(&pool, winner);
     pool.close().expect("close pool");
     drop(pool);
 
@@ -1416,7 +1455,7 @@ fn fault_orphan_recovery_pid_reuse_and_corrupt_state() {
     assert_eq!(slot.slot_id, 10, "slot ids advance past recovered records");
     let claimed = pool.claim(&shape).expect("claim recovered-pool slot");
     assert_eq!(claimed.slot_id(), 10);
-    cleanup_claimed(claimed);
+    complete_and_cleanup(&pool, claimed);
     pool.close().expect("close recovered pool");
     drop(pool);
 
@@ -1633,7 +1672,7 @@ fn real_sun_len_hashed_socket_path_works() {
     assert!(socket_live(&slot.api_socket));
     let claimed = pool.claim(&shape).expect("claim hashed-socket slot");
     assert_eq!(claimed.slot_id(), 1);
-    cleanup_claimed(claimed);
+    complete_and_cleanup(&pool, claimed);
     pool.close().expect("close pool");
     drop(pool);
 
@@ -1672,13 +1711,23 @@ fn real_cold_fallback_is_explicit_and_leaves_pool_capacity_untouched() {
     assert_eq!(status.slots.len(), 1, "cold slot must not occupy warm capacity");
     assert_eq!(status.slots[0].slot_id, 1);
     assert_eq!(status.warming, 0);
+    assert_eq!(pool.pending_claims(), 1);
     let state = state_snapshot(&root_dir);
     let recorded = state_processes(&state);
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0]["key"], "slot-1");
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded.iter().any(|process| process["key"] == "slot-1"));
+    assert!(recorded.iter().any(|process| process["key"] == "slot-2"));
     assert_eq!(state["cache"]["next_slot_seq"], 3);
 
     let claimed_warm = pool.claim(&shape).expect("claim warm slot");
+    assert_eq!(pool.pending_claims(), 2);
+    assert_eq!(state_processes(&state_snapshot(&root_dir)).len(), 2);
+    cold.complete_handoff(&pool).expect("complete cold handoff");
+    claimed_warm
+        .complete_handoff(&pool)
+        .expect("complete warm handoff");
+    assert_eq!(pool.pending_claims(), 0);
+    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
     pool.close().expect("close pool");
     cold.ensure_alive().expect("cold slot survives pool close");
     cleanup_claimed(cold);
@@ -1746,6 +1795,238 @@ fn fault_cold_spawn_timeout_cleans_up_without_pool_slot() {
     assert_no_leaks(&area, baseline_fds, &root_dir, "fault");
 }
 
+
+
+#[test]
+fn real_claim_handoff_requires_explicit_complete() {
+    let _guard = serial_guard();
+    let mut area = TestArea::new("real-claim-handoff");
+    let Some(env) = real_env(&mut area) else {
+        return;
+    };
+    let baseline_fds = fd_count();
+    let shape = area.shape(&env, 1, 128, "console=ttyS0 reboot=k panic=1 pci=off");
+    let config = area.pool_config("pool3", 1);
+    let root_dir = config.root_dir.clone();
+    let pool = FcWarmPool::open(config.clone()).expect("open pool");
+    pool.replenish(&shape, 1).expect("replenish warm slot");
+
+    let warm = pool.claim(&shape).expect("claim warm slot");
+    assert_eq!(pool.pending_claims(), 1);
+    let state = state_snapshot(&root_dir);
+    let processes = state_processes(&state);
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0]["key"], "slot-1");
+    assert_eq!(processes[0]["role"], "firecracker-warm");
+    assert_eq!(processes[0]["identity"]["pid"], warm.identity().pid);
+
+    let wrong = ProcessIdentity {
+        pid: warm.identity().pid,
+        start_time_ticks: warm.identity().start_time_ticks.wrapping_add(1),
+    };
+    assert!(matches!(
+        pool.complete_claim(warm.slot_id(), wrong),
+        Err(WarmPoolError::Process {
+            slot_id: Some(1),
+            error: ProcessError::IdentityMismatch { .. }
+        })
+    ));
+    assert!(matches!(
+        pool.complete_claim(999, warm.identity()),
+        Err(WarmPoolError::ClaimNotHeld { slot_id: 999 })
+    ));
+    assert_eq!(pool.pending_claims(), 1);
+    assert_eq!(state_processes(&state_snapshot(&root_dir)).len(), 1);
+    warm.complete_handoff(&pool).expect("complete warm handoff");
+    assert_eq!(pool.pending_claims(), 0);
+    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
+    assert!(matches!(
+        pool.complete_claim(warm.slot_id(), warm.identity()),
+        Err(WarmPoolError::ClaimNotHeld { slot_id: 1 })
+    ));
+    cleanup_claimed(warm);
+
+    let cold = pool.spawn_cold(&shape).expect("spawn cold slot");
+    assert_eq!(cold.slot_id(), 2);
+    assert_eq!(pool.pending_claims(), 1);
+    let state = state_snapshot(&root_dir);
+    let processes = state_processes(&state);
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0]["key"], "slot-2");
+    assert_eq!(processes[0]["identity"]["pid"], cold.identity().pid);
+    cold.complete_handoff(&pool).expect("complete cold handoff");
+    assert_eq!(pool.pending_claims(), 0);
+    assert!(state_processes(&state_snapshot(&root_dir)).is_empty());
+    cleanup_claimed(cold);
+    pool.close().expect("close pool");
+    drop(pool);
+
+    area.write_evidence(
+        "evidence.json",
+        &json!({
+            "warm_slot_id": 1,
+            "cold_slot_id": 2,
+            "record_retained_until_complete": true,
+            "identity_mismatch_refused": true,
+            "double_complete_refused": true,
+        }),
+    );
+    assert_no_leaks(&area, baseline_fds, &root_dir, "pool3");
+}
+
+#[test]
+fn helper_claim_handoff_driver() {
+    let Ok(spec_path) = std::env::var("AGENTVFS_POOL3_CLAIM_DRIVER") else {
+        return;
+    };
+    let spec: Value =
+        serde_json::from_slice(&fs::read(&spec_path).expect("read claim driver spec"))
+            .expect("parse claim driver spec");
+    let config: WarmPoolConfig =
+        serde_json::from_value(spec["config"].clone()).expect("claim driver config");
+    let shape: WarmPoolShape =
+        serde_json::from_value(spec["shape"].clone()).expect("claim driver shape");
+    let pool = FcWarmPool::open(config).expect("claim driver open pool");
+    pool.replenish(&shape, 1).expect("claim driver replenish");
+    let warm = pool.claim(&shape).expect("claim driver warm claim");
+    let cold = pool.spawn_cold(&shape).expect("claim driver cold spawn");
+    assert_eq!(pool.pending_claims(), 2);
+    let slot_json = |slot: &agentvfs::sandbox_runtime_pool::ClaimedFcSlot| {
+        json!({
+            "slot_id": slot.slot_id(),
+            "pid": slot.identity().pid,
+            "start_time_ticks": slot.identity().start_time_ticks,
+            "api_socket": slot.api_socket(),
+            "slot_dir": slot.slot_dir(),
+            "fifo_path": slot.fifo_path(),
+        })
+    };
+    let ready = json!({
+        "warm": slot_json(&warm),
+        "cold": slot_json(&cold),
+    });
+    let ready_path = std::env::var("AGENTVFS_POOL3_CLAIM_READY").expect("claim ready path");
+    fs::write(
+        &ready_path,
+        serde_json::to_vec(&ready).expect("serialize claim ready"),
+    )
+    .expect("write claim ready");
+    // Deliberately never complete the handoff: the parent SIGKILLs this
+    // process while both claimed pool records are still retained.
+    loop {
+        thread::sleep(Duration::from_secs(30));
+    }
+}
+
+#[test]
+fn real_claim_handoff_crash_before_complete_recovers_live_slots() {
+    let _guard = serial_guard();
+    let mut area = TestArea::new("real-claim-crash");
+    let Some(env) = real_env(&mut area) else {
+        return;
+    };
+    let baseline_fds = fd_count();
+    let shape = area.shape(&env, 1, 128, "console=ttyS0 reboot=k panic=1 pci=off");
+    let config = area.pool_config("pool3", 2);
+    let root_dir = config.root_dir.clone();
+    let spec_path = area.dir.join("claim-driver.json");
+    fs::write(
+        &spec_path,
+        serde_json::to_vec(&json!({ "config": config, "shape": shape }))
+            .expect("serialize claim driver spec"),
+    )
+    .expect("write claim driver spec");
+    let ready_path = area.dir.join("claim-ready.json");
+    let exe = std::env::current_exe().expect("current test exe");
+    let mut driver = Command::new(exe)
+        .arg("--exact")
+        .arg("helper_claim_handoff_driver")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env("AGENTVFS_POOL3_CLAIM_DRIVER", &spec_path)
+        .env("AGENTVFS_POOL3_CLAIM_READY", &ready_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn claim handoff driver");
+    assert!(
+        wait_until(Duration::from_secs(30), || ready_path.is_file()),
+        "claim handoff driver did not write ready"
+    );
+    let ready: Value =
+        serde_json::from_slice(&fs::read(&ready_path).expect("read claim ready"))
+            .expect("parse claim ready");
+    let mut identities = Vec::new();
+    for key in ["warm", "cold"] {
+        identities.push(ProcessIdentity {
+            pid: ready[key]["pid"].as_u64().expect("pid") as u32,
+            start_time_ticks: ready[key]["start_time_ticks"].as_u64().expect("ticks"),
+        });
+    }
+    // While the driver is alive both claimed records are retained in the
+    // pool state cache and both Firecracker processes are live.
+    let state = state_snapshot(&root_dir);
+    let retained = state_processes(&state);
+    assert_eq!(retained.len(), 2, "both claimed records retained: {retained:?}");
+    for identity in &identities {
+        assert!(matches!(
+            observe_process(identity).expect("observe claimed"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+
+    // Crash the owner before either handoff completes.
+    driver.kill().expect("kill claim handoff driver");
+    let _ = driver.wait().expect("reap claim handoff driver");
+    for identity in &identities {
+        assert!(
+            matches!(
+                observe_process(identity).expect("observe orphaned claimed"),
+                ProcessObservation::Running { .. }
+            ),
+            "claimed FC must remain as an orphan until pool recovery"
+        );
+    }
+
+    let reopened = FcWarmPool::open(config.clone()).expect("reopen pool after claim crash");
+    let recovery = reopened.initial_recovery().clone();
+    assert_eq!(recovery.records_recovered, 2);
+    assert_eq!(recovery.live_orphans_killed, 2);
+    assert_eq!(reopened.pending_claims(), 0);
+    reopened.close().expect("close recovered pool");
+    drop(reopened);
+    for identity in &identities {
+        assert!(
+            !matches!(
+                observe_process(identity).expect("observe recovered"),
+                ProcessObservation::Running { .. }
+            ),
+            "pool recovery must reap orphaned claimed FC {}",
+            identity.pid
+        );
+    }
+    for key in ["warm", "cold"] {
+        let slot_dir = PathBuf::from(ready[key]["slot_dir"].as_str().expect("slot dir"));
+        let api_socket = PathBuf::from(ready[key]["api_socket"].as_str().expect("socket"));
+        assert!(!slot_dir.exists(), "slot dir leaked: {}", slot_dir.display());
+        assert!(!api_socket.exists(), "socket leaked: {}", api_socket.display());
+    }
+    let state = state_snapshot(&root_dir);
+    assert!(state_processes(&state).is_empty());
+    assert_eq!(state["cache"]["next_slot_seq"], 3);
+
+    area.write_evidence(
+        "evidence.json",
+        &json!({
+            "records_recovered": recovery.records_recovered,
+            "live_orphans_killed": recovery.live_orphans_killed,
+            "slot_ids": [ready["warm"]["slot_id"], ready["cold"]["slot_id"]],
+            "crash_before_complete_recovered": true,
+        }),
+    );
+    assert_no_leaks(&area, baseline_fds, &root_dir, "pool3");
+}
 
 #[test]
 fn helper_crash_close_driver() {

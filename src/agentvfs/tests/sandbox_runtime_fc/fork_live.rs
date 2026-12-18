@@ -3960,6 +3960,257 @@ fn child_nydusd_pins(pins_dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn real_kvm_live_family_last_child_pin_barrier_and_gc_reclaim() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("fbar");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let parent_config = build_parent_config(
+        &env,
+        &dir,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    let state_dir = dir.join("state");
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &dir, &parent_config, &state_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/base.txt",
+        "BARRIER_BASE",
+        Duration::from_secs(10),
+    );
+    let base = checkpoint_sandbox(&service, "bar-base", &parent);
+    let base_commit = base.commit.expect("base commit");
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "BARRIER_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "ROOT_RAM",
+        "BARRIER_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "bar-root", &parent);
+    let root_commit = root.commit.expect("root commit");
+    let root_manifest = root.manifest.expect("root manifest");
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+
+    let child0 = handle("sb-bar0", 1);
+    let child1 = handle("sb-bar1", 1);
+    let child0_cfg = child_config(&parent_config, dir.path(), 0, 0);
+    let child1_cfg = child_config(&parent_config, dir.path(), 1, 0);
+    for (handle, cfg) in [(&child0, &child0_cfg), (&child1, &child1_cfg)] {
+        expect_lifecycle(expect_ok(service.handle_request(request(
+            "bar-create",
+            handle,
+            OperationBody::Create {
+                config: Box::new(cfg.clone()),
+            },
+        ))));
+    }
+    let fork = fork_children(
+        &service,
+        "bar-fork",
+        &parent,
+        &root_target,
+        &[child0.clone(), child1.clone()],
+    );
+    for (index, outcome) in fork.children.iter().enumerate() {
+        assert!(
+            matches!(outcome.outcome, ChildForkOutcome::Loaded { .. }),
+            "family pin-barrier child {index} must load: {:?}",
+            outcome.outcome
+        );
+    }
+    assert!(fork.family_serve.is_some(), "family-mode fork must share a serve");
+    let family_serve_identity = process_record_identity(&state_dir, "sb-bar0", "serve");
+    assert_eq!(
+        family_serve_identity,
+        process_record_identity(&state_dir, "sb-bar1", "serve"),
+        "both family children must record the same shared serve identity"
+    );
+
+    // Stop the parent so the root store writer lock is free for GC while the
+    // family children and shared serve stay live.
+    stop_sandbox(&service, "bar-parent-stop", &parent);
+    let root_pins = runtime_pin_files(&parent_config.store.join("pins"));
+    assert_eq!(
+        root_pins.len(),
+        2,
+        "each family child must hold one root-layer lifetime pin"
+    );
+    for pin in &root_pins {
+        assert!(
+            pin_live_locked(pin),
+            "family child lifetime pin must be live-locked: {}",
+            pin.display()
+        );
+    }
+    let child0_owner_dir = child0_cfg.sandbox_dir.join("target-pins");
+    let child1_owner_dir = child1_cfg.sandbox_dir.join("target-pins");
+    for owner_dir in [&child0_owner_dir, &child1_owner_dir] {
+        assert!(
+            fs::read_dir(owner_dir)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false),
+            "child pin ownership missing at {}",
+            owner_dir.display()
+        );
+    }
+
+    // Make the forked target non-head-reachable so runtime pins are the only
+    // protection for its exact closure.
+    let root_writer = ObjectStore::new_pack(&parent_config.store);
+    root_writer.init_layout().expect("init root writer");
+    root_writer
+        .write_ref("main", &base_commit)
+        .expect("move root head back to base");
+    let refs = root_writer.list_refs().expect("list root refs");
+    for (name, target) in refs {
+        if name != "main" && target == root_commit {
+            assert!(
+                root_writer
+                    .delete_ref(&name)
+                    .expect("delete root target history ref"),
+                "history ref {name} missing during delete"
+            );
+        }
+    }
+    let root_ro =
+        ObjectStore::new_pack_read_only(&parent_config.store).expect("open root read-only");
+    assert_eq!(
+        root_ro.read_ref("main").expect("read root head"),
+        Some(base_commit)
+    );
+    assert!(
+        root_ro
+            .list_refs()
+            .expect("list refs")
+            .iter()
+            .all(|(_, target)| *target != root_commit),
+        "root target must be non-head-reachable"
+    );
+    drop(root_ro);
+    let gc_error = root_writer
+        .gc(true)
+        .expect_err("live family child pins must refuse root GC");
+    let gc_refused = gc_error.to_string();
+    assert!(
+        gc_refused.contains("gc refused") && gc_refused.contains("live child pin"),
+        "unexpected live-pin GC error: {gc_refused}"
+    );
+    drop(root_writer);
+
+    // Stop the first (non-last) child: its direct processes die, but the
+    // shared family serve still owns the closure. Every pin and ownership
+    // sidecar must remain live until the final family owner exits.
+    stop_sandbox(&service, "bar-child0-stop", &child0);
+    assert!(
+        matches!(
+            observe_process(&family_serve_identity).expect("observe family serve"),
+            ProcessObservation::Running { .. }
+        ),
+        "family serve must stay alive for the remaining child"
+    );
+    let pins_after_first_stop = runtime_pin_files(&parent_config.store.join("pins"));
+    assert_eq!(
+        pins_after_first_stop.len(),
+        root_pins.len(),
+        "non-last child stop must not drop lifetime pins while the family serve lives"
+    );
+    for pin in &pins_after_first_stop {
+        assert!(
+            pin_live_locked(pin),
+            "pin must remain live-locked after first child stop: {}",
+            pin.display()
+        );
+    }
+    for owner_dir in [&child0_owner_dir, &child1_owner_dir] {
+        assert!(
+            fs::read_dir(owner_dir)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false),
+            "ownership sidecar must remain until family serve reaped: {}",
+            owner_dir.display()
+        );
+    }
+    let gc_writer = ObjectStore::new_pack(&parent_config.store);
+    gc_writer.init_layout().expect("init second root writer");
+    let gc_error = gc_writer
+        .gc(true)
+        .expect_err("family serve keep-alive pin must still refuse GC");
+    let gc_refused_shared = gc_error.to_string();
+    assert!(
+        gc_refused_shared.contains("gc refused") && gc_refused_shared.contains("live child pin"),
+        "unexpected shared-family GC error: {gc_refused_shared}"
+    );
+    drop(gc_writer);
+
+    // Stop the last child: the family serve shutdown is confirmed, then all
+    // pins/sidecars are released and GC can reclaim the unreachable target.
+    stop_sandbox(&service, "bar-child1-stop", &child1);
+    wait_identity_not_running(family_serve_identity);
+    assert!(
+        runtime_pin_files(&parent_config.store.join("pins")).is_empty(),
+        "lifetime pins must be removed once the final family owner exits"
+    );
+    assert!(
+        !child0_owner_dir.exists(),
+        "stopped first child pin ownership must be released with the family serve"
+    );
+    assert!(
+        !child1_owner_dir.exists(),
+        "last child pin ownership must be released with the family serve"
+    );
+    let root_writer = ObjectStore::new_pack(&parent_config.store);
+    root_writer.init_layout().expect("init final root writer");
+    root_writer
+        .gc(true)
+        .expect("GC must succeed after final family owner exit");
+    drop(root_writer);
+    let root_ro =
+        ObjectStore::new_pack_read_only(&parent_config.store).expect("open final root read-only");
+    assert_eq!(
+        root_ro.read_ref("main").expect("read final root head"),
+        Some(base_commit)
+    );
+    assert!(
+        !root_ro.object_exists(&root_commit),
+        "unreachable target commit must be reclaimed without pin overprotection"
+    );
+    drop(root_ro);
+
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "fork-family-last-child-pin-barrier",
+        json!({
+            "test": "real_kvm_live_family_last_child_pin_barrier_and_gc_reclaim",
+            "base_commit": hash_to_hex(&base_commit),
+            "root_commit": hash_to_hex(&root_commit),
+            "root_manifest": hash_to_hex(&root_manifest),
+            "root_pin_files": root_pins.len(),
+            "gc_refused_while_family_live": gc_refused,
+            "gc_refused_while_one_child_live": gc_refused_shared,
+            "reclaimed_after_final_family_exit": true,
+        }),
+    );
+}
+
+#[test]
 fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
     let _guard = serial_guard();
     let Some(env) = real_env() else {
@@ -4113,6 +4364,12 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
             .unwrap_or(false),
         "pin ownership must remain recorded until cleanup"
     );
+    // Simulate SIGKILL between writing the atomic ownership temp file and
+    // renaming it to `<id>.json`: truncated JSON with the exact temp shape.
+    let crash_tmp_owner =
+        leaf_owner_dir.join("runtime-restore-999999-1.tmp.999999");
+    fs::write(&crash_tmp_owner, b"{\"format\":1,\"id\":\"runtime-restore-")
+        .expect("write kill-before-rename temp sidecar");
 
     // Live leaf guest still serves exact FS/RAM after stop-mid-first, parent
     // rollback and the refused GC.
@@ -4192,6 +4449,10 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
     let backend2 = Arc::new(FirecrackerBackend::new());
     let service2 = open_service(&state_dir, Arc::clone(&backend2));
     let leaf = handle("sb-leaf", 1);
+    assert!(
+        crash_tmp_owner.is_file(),
+        "kill-before-rename temp sidecar must be present before recover"
+    );
     let recovered = expect_recovery(expect_ok(service2.handle_request(request(
         "gc-leaf-recover",
         &leaf,
@@ -4204,6 +4465,10 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
     for identity in &leaf_identities {
         wait_identity_not_running(*identity);
     }
+    assert!(
+        !crash_tmp_owner.exists(),
+        "incomplete ownership temp file must be removed by recover"
+    );
     assert!(
         root_runtime_pins.iter().all(|pin| !pin.exists()),
         "stale root-layer lifetime pins leaked after recover"
@@ -4222,6 +4487,24 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
         !parent_config.store.join("pins").join("pins.lock").exists()
             || runtime_pin_files(&parent_config.store.join("pins")).is_empty()
     );
+    // A retry with a distinct operation id (the crash-window reproduction
+    // retried Recover twice) must also succeed cleanly once the temp is gone.
+    let recovered_retry = expect_recovery(expect_ok(service2.handle_request(request(
+        "gc-leaf-recover-retry",
+        &leaf,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(recovered_retry.head, Some(mid_commit));
+    assert!(
+        root_runtime_pins.iter().all(|pin| !pin.exists()),
+        "repeated recover must not resurrect root-layer pins"
+    );
+    assert!(
+        mid_runtime_pins.iter().all(|pin| !pin.exists()),
+        "repeated recover must not resurrect mid-layer pins"
+    );
+    assert!(!leaf_owner_dir.exists());
+    assert!(!crash_tmp_owner.exists());
 
     // Restore leaf from the layered mid checkpoint target (whose ancestor
     // closure lives in the rolled-back root store).
@@ -4328,6 +4611,8 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
             "mid_pin_files": mid_runtime_pins.len(),
             "cold_recovery_restore_exact": true,
             "reclaimed_after_stop": true,
+            "tmp_sidecar_recover_retries": 2,
+            "tmp_sidecar_kill_before_rename": true,
         }),
     );
 }

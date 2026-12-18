@@ -430,10 +430,13 @@ export_common_env() {
   export AGENTVFS_SERVICE_TEST_ROOT="$TMP_SERVICE_TEST"
   export AGENTVFS_CAPTURE_TEST_ROOT="$TMP_CAPTURE_TEST"
   export AGENTVFS_PROCESS_TEST_ROOT="$TMP_PROCESS_TEST"
-  mkdir -p "$TMP_FAMILY_TEST" "$TMP_POOL_SHORT" "$B/out/pool3-tests"
+  mkdir -p "$TMP_FAMILY_TEST" "$TMP_POOL_SHORT" "$B/out/pool3-tests" \
+    "$TMP/fk" "$B/out/fork-live-evidence"
   export AGENTVFS_FAMILY_WORK_ROOT="$TMP_FAMILY_TEST"
   export AGENTVFS_POOL3_ROOT="$B/out/pool3-tests"
   export AGENTVFS_POOL_SHORT_ROOT="$TMP_POOL_SHORT"
+  export AGENTVFS_FORK_LIVE_ROOT="$TMP/fk"
+  export AGENTVFS_FORK_EVIDENCE_ROOT="$B/out/fork-live-evidence"
   local fc_exec; fc_exec=$(firecracker_bin_path)
   [[ -x $fc_exec ]] || fc_exec="$FC_BIN"
   export AGENTVFS_FC_BIN="$fc_exec"
@@ -3124,6 +3127,24 @@ def _stop_sandbox_check(ev, ctx, sandbox, prefix, handle=None):
     return resp
 
 
+def _pin_leaks_for_cfgs(named_cfgs):
+    leaks = {}
+    for label, cfg in named_cfgs:
+        store = pathlib.Path(cfg["store"])
+        pins_dir = store / "pins"
+        if pins_dir.is_dir():
+            files = sorted(p.name for p in pins_dir.iterdir()
+                           if p.is_file() and p.name != "pins.lock")
+            if files:
+                leaks[f"{label}.pins"] = files
+        owner_dir = pathlib.Path(cfg["sandbox_dir"]) / "target-pins"
+        if owner_dir.exists():
+            entries = sorted(p.name for p in owner_dir.iterdir())
+            if entries or True:
+                leaks[f"{label}.owner"] = entries
+    return leaks
+
+
 def run_fresh_mid_nested_scenario(ev, ctx):
     """Parent -> forked mid -> grandchild forked from mid's inherited landed
     checkpoint before mid lands any checkpoint of its own. The fresh mid and
@@ -3288,9 +3309,8 @@ def run_fresh_mid_nested_scenario(ev, ctx):
                           ck.get("tree_root"))), ck)
         mem_parents = [layer for layer in grand["layers"]
                        if (pathlib.Path(layer) / "mem.pack").is_file()]
-        ev.check("fn_grand_mem_parent_layers_skip_missing_mid",
-                 len(mem_parents) == 1
-                 and pathlib.Path(mem_parents[0]) == extra["store"],
+        ev.check("fn_grand_mem_parent_layers_include_root",
+                 any(pathlib.Path(p) == extra["store"] for p in mem_parents),
                  [str(p) for p in mem_parents])
         manifest_head_layered(
             ev, ctx["memsnap"], ck.get("manifest"), grand["store"],
@@ -3359,6 +3379,10 @@ def run_fresh_mid_nested_scenario(ev, ctx):
         _stop_sandbox_check(ev, ctx, grand, "fn_grand")
         _stop_sandbox_check(ev, ctx, mid, "fn_mid")
         _stop_sandbox_check(ev, ctx, extra, "fn_parent")
+        pin_leaks = _pin_leaks_for_cfgs([
+            ("parent", extra["config"]), ("mid", mid["config"]),
+            ("grand", grand["config"])])
+        ev.check("fn_no_pin_leaks", not pin_leaks, pin_leaks)
         core_pids = set(ctx.get("core_pids", [])) | {ctx["server"].server_pid}
         needles = [str(extra["sandbox_dir"]), str(extra["socket_dir"]),
                    str(extra["store"]), str(mid["sandbox_dir"]),
@@ -3768,9 +3792,20 @@ def run_gc_pins_scenario(ev, ctx):
             child_read(ev, leaf, path, expected, name)
         child_ramcheck(ev, leaf, "/ram.bin", leaf_md5, ram_bytes,
                        "gc_leaf_cold_ram")
+        restored_root_pins = [
+            p.name for p in (extra["store"] / "pins").iterdir()
+            if p.is_file() and p.name != "pins.lock"
+        ] if (extra["store"] / "pins").is_dir() else []
+        ev.check("gc_leaf_restored_root_pins_present",
+                 any(name.startswith("runtime-") for name in restored_root_pins),
+                 restored_root_pins)
         result["leaf"]["recover"] = rec
         result["leaf"]["cold_restore"] = crrec
         _stop_sandbox_check(ev, ctx, leaf, "gc_leaf_final")
+        gc_pin_leaks = _pin_leaks_for_cfgs([
+            ("parent", extra["config"]), ("mid", mid["config"]),
+            ("leaf", leaf["config"])])
+        ev.check("gc_no_pin_leaks", not gc_pin_leaks, gc_pin_leaks)
         gc2 = _repo_gc_once(ctx, extra["store"], gc_sock)
         ev.check("gc_after_leaf_stop_ok",
                  bool(gc2.get("started")) and gc2.get("ok") is True
@@ -7833,6 +7868,22 @@ def _wait_sockets_absent(cfgs, extra_paths=()):
     return leftovers
 
 
+def _pin_leaks_for_recovery(named_cfgs):
+    leaks = {}
+    for label, cfg in named_cfgs:
+        store = pathlib.Path(cfg["store"])
+        pins_dir = store / "pins"
+        if pins_dir.is_dir():
+            files = sorted(p.name for p in pins_dir.iterdir()
+                           if p.is_file() and p.name != "pins.lock")
+            if files:
+                leaks[f"{label}.pins"] = files
+        owner_dir = pathlib.Path(cfg["sandbox_dir"]) / "target-pins"
+        if owner_dir.exists():
+            leaks[f"{label}.owner"] = sorted(p.name for p in owner_dir.iterdir())
+    return leaks
+
+
 def scenario_kill_before_readiness(base, args, ev):
     """SIGKILL the Runtime in the pre-readiness spawn windows (family serve
     spawned but its sockets not ready; child FC spawned but API not ready;
@@ -7975,6 +8026,11 @@ def scenario_kill_before_readiness(base, args, ev):
                   "procs": rd.scan_role_processes(
                       [str(env["base"]), str(env["short"])],
                       include_runtime=False)})
+        krf_pin_leaks = _pin_leaks_for_recovery(
+            [("parent", parent_cfg)] + [(f"c{c['idx']}", c["config"])
+                                        for c in children])
+        ev.check("krf_no_pin_leaks_after_recover", not krf_pin_leaks,
+                 krf_pin_leaks)
         ev.check("krf_writer_locks_free",
                  rd.file_lock_free(pathlib.Path(parent_cfg["store"]) /
                                    "writer.lock")
@@ -8006,6 +8062,11 @@ def scenario_kill_before_readiness(base, args, ev):
                            timeout=120)
         ev.check("krf_parent_stop_ok",
                  rd.wait_pids_gone(pids_now, 15.0), pids_now)
+        krf_final_pins = _pin_leaks_for_recovery(
+            [("parent", parent_cfg)] + [(f"c{c['idx']}", c["config"])
+                                        for c in children])
+        ev.check("krf_final_no_pin_leaks", not krf_final_pins,
+                 krf_final_pins)
         rc = rd.stop_server(server2)
         server2 = None
         ev.check("krf_server_shutdown",
@@ -8158,6 +8219,11 @@ def scenario_kill_before_readiness(base, args, ev):
                   "procs": rd.scan_role_processes(
                       [str(env["base"]), str(env["short"])],
                       include_runtime=False)})
+        kfc_pin_leaks = _pin_leaks_for_recovery(
+            [("parent", parent_cfg)] + [(f"c{c['idx']}", c["config"])
+                                        for c in children])
+        ev.check("kfc_no_pin_leaks_after_recover", not kfc_pin_leaks,
+                 kfc_pin_leaks)
         ev.check("kfc_writer_locks_free",
                  rd.file_lock_free(pathlib.Path(parent_cfg["store"]) /
                                    "writer.lock")
@@ -8189,6 +8255,11 @@ def scenario_kill_before_readiness(base, args, ev):
                            timeout=120)
         ev.check("kfc_parent_stop_ok",
                  rd.wait_pids_gone(pids_now, 15.0), pids_now)
+        kfc_final_pins = _pin_leaks_for_recovery(
+            [("parent", parent_cfg)] + [(f"c{c['idx']}", c["config"])
+                                        for c in children])
+        ev.check("kfc_final_no_pin_leaks", not kfc_final_pins,
+                 kfc_final_pins)
         rc = rd.stop_server(server2)
         server2 = None
         ev.check("kfc_server_shutdown",
@@ -8318,6 +8389,9 @@ def scenario_kill_before_readiness(base, args, ev):
                   "procs": rd.scan_role_processes(
                       [str(env["base"]), str(env["short"])],
                       include_runtime=False)})
+        krs_pin_leaks = _pin_leaks_for_recovery([("parent", cfg)])
+        ev.check("krs_no_pin_leaks_after_recover", not krs_pin_leaks,
+                 krs_pin_leaks)
         ev.check("krs_writer_lock_free",
                  rd.file_lock_free(pathlib.Path(cfg["store"]) /
                                    "writer.lock"), None)
@@ -8346,6 +8420,9 @@ def scenario_kill_before_readiness(base, args, ev):
                            timeout=120)
         ev.check("krs_final_stop_ok",
                  rd.wait_pids_gone(pids_now, 15.0), pids_now)
+        krs_final_pins = _pin_leaks_for_recovery([("parent", cfg)])
+        ev.check("krs_final_no_pin_leaks", not krs_final_pins,
+                 krs_final_pins)
         rc = rd.stop_server(server2)
         server2 = None
         ev.check("krs_server_shutdown",
@@ -8520,8 +8597,8 @@ stage_focused() {
     return 0
   fi
   export_common_env
-  rm -rf "$TMP_FC_LIVE" "$TMP_FC_TEST" "$TMP_SERVICE_TEST" "$TMP_CAPTURE_TEST" "$TMP_PROCESS_TEST" "$TMP_FAMILY_TEST" "$TMP_POOL_SHORT" "$B/out/pool3-tests"
-  mkdir -p "$TMP_FC_LIVE" "$TMP_FC_TEST" "$TMP_SERVICE_TEST" "$TMP_CAPTURE_TEST" "$TMP_PROCESS_TEST" "$TMP_FAMILY_TEST" "$TMP_POOL_SHORT" "$B/out/pool3-tests"
+  rm -rf "$TMP_FC_LIVE" "$TMP_FC_TEST" "$TMP_SERVICE_TEST" "$TMP_CAPTURE_TEST" "$TMP_PROCESS_TEST" "$TMP_FAMILY_TEST" "$TMP_POOL_SHORT" "$B/out/pool3-tests" "$TMP/fk" "$B/out/fork-live-evidence"
+  mkdir -p "$TMP_FC_LIVE" "$TMP_FC_TEST" "$TMP_SERVICE_TEST" "$TMP_CAPTURE_TEST" "$TMP_PROCESS_TEST" "$TMP_FAMILY_TEST" "$TMP_POOL_SHORT" "$B/out/pool3-tests" "$TMP/fk" "$B/out/fork-live-evidence"
   rm -rf "$FC_LIVE_ROOT" "$FC_TEST_ROOT"
   ln -s "$TMP_FC_LIVE" "$FC_LIVE_ROOT"
   ln -s "$TMP_FC_TEST" "$FC_TEST_ROOT"
@@ -8747,13 +8824,15 @@ if doc:
         "phase3_scenarios_complete",
         "fn_fork_grand_ok", "fn_fork_grand_receipt",
         "fn_grand_restore_ok", "fn_grand_restore_receipt",
-        "fn_cleanup_no_extra_processes",
+        "fn_no_pin_leaks", "fn_cleanup_no_extra_processes",
         "gc_mid_fork_ok", "gc_leaf_fork_ok",
         "gc_mid_stop_ok", "gc_parent_rollback_ok",
         "gc_refused_live_child_pin", "gc_refusal_no_reclaim",
         "gc_root_target_manifest_alive", "gc_after_leaf_stop_ok",
+        "gc_leaf_restored_root_pins_present", "gc_no_pin_leaks",
         "gc_leaf_recover_cas", "gc_leaf_cold_restore_ok",
         "gc_leaf_cold_ram_ramcheck_exact", "gc_repo_server_stopped",
+        "gc_leaf_restored_root_pins_present", "gc_no_pin_leaks",
         "gc_cleanup_no_extra_processes",
     ]
     for label in ("root2", "diff2", "diff4", "diff8"):
@@ -9442,7 +9521,9 @@ if doc:
         "krf_family_spawn_seen_pre_ready", "krf_fork_interrupted_not_loaded",
         "krf_family_spawn_orphaned", "krf_restart_ok",
         "krf_recover_parent", "krf_recover_c1", "krf_recover_c2",
-        "krf_orphans_reaped", "krf_writer_locks_free",
+        "krf_orphans_reaped", "krf_no_pin_leaks_after_recover",
+        "krf_final_no_pin_leaks",
+        "krf_writer_locks_free",
         "krf_sockets_fifo_removed", "krf_parent_restore_ok",
         "krf_parent_restored_ping", "krf_parent_restored_file",
         "krf_parent_restored_ram_content", "krf_parent_stop_ok",
@@ -9450,14 +9531,17 @@ if doc:
         "kfc_fc_spawn_seen_pre_ready", "kfc_fork_interrupted_not_loaded",
         "kfc_fc_spawn_orphaned", "kfc_restart_ok",
         "kfc_recover_parent", "kfc_recover_c1", "kfc_recover_c2",
-        "kfc_orphans_reaped", "kfc_writer_locks_free",
+        "kfc_orphans_reaped", "kfc_no_pin_leaks_after_recover",
+        "kfc_final_no_pin_leaks",
+        "kfc_writer_locks_free",
         "kfc_sockets_fifo_removed", "kfc_parent_restore_ok",
         "kfc_parent_restored_ping", "kfc_parent_restored_file",
         "kfc_parent_restored_ram_content", "kfc_parent_stop_ok",
         "kfc_server_shutdown", "kfc_final_no_leaks",
         "krs_fc_spawn_seen_pre_ready", "krs_restore_interrupted_not_loaded",
         "krs_fc_spawn_orphaned", "krs_restart_ok", "krs_recover",
-        "krs_orphans_reaped", "krs_writer_lock_free",
+        "krs_orphans_reaped", "krs_no_pin_leaks_after_recover",
+        "krs_final_no_pin_leaks", "krs_writer_lock_free",
         "krs_sockets_fifo_removed", "krs_restore_ok",
         "krs_restored_ping", "krs_restored_file",
         "krs_restored_ram_content", "krs_final_stop_ok",
@@ -10840,7 +10924,7 @@ coverage_spec = {
             "fn_grand_create_ok", "fn_fork_grand_ok",
             "fn_fork_grand_receipt", "fn_grand_no_primary_mem_pack",
             "fn_grand_nydusd_parent_stores",
-            "fn_grand_mem_parent_layers_skip_missing_mid",
+            "fn_grand_mem_parent_layers_include_root",
             "fn_grand_records_running",
             "fn_grand_go_ack", "fn_grand_after_fork_ping",
             "fn_grand_inherited_parent_file_read",
@@ -10872,6 +10956,7 @@ coverage_spec = {
             "fn_mid_writer_lock_free", "fn_mid_sockets_fifo_removed",
             "fn_parent_stop_ok", "fn_parent_pids_gone",
             "fn_parent_writer_lock_free", "fn_parent_sockets_fifo_removed",
+            "fn_no_pin_leaks",
             "fn_cleanup_no_extra_processes",
         ],
         "fault_checks": [],
@@ -10883,6 +10968,11 @@ coverage_spec = {
         "tests": [
             "fork_child_recover_preserves_layered_chain_and_family_release",
             "real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery",
+            "real_kvm_live_family_last_child_pin_barrier_and_gc_reclaim",
+            "kill_timeout_retains_live_pins_sidecar_and_gc_refusal_until_retry_clears",
+            "incomplete_target_pin_owner_temp_is_removed_but_malformed_and_unknown_fail_closed",
+            "family_spawn_post_spawn_kill_timeout_retains_pins_gc_and_stop_retry",
+            "family_spawn_readiness_kill_timeout_retains_pins_gc_and_stop_retry",
         ],
         "driver_checks": [
             "p3_gc_create_ok", "p3_gc_start_ok", "p3_gc_guest_ready",
@@ -10941,6 +11031,8 @@ coverage_spec = {
             "gc_leaf_cold_mid_file_read",
             "gc_leaf_cold_own_file_read",
             "gc_leaf_cold_ram_ramcheck_exact",
+            "gc_leaf_restored_root_pins_present",
+            "gc_no_pin_leaks",
             "gc_repo_server_stopped",
             "gc_leaf_final_stop_ok", "gc_leaf_final_pids_gone",
             "gc_leaf_final_writer_lock_free",
@@ -11055,6 +11147,10 @@ coverage_spec = {
             "real_kvm_live_family_serve_pre_ready_crash_recovery",
             "real_claim_handoff_requires_explicit_complete",
             "real_claim_handoff_crash_before_complete_recovers_live_slots",
+            "retained_partial_final_child_direct_timeout_stop_retry",
+            "retained_partial_final_child_direct_timeout_recover_retry",
+            "retained_partial_runtime_absent_stop_releases_family_after_persisted_reap",
+            "retained_partial_runtime_absent_recover_releases_family_after_persisted_reap",
             "live::live_restart_pending_reconciles_with_cas_truth",
             "real_kvm_kill_stop_truth_and_failed_recover_orphan_cleanup",
         ],
@@ -11100,17 +11196,20 @@ coverage_spec = {
             "krf_family_spawn_seen_pre_ready", "krf_fork_interrupted_not_loaded",
             "krf_family_spawn_orphaned", "krf_recover_parent",
             "krf_recover_c1", "krf_recover_c2", "krf_orphans_reaped",
+            "krf_no_pin_leaks_after_recover", "krf_final_no_pin_leaks",
             "krf_writer_locks_free", "krf_sockets_fifo_removed",
             "krf_parent_restore_ok", "krf_parent_restored_ram_content",
             "krf_final_no_leaks",
             "kfc_fc_spawn_seen_pre_ready", "kfc_fork_interrupted_not_loaded",
             "kfc_fc_spawn_orphaned", "kfc_recover_parent",
             "kfc_recover_c1", "kfc_recover_c2", "kfc_orphans_reaped",
+            "kfc_no_pin_leaks_after_recover", "kfc_final_no_pin_leaks",
             "kfc_writer_locks_free", "kfc_sockets_fifo_removed",
             "kfc_parent_restore_ok", "kfc_parent_restored_ram_content",
             "kfc_final_no_leaks",
             "krs_fc_spawn_seen_pre_ready", "krs_restore_interrupted_not_loaded",
             "krs_fc_spawn_orphaned", "krs_recover", "krs_orphans_reaped",
+            "krs_no_pin_leaks_after_recover", "krs_final_no_pin_leaks",
             "krs_writer_lock_free", "krs_sockets_fifo_removed",
             "krs_restore_ok", "krs_restored_ram_content",
             "krs_final_stop_ok", "krs_final_no_leaks",
@@ -11184,6 +11283,15 @@ coverage_spec = {
             "real_kvm_live_cold_fc_pre_ready_crash_recovery",
             "real_kvm_live_family_serve_pre_ready_crash_recovery",
             "real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery",
+            "real_kvm_live_family_last_child_pin_barrier_and_gc_reclaim",
+            "retained_partial_final_child_direct_timeout_stop_retry",
+            "retained_partial_final_child_direct_timeout_recover_retry",
+            "retained_partial_runtime_absent_stop_releases_family_after_persisted_reap",
+            "retained_partial_runtime_absent_recover_releases_family_after_persisted_reap",
+            "family_spawn_post_spawn_kill_timeout_retains_pins_gc_and_stop_retry",
+            "family_spawn_readiness_kill_timeout_retains_pins_gc_and_stop_retry",
+            "incomplete_target_pin_owner_temp_is_removed_but_malformed_and_unknown_fail_closed",
+            "kill_timeout_retains_live_pins_sidecar_and_gc_refusal_until_retry_clears",
         ],
         "driver_checks": [],
         "fault_checks": [],

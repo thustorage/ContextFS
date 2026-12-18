@@ -172,9 +172,9 @@ ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "ab-agentvfs-fc": AbFcAdapter,
             "ab-agentenv-fc": AbAgentenvAdapter}
 
-# Explicit opt-in hook (gate51): select the Phase 2 Runtime-backed
-# live_deferred adapter for agentvfs-fc. Default harness behavior and every
-# other arm stay unchanged unless this env var is set to "1".
+# Explicit opt-in hook (gate51/gate52): select the Runtime-backed
+# live_deferred adapter for agentvfs-fc (linear/reset/fanout). Default harness
+# behavior and every other arm stay unchanged unless this env var is set to "1".
 if os.environ.get("AGENTSTATE_RUNTIME_ADAPTER") == "1":
     from adapters_runtime import RuntimeFcAdapter
     ADAPTERS["agentvfs-fc"] = RuntimeFcAdapter

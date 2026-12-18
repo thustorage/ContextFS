@@ -26,8 +26,8 @@ use agentvfs::sandbox_runtime::sandbox_runtime_service::{
 };
 use agentvfs::sandbox_runtime::{
     CaptureMode, CheckpointRef, ChildForkOutcome, ForkReceipt, ForkServeMode, OperationBody,
-    Receipt, RestoreReceipt, ResumeMode, RollbackReceipt, RuntimeConfigV1, RuntimeError,
-    SandboxHandle, SandboxState,
+    PendingState, Receipt, RestoreReceipt, ResumeMode, RollbackReceipt, RuntimeConfigV1,
+    RuntimeError, SandboxHandle, SandboxState,
 };
 use agentvfs::sandbox_runtime_process::{
     observe_process, process_identity, ProcessIdentity, ProcessObservation, ProcessRecord,
@@ -35,9 +35,9 @@ use agentvfs::sandbox_runtime_process::{
 use serde_json::{json, Value};
 
 use crate::common::{
-    expect_error, expect_lifecycle, expect_ok, expect_recovery, expect_status, guest_ping,
-    guest_ram_get, guest_ram_set, guest_read, guest_send, guest_write, handle, kill_pid,
-    parse_config, request, serial_guard, wait_until, LogScanner,
+    expect_checkpoint, expect_error, expect_lifecycle, expect_ok, expect_recovery, expect_status,
+    guest_ping, guest_ram_get, guest_ram_set, guest_read, guest_send, guest_write, handle,
+    kill_pid, parse_config, request, serial_guard, wait_until, LogScanner,
 };
 
 const DEFAULT_EVIDENCE_ROOT: &str = "/mnt/disk/pando-sandbox-runtime-phase3/fork3/real-evidence";
@@ -580,15 +580,28 @@ fn warm_slots(config: &RuntimeConfigV1, handle: &SandboxHandle) -> Vec<(u32, u64
         .collect()
 }
 
+/// True once the whole thread group has exited: a zombie leader with worker
+/// threads still draining is not enough (pidfd waitid still reports running).
+fn process_thread_group_exited(identity: &ProcessIdentity) -> bool {
+    match observe_process(identity) {
+        Ok(ProcessObservation::Zombie { .. }) => {
+            match fs::read_dir(format!("/proc/{}/task", identity.pid)) {
+                Ok(entries) => entries.flatten().count() <= 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        }
+        Ok(ProcessObservation::Gone | ProcessObservation::PidReused { .. }) => true,
+        _ => false,
+    }
+}
+
 fn kill_and_wait_gone(pid: u32) {
     kill_pid(pid, libc::SIGKILL);
     assert!(
         wait_until(Duration::from_secs(5), || {
             match process_identity(pid) {
-                Ok(identity) => !matches!(
-                    observe_process(&identity).unwrap_or(ProcessObservation::Gone),
-                    ProcessObservation::Running { .. }
-                ),
+                Ok(identity) => process_thread_group_exited(&identity),
                 Err(_) => true,
             }
         }),
@@ -598,10 +611,9 @@ fn kill_and_wait_gone(pid: u32) {
 
 fn wait_killed(identity: ProcessIdentity) {
     assert!(
-        wait_until(Duration::from_secs(5), || matches!(
-            observe_process(&identity),
-            Ok(observation) if !matches!(observation, ProcessObservation::Running { .. })
-        )),
+        wait_until(Duration::from_secs(5), || {
+            process_thread_group_exited(&identity)
+        }),
         "pid {} still running after SIGKILL",
         identity.pid
     );
@@ -2453,6 +2465,635 @@ fn real_kvm_live_fork_child_nested_layers() {
                 parent_config.store.to_string_lossy(),
             ],
             "leaf_timings_us": fork2.timings_us,
+        }),
+    );
+}
+
+const FC_API_PROXY_SCRIPT: &str = r#"#!/usr/bin/env python3
+import os
+import socket
+import sys
+import time
+
+FAULT = __FAULT__
+LOG = __LOG__
+
+
+def log(msg):
+    with open(LOG, "a", encoding="utf-8") as handle:
+        handle.write(f"{time.time_ns()} {msg}\n")
+
+
+def read_request(conn):
+    conn.settimeout(10)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        data += chunk
+    head, rest = data.split(b"\r\n\r\n", 1)
+    clen = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            clen = int(value.strip())
+    while len(rest) < clen:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return head + b"\r\n\r\n" + rest
+
+
+def read_response(sock):
+    sock.settimeout(5)
+    data = b""
+    while True:
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        data += chunk
+        idx = data.find(b"\r\n\r\n")
+        if idx >= 0:
+            head = data[:idx].split(b"\r\n")
+            parts = head[0].split()
+            status = int(parts[1]) if len(parts) > 1 else 0
+            clen = None
+            for line in head[1:]:
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"content-length":
+                    try:
+                        clen = int(value.strip())
+                    except ValueError:
+                        clen = None
+            if 100 <= status < 200 or status in (204, 304):
+                return data
+            if clen is not None and len(data) >= idx + 4 + clen:
+                return data[: idx + 4 + clen]
+    return data
+
+
+def take_fault(method, path, body):
+    if not (method == b"PATCH" and path == b"/vm" and b"Resumed" in body):
+        return None
+    try:
+        with open(FAULT, "r", encoding="utf-8") as handle:
+            parts = handle.read().strip().split()
+    except OSError:
+        return None
+    if len(parts) < 2 or parts[0] != "fail_resume":
+        return None
+    try:
+        count = int(parts[1])
+    except ValueError:
+        return None
+    if count <= 0:
+        return None
+    if count == 1:
+        try:
+            os.unlink(FAULT)
+        except OSError:
+            pass
+    else:
+        with open(FAULT, "w", encoding="utf-8") as handle:
+            handle.write(f"fail_resume {count - 1}\n")
+    return "fail_resume"
+
+
+def handle(client, real_sock):
+    req = read_request(client)
+    if req is None:
+        return
+    header_end = req.find(b"\r\n\r\n")
+    if header_end < 0:
+        return
+    request_line = req[: req.find(b"\r\n")].split()
+    if len(request_line) < 2:
+        return
+    method, path = request_line[0], request_line[1]
+    body = req[header_end + 4 :]
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    upstream.connect(real_sock)
+    upstream.settimeout(10)
+    mode = take_fault(method, path, body)
+    if mode == "fail_resume":
+        log("PATCH Resumed fail")
+        upstream.close()
+        client.sendall(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        return
+    upstream.sendall(req)
+    response = read_response(upstream)
+    upstream.close()
+    client.sendall(response)
+
+
+def main():
+    api, real_sock = sys.argv[1], sys.argv[2]
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        if os.path.exists(real_sock):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(real_sock)
+                probe.close()
+                break
+            except OSError:
+                probe.close()
+        time.sleep(0.01)
+    else:
+        log("PROXY ERROR real firecracker socket not ready")
+        sys.exit(3)
+    try:
+        os.unlink(api)
+    except OSError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(api)
+    server.listen(16)
+    log("PROXY READY")
+    while True:
+        conn, _ = server.accept()
+        try:
+            handle(conn, real_sock)
+        except Exception as exc:  # noqa: BLE001
+            log(f"ERROR {exc}")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+const FC_API_WRAPPER_SCRIPT: &str = r#"#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+REAL = __REAL__
+PROXY = __PROXY__
+
+
+def main():
+    args = sys.argv[1:]
+    api = None
+    for index, arg in enumerate(args):
+        if arg == "--api-sock" and index + 1 < len(args):
+            api = args[index + 1]
+    if not api:
+        os.execv(REAL, [REAL] + args)
+    real_sock = api + ".real"
+    try:
+        os.unlink(real_sock)
+    except OSError:
+        pass
+    forwarded = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            forwarded.extend(["--api-sock", real_sock])
+            continue
+        if arg == "--api-sock":
+            skip = True
+            continue
+        forwarded.append(arg)
+    subprocess.Popen(
+        [sys.executable, PROXY, api, real_sock],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.execv(REAL, [REAL] + forwarded)
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+fn write_fc_api_proxy(dir: &Path, real_fc: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let proxy_script = dir.join("fc-api-proxy.py");
+    let wrapper = dir.join("fc-api-wrapper.py");
+    let fault = dir.join("fc-api-fault");
+    let log = dir.join("fc-api-proxy.log");
+    let quote = |path: &Path| {
+        serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote proxy path")
+    };
+    let proxy_content = FC_API_PROXY_SCRIPT
+        .replace("__FAULT__", &quote(&fault))
+        .replace("__LOG__", &quote(&log));
+    fs::write(&proxy_script, proxy_content).expect("write fc api proxy");
+    fs::set_permissions(&proxy_script, fs::Permissions::from_mode(0o755))
+        .expect("chmod fc api proxy");
+    let wrapper_content = FC_API_WRAPPER_SCRIPT
+        .replace("__REAL__", &quote(real_fc))
+        .replace("__PROXY__", &quote(&proxy_script));
+    fs::write(&wrapper, wrapper_content).expect("write fc api wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod fc api wrapper");
+    (wrapper, fault, log)
+}
+
+fn set_fc_resume_fault(fault: &Path, mode: &str, count: u32) {
+    fs::write(fault, format!("{mode} {count}\n")).expect("write fc resume fault");
+}
+
+fn record_extra_string(
+    state_dir: &Path,
+    sandbox_id: &str,
+    role: &str,
+    key: &str,
+) -> Option<String> {
+    process_record_for(state_dir, sandbox_id, role)
+        .extra
+        .and_then(|extra| extra.get(key).and_then(Value::as_str).map(str::to_string))
+}
+
+#[test]
+fn real_kvm_live_fork_pooled_active_fc_api_socket_checkpoint_pending_land() {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("fa");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let (fc_wrapper, fault, _proxy_log) = write_fc_api_proxy(dir.path(), &env.firecracker);
+    let mut parent_config = build_parent_config(
+        &env,
+        &dir,
+        &initrd,
+        &bootstrap,
+        1,
+        ForkServeMode::Family,
+        3_000,
+    );
+    parent_config.firecracker.as_mut().unwrap().binary = fc_wrapper;
+    parent_config.validate().expect("parent config validates");
+    let parent_default_fc = parent_config
+        .derived_sockets()
+        .expect("parent sockets")
+        .firecracker_api;
+    let state_dir = dir.join("state");
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &dir, &parent_config, &state_dir);
+    assert!(
+        parent_default_fc.exists(),
+        "cold parent FC socket missing after Start"
+    );
+    let warm = warm_slots(&parent_config, &parent);
+    assert_eq!(warm.len(), 1, "parent create warms one slot: {warm:?}");
+    let (warm_pid, warm_ticks, warm_socket) = warm[0].clone();
+
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "POOL_API_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "ROOT_RAM",
+        "POOL_API_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "p-root", &parent);
+    let root_commit = root.commit.unwrap();
+    let root_manifest = root.manifest.unwrap();
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+
+    // Pooled restore: the parent claims the warm slot; all later FC API
+    // traffic (checkpoint/pending land resume fences) must use the claimed
+    // slot socket while the default cold fc.sock is absent.
+    let restore = expect_restore(expect_ok(service.handle_request(request(
+        "p-restore-pooled",
+        &parent,
+        OperationBody::Restore {
+            target: root_target.clone(),
+        },
+    ))));
+    restore.validate().unwrap();
+    let parent_fc = process_record_for(&state_dir, "sb-parent", "firecracker");
+    assert_eq!(parent_fc.identity.unwrap().pid, warm_pid);
+    assert!(record_extra_bool(&state_dir, "sb-parent", "pooled"));
+    assert_eq!(
+        record_extra_string(&state_dir, "sb-parent", "firecracker", "fc_api_socket").as_deref(),
+        Some(warm_socket.to_string_lossy().as_ref())
+    );
+    assert_socket_absent(&parent_default_fc);
+    let (p_fifo, p_log, _) = fc_guest_paths(&state_dir, "sb-parent");
+    wait_until(Duration::from_secs(3), || Path::new(&p_fifo).exists());
+    let mut p_scanner = LogScanner::from_end(&p_log);
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &p_fifo,
+            &mut p_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "POOL_API_ROOT"
+    );
+    assert_eq!(
+        guest_ram_get(&p_fifo, &mut p_scanner, "ROOT_RAM", Duration::from_secs(10)),
+        "POOL_API_RAM"
+    );
+
+    // Normal live checkpoint after pooled restore (resume fence on slot sock).
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/after-pooled-restore.txt",
+        "POOLED_RESTORE",
+        Duration::from_secs(10),
+    );
+    let pooled_diff = checkpoint_sandbox(&service, "p-pooled-diff", &parent);
+    assert_eq!(pooled_diff.manifest_depth, Some(1));
+    assert_socket_absent(&parent_default_fc);
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &p_fifo,
+            &mut p_scanner,
+            "/after-pooled-restore.txt",
+            Duration::from_secs(10)
+        ),
+        "POOLED_RESTORE"
+    );
+
+    // Pending checkpoint (resume fault) + same-id Land retry after pooled
+    // restore: the fault must be consumed on the claimed slot socket.
+    set_fc_resume_fault(&fault, "fail_resume", 1);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/pooled-pending.txt",
+        "POOLED_PENDING",
+        Duration::from_secs(10),
+    );
+    let pending_error = expect_error(service.handle_request(request(
+        "p-pooled-pending",
+        &parent,
+        OperationBody::Checkpoint,
+    )));
+    match &pending_error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-resume"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest firecracker-resume, got {other:?}"),
+    }
+    assert!(
+        !fault.exists(),
+        "resume fault was not consumed by the claimed slot socket proxy"
+    );
+    assert_socket_absent(&parent_default_fc);
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "p-pooled-pending-status",
+        &parent,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::CapturedPending);
+    let pending = status.pending.expect("pooled pending retained");
+    assert_eq!(pending.state, PendingState::Captured);
+    let pooled_artifact = pending.captured.expect("pooled pending artifact");
+    assert_socket_absent(&parent_default_fc);
+    let pooled_land = expect_checkpoint(expect_ok(service.handle_request(request(
+        "p-pooled-pending",
+        &parent,
+        OperationBody::Land {
+            artifact: pooled_artifact,
+        },
+    ))));
+    pooled_land.validate(CaptureMode::LiveDeferred).unwrap();
+    let pooled_commit = pooled_land.commit.expect("pooled land commit");
+    assert_socket_absent(&parent_default_fc);
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "p-pooled-landed-status",
+        &parent,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.pending.is_none());
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &p_fifo,
+            &mut p_scanner,
+            "/pooled-pending.txt",
+            Duration::from_secs(10)
+        ),
+        "POOLED_PENDING"
+    );
+
+    // Pooled fork: child claims its own warm slot; the child's default cold
+    // fc.sock never exists and checkpoint/pending-land must use the slot sock.
+    let child = handle("sb-poolchild", 1);
+    let child_cfg = child_config(&parent_config, dir.path(), 0, 1);
+    let child_default_fc = child_cfg
+        .derived_sockets()
+        .expect("child sockets")
+        .firecracker_api;
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "c-pooled-create",
+        &child,
+        OperationBody::Create {
+            config: Box::new(child_cfg.clone()),
+        },
+    ))));
+    let child_warm = warm_slots(&child_cfg, &child);
+    assert_eq!(child_warm.len(), 1, "child create warms one slot");
+    let (child_warm_pid, child_warm_ticks, child_warm_socket) = child_warm[0].clone();
+    assert_socket_absent(&child_default_fc);
+    let fork = fork_children(
+        &service,
+        "p-pooled-fork",
+        &parent,
+        &root_target,
+        &[child.clone()],
+    );
+    assert!(matches!(
+        fork.children[0].outcome,
+        ChildForkOutcome::Loaded { .. }
+    ));
+    let child_fc = process_record_for(&state_dir, "sb-poolchild", "firecracker");
+    assert_eq!(child_fc.identity.unwrap().pid, child_warm_pid);
+    assert!(record_extra_bool(&state_dir, "sb-poolchild", "pooled"));
+    assert_eq!(
+        record_extra_string(&state_dir, "sb-poolchild", "firecracker", "fc_api_socket").as_deref(),
+        Some(child_warm_socket.to_string_lossy().as_ref())
+    );
+    assert_socket_absent(&child_default_fc);
+    let child_warm_after = warm_slots(&child_cfg, &child);
+    assert_eq!(child_warm_after.len(), 1);
+    assert_ne!(child_warm_after[0].0, child_warm_pid);
+    let (c_fifo, c_log, _) = fc_guest_paths(&state_dir, "sb-poolchild");
+    let mut c_scanner = send_child_go(&c_fifo, &c_log, &quiesce, 1);
+    guest_ping(&c_fifo, &mut c_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &c_fifo,
+            &mut c_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "POOL_API_ROOT"
+    );
+
+    guest_write(
+        &c_fifo,
+        &mut c_scanner,
+        "/child-pooled.txt",
+        "CHILD_POOLED",
+        Duration::from_secs(10),
+    );
+    let child_ckpt = checkpoint_sandbox(&service, "c-pooled-ckpt", &child);
+    assert_eq!(child_ckpt.manifest_depth, Some(1));
+    assert_socket_absent(&child_default_fc);
+    guest_ping(&c_fifo, &mut c_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &c_fifo,
+            &mut c_scanner,
+            "/child-pooled.txt",
+            Duration::from_secs(10)
+        ),
+        "CHILD_POOLED"
+    );
+
+    set_fc_resume_fault(&fault, "fail_resume", 1);
+    guest_write(
+        &c_fifo,
+        &mut c_scanner,
+        "/child-pending.txt",
+        "CHILD_PENDING",
+        Duration::from_secs(10),
+    );
+    let child_pending_error = expect_error(service.handle_request(request(
+        "c-pooled-pending",
+        &child,
+        OperationBody::Checkpoint,
+    )));
+    match &child_pending_error {
+        RuntimeError::InvalidRequest { reason } => {
+            assert!(reason.contains("firecracker-resume"), "{reason}");
+        }
+        other => panic!("expected InvalidRequest firecracker-resume, got {other:?}"),
+    }
+    assert!(
+        !fault.exists(),
+        "child resume fault was not consumed by the claimed slot socket proxy"
+    );
+    assert_socket_absent(&child_default_fc);
+    let child_status = expect_status(expect_ok(service.handle_request(request(
+        "c-pooled-pending-status",
+        &child,
+        OperationBody::Status,
+    ))));
+    assert_eq!(child_status.state, SandboxState::CapturedPending);
+    let child_pending = child_status.pending.expect("child pending retained");
+    assert_eq!(child_pending.state, PendingState::Captured);
+    let child_artifact = child_pending.captured.expect("child pending artifact");
+    assert_socket_absent(&child_default_fc);
+    let child_land = expect_checkpoint(expect_ok(service.handle_request(request(
+        "c-pooled-pending",
+        &child,
+        OperationBody::Land {
+            artifact: child_artifact,
+        },
+    ))));
+    child_land.validate(CaptureMode::LiveDeferred).unwrap();
+    let child_commit = child_land.commit.expect("child land commit");
+    assert_socket_absent(&child_default_fc);
+    let child_status = expect_status(expect_ok(service.handle_request(request(
+        "c-pooled-landed-status",
+        &child,
+        OperationBody::Status,
+    ))));
+    assert_eq!(child_status.state, SandboxState::Running);
+    assert!(child_status.pending.is_none());
+    guest_ping(&c_fifo, &mut c_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &c_fifo,
+            &mut c_scanner,
+            "/child-pending.txt",
+            Duration::from_secs(10)
+        ),
+        "CHILD_PENDING"
+    );
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+
+    let parent_pool_root = pool_state_path(&parent_config, &parent)
+        .parent()
+        .expect("parent pool root")
+        .to_path_buf();
+    let child_pool_root = pool_state_path(&child_cfg, &child)
+        .parent()
+        .expect("child pool root")
+        .to_path_buf();
+    let parent_warm_after = warm_slots(&parent_config, &parent);
+    let child_warm_identities: Vec<ProcessIdentity> = child_warm_after
+        .iter()
+        .map(|(pid, ticks, _)| ProcessIdentity {
+            pid: *pid,
+            start_time_ticks: *ticks,
+        })
+        .collect();
+    let parent_warm_identities: Vec<ProcessIdentity> = parent_warm_after
+        .iter()
+        .map(|(pid, ticks, _)| ProcessIdentity {
+            pid: *pid,
+            start_time_ticks: *ticks,
+        })
+        .collect();
+    stop_sandbox(&service, "c-pooled-stop", &child);
+    stop_sandbox(&service, "p-pooled-stop", &parent);
+    assert_socket_absent(&parent_default_fc);
+    assert_socket_absent(&child_default_fc);
+    assert!(!parent_pool_root.exists());
+    assert!(!child_pool_root.exists());
+    assert!(!parent_config.socket_dir.join("pool").exists());
+    assert!(!child_cfg.socket_dir.join("pool").exists());
+    for identity in [
+        ProcessIdentity {
+            pid: warm_pid,
+            start_time_ticks: warm_ticks,
+        },
+        ProcessIdentity {
+            pid: child_warm_pid,
+            start_time_ticks: child_warm_ticks,
+        },
+    ]
+    .into_iter()
+    .chain(parent_warm_identities)
+    .chain(child_warm_identities)
+    {
+        wait_identity_not_running(identity);
+    }
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "fork-pooled-active-socket",
+        json!({
+            "test": "real_kvm_live_fork_pooled_active_fc_api_socket_checkpoint_pending_land",
+            "root_commit": hash_to_hex(&root_commit),
+            "pooled_restore_commit": hash_to_hex(&pooled_commit),
+            "pooled_restore_manifest": hash_to_hex(&pooled_land.manifest.expect("pooled manifest")),
+            "child_pooled_commit": hash_to_hex(&child_commit),
+            "parent_warm_pid": warm_pid,
+            "child_warm_pid": child_warm_pid,
+            "child_pooled_fc_api_socket": child_warm_socket.to_string_lossy(),
         }),
     );
 }

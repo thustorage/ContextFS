@@ -2445,6 +2445,11 @@ struct SandboxRuntime {
     claimed_parked_seqs: BTreeSet<u64>,
     fifo_path: PathBuf,
     vhost_socket: PathBuf,
+    /// Effective Firecracker API Unix socket for this runtime: the default
+    /// `paths.firecracker_api_socket` for a cold-spawned FC, or the claimed
+    /// warm-pool slot's API socket after a pool claim. Every FC API call
+    /// (load, pause/resume fences, dirty/prefault, checkpoint, records) must
+    /// use this path rather than `paths.firecracker_api_socket`.
     fc_api_socket: PathBuf,
     guest_log: PathBuf,
     fc_log: PathBuf,
@@ -3768,7 +3773,6 @@ fn release_guest_after_resume(
 fn checked_resume_with_record(
     runtime: &mut SandboxRuntime,
     config: &RuntimeConfigV1,
-    paths: &SandboxPaths,
     record: &mut PendingCheckpointRecord,
     observer: &mut dyn LiveTransactionObserver,
     progress: &mut LiveTxProgress,
@@ -3776,7 +3780,7 @@ fn checked_resume_with_record(
 ) -> Result<(), RuntimeError> {
     let resume_timeout = config.timeouts.quiesce_ms.clamp(100, 5_000);
     fc_call_empty(
-        &paths.firecracker_api_socket,
+        &runtime.fc_api_socket,
         "PATCH",
         "/vm",
         Some(&json!({"state": "Resumed"})),
@@ -3897,7 +3901,6 @@ fn fence_land_release(
     if let Err(error) = checked_resume_with_record(
         runtime,
         config,
-        paths,
         record,
         observer,
         progress,
@@ -3927,7 +3930,7 @@ fn apply_resume_fence(
 ) -> bool {
     let resume_timeout = config.timeouts.quiesce_ms.clamp(100, 5_000);
     let resumed = fc_call_empty(
-        &paths.firecracker_api_socket,
+        &runtime.fc_api_socket,
         "PATCH",
         "/vm",
         Some(&json!({"state": "Resumed"})),
@@ -3961,7 +3964,7 @@ fn abort_live_generation(
     media: &SandboxMediaPaths,
 ) {
     let _ = kill_live_runtime_processes(runtime, config, config.kill_escalation.kill_grace_ms);
-    let _ = cleanup_sandbox_files(paths, media);
+    let _ = cleanup_runtime_effective_files(runtime, config, paths, media);
     let _ = wait_writer_lock_free(
         &config.store,
         Duration::from_millis(config.kill_escalation.kill_grace_ms.max(100)),
@@ -4276,7 +4279,6 @@ fn run_live_checkpoint(
                         if checked_resume_with_record(
                             runtime,
                             config,
-                            paths,
                             &mut updated,
                             observer,
                             &mut progress,
@@ -4443,7 +4445,6 @@ fn run_live_checkpoint(
         checked_resume_with_record(
             runtime,
             config,
-            paths,
             &mut record,
             observer,
             &mut progress,
@@ -7148,7 +7149,6 @@ fn require_dir(path: &Path, label: &str) -> Result<(), RuntimeError> {
 fn cleanup_failed_start(
     runtime: &mut SandboxRuntime,
     config: &RuntimeConfigV1,
-    paths: &SandboxPaths,
     media: &SandboxMediaPaths,
 ) {
     if let Some(handle) = runtime.firecracker.take() {
@@ -7159,7 +7159,7 @@ fn cleanup_failed_start(
     runtime.fifo.take();
     runtime.started = false;
     let _ = remove_fifo_file(&media.fifo);
-    let _ = remove_socket_file(&paths.firecracker_api_socket);
+    let _ = remove_socket_file(&runtime.fc_api_socket);
 }
 
 fn cleanup_failed_create(
@@ -7174,7 +7174,7 @@ fn cleanup_failed_create(
     }
     let _ = remove_socket_file(&paths.vhost_socket);
     let _ = remove_socket_file(&paths.nydusd_api_socket);
-    let _ = remove_socket_file(&paths.firecracker_api_socket);
+    let _ = remove_socket_file(&runtime.fc_api_socket);
 }
 
 impl SandboxBackend for FirecrackerBackend {
@@ -7331,16 +7331,20 @@ impl SandboxBackend for FirecrackerBackend {
         ensure_fifo(&media.fifo)?;
         let fifo = open_fifo_nonblocking(&media.fifo)?;
         runtime.fifo = Some(fifo);
+        let effective_paths = runtime.effective_paths(paths);
         let spec = match runtime.fifo.as_ref() {
-            Some(fifo) => {
-                firecracker_process_spec(config, paths, fifo, call.handle.sandbox_id.as_str())?
-            }
+            Some(fifo) => firecracker_process_spec(
+                config,
+                &effective_paths,
+                fifo,
+                call.handle.sandbox_id.as_str(),
+            )?,
             None => unreachable!("fifo just installed"),
         };
         let fc_handle = match runtime.supervisor.spawn(&spec) {
             Ok(handle) => handle,
             Err(error) => {
-                cleanup_failed_start(&mut runtime, config, paths, &media);
+                cleanup_failed_start(&mut runtime, config, &media);
                 return Err(RuntimeError::from(error));
             }
         };
@@ -7350,20 +7354,20 @@ impl SandboxBackend for FirecrackerBackend {
             paths,
             "firecracker",
             fc_handle,
-            paths.firecracker_api_socket.clone(),
+            runtime.fc_api_socket.clone(),
         ) {
-            cleanup_failed_start(&mut runtime, config, paths, &media);
+            cleanup_failed_start(&mut runtime, config, &media);
             return Err(error);
         }
         let ready_timeout = config.timeouts.ready_ms;
-        let api_socket = paths.firecracker_api_socket.clone();
+        let api_socket = runtime.fc_api_socket.clone();
         let socket_policy =
             ReadyPolicy::new(ready_timeout, "firecracker-api-socket").with_poll_interval_ms(20);
         let socket_ready = runtime
             .supervisor
             .wait_ready_with(fc_handle, &socket_policy, |_| is_socket_file(&api_socket));
         if let Err(error) = socket_ready {
-            cleanup_failed_start(&mut runtime, config, paths, &media);
+            cleanup_failed_start(&mut runtime, config, &media);
             return Err(RuntimeError::from(error));
         }
         let mut machine = json!({
@@ -7391,9 +7395,10 @@ impl SandboxBackend for FirecrackerBackend {
         if let Some(dax_window_mib) = config.agentvfs.dax_window_mib {
             fs_body["dax_window_size_mib"] = json!(dax_window_mib);
         }
+        let fc_api_socket = runtime.fc_api_socket.clone();
         let configure = (|| -> Result<(), RuntimeError> {
             fc_call(
-                &paths.firecracker_api_socket,
+                &fc_api_socket,
                 "PUT",
                 "/machine-config",
                 Some(&machine),
@@ -7401,7 +7406,7 @@ impl SandboxBackend for FirecrackerBackend {
                 "firecracker-config",
             )?;
             fc_call(
-                &paths.firecracker_api_socket,
+                &fc_api_socket,
                 "PUT",
                 "/boot-source",
                 Some(&boot),
@@ -7409,7 +7414,7 @@ impl SandboxBackend for FirecrackerBackend {
                 "firecracker-config",
             )?;
             fc_call(
-                &paths.firecracker_api_socket,
+                &fc_api_socket,
                 "PUT",
                 "/fs/agentvfs",
                 Some(&fs_body),
@@ -7417,7 +7422,7 @@ impl SandboxBackend for FirecrackerBackend {
                 "firecracker-config",
             )?;
             fc_call(
-                &paths.firecracker_api_socket,
+                &fc_api_socket,
                 "PUT",
                 "/actions",
                 Some(&json!({"action_type": "InstanceStart"})),
@@ -7427,7 +7432,7 @@ impl SandboxBackend for FirecrackerBackend {
             Ok(())
         })();
         if let Err(error) = configure {
-            cleanup_failed_start(&mut runtime, config, paths, &media);
+            cleanup_failed_start(&mut runtime, config, &media);
             return Err(error);
         }
         let guest_log = media.guest_log.clone();
@@ -7439,11 +7444,11 @@ impl SandboxBackend for FirecrackerBackend {
                 file_contains_bytes(&guest_log, GUEST_READY_MARKER.as_bytes())
             });
         if let Err(error) = guest_ready {
-            cleanup_failed_start(&mut runtime, config, paths, &media);
+            cleanup_failed_start(&mut runtime, config, &media);
             return Err(RuntimeError::from(error));
         }
         if let Err(error) = runtime.ensure_alive(nydusd_handle) {
-            cleanup_failed_start(&mut runtime, config, paths, &media);
+            cleanup_failed_start(&mut runtime, config, &media);
             return Err(error);
         }
         runtime.guest_reader = GuestLogReader::new(media.guest_log.clone());
@@ -7457,7 +7462,7 @@ impl SandboxBackend for FirecrackerBackend {
         runtime.memory_base = None;
         let (processes_running, processes) = runtime.process_records(paths)?;
         if !processes_running {
-            cleanup_failed_start(&mut runtime, config, paths, &media);
+            cleanup_failed_start(&mut runtime, config, &media);
             return Err(RuntimeError::ChildExited {
                 child: u64::from(fc_handle.identity.pid),
                 status: 0,
@@ -7534,7 +7539,7 @@ impl SandboxBackend for FirecrackerBackend {
         let total_started = Instant::now();
         let pause_started = Instant::now();
         fc_call(
-            &paths.firecracker_api_socket,
+            &runtime.fc_api_socket,
             "PATCH",
             "/vm",
             Some(&json!({"state": "Paused"})),
@@ -7567,7 +7572,7 @@ impl SandboxBackend for FirecrackerBackend {
         let prepare_fs_us = elapsed_us(fs_started);
         let resume_started = Instant::now();
         let resume_result = fc_call(
-            &paths.firecracker_api_socket,
+            &runtime.fc_api_socket,
             "PATCH",
             "/vm",
             Some(&json!({"state": "Resumed"})),

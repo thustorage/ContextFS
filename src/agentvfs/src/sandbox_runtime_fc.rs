@@ -2780,6 +2780,10 @@ impl FamilyRuntime {
         lock_unpoisoned(&self.state).held_pins.extend(pins);
     }
 
+    fn has_ref(&self, key: &RuntimeKey) -> bool {
+        lock_unpoisoned(&self.state).refs.contains_key(key)
+    }
+
     fn held_owner_paths(&self) -> Vec<PathBuf> {
         lock_unpoisoned(&self.state)
             .held_pins
@@ -5710,6 +5714,37 @@ impl FirecrackerBackend {
         }
     }
 
+    /// Release a runtime key's shared family reference only after its direct
+    /// processes are confirmed reaped (runtime-absent recovery paths). A
+    /// final-child release retries family serve shutdown; on failure the
+    /// family keeps its held pins and the error is returned for retry.
+    fn release_family_references_for_runtime(
+        &self,
+        key: &RuntimeKey,
+    ) -> Result<(), RuntimeError> {
+        let families: Vec<Arc<FamilyRuntime>> = lock_unpoisoned(&self.families)
+            .values()
+            .cloned()
+            .collect();
+        let mut first_error: Option<RuntimeError> = None;
+        for family in families {
+            if !family.has_ref(key) {
+                continue;
+            }
+            match family.release_child(key) {
+                Ok(true) => self.unregister_family(&family),
+                Ok(false) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     fn retain_target_pins(
         &self,
         handle: &crate::sandbox_runtime::SandboxHandle,
@@ -6361,6 +6396,7 @@ impl FirecrackerBackend {
                 }
             }
             cleanup_persisted_runtime_files(&persisted, config, paths, media)?;
+            self.release_family_references_for_runtime(&key)?;
             self.retire_unreferenced_families()?;
             self.drop_retained_target_pins(call.handle);
             self.remove_recorded_target_pins_safe(config, preserve_pin_owners)?;
@@ -7007,14 +7043,11 @@ impl FirecrackerBackend {
                 let direct_error =
                     kill_live_runtime_processes(&mut runtime, config, kill_grace_ms);
                 if let Some(error) = direct_error {
-                    // Best-effort family ref release; direct processes are
-                    // not confirmed dead, so pins stay live in the runtime
-                    // and the runtime is reinserted for a later retry.
-                    if let Some(family_ref) = family.as_ref() {
-                        if let Ok(true) = family_ref.release_child(&key) {
-                            self.unregister_family(family_ref);
-                        }
-                    }
+                    // Direct processes are not confirmed dead: keep the
+                    // child's family reference and every family-held pin
+                    // untouched, and reinsert the linked runtime so a retry
+                    // can confirm death before release_family_after_direct_death
+                    // ever runs.
                     runtime.family = family;
                     reinsert = true;
                     early_error = Some(error);
@@ -7097,7 +7130,10 @@ impl FirecrackerBackend {
                         }
                     }
                 }
-                match self.retire_unreferenced_families() {
+                match self
+                    .release_family_references_for_runtime(&key)
+                    .and_then(|()| self.retire_unreferenced_families())
+                {
                     Ok(()) => {
                         self.drop_retained_target_pins(call.handle);
                         if let Err(error) = self.remove_recorded_target_pins_safe(config, &[]) {
@@ -9227,11 +9263,9 @@ impl SandboxBackend for FirecrackerBackend {
                 if let Some(error) =
                     kill_live_runtime_processes(&mut runtime, config, kill_grace_ms)
                 {
-                    if let Some(family_ref) = family.as_ref() {
-                        if let Ok(true) = family_ref.release_child(&key) {
-                            self.unregister_family(family_ref);
-                        }
-                    }
+                    // Keep the family ref and all held pins while direct
+                    // processes survive; retry releases them only after
+                    // confirmed direct death.
                     runtime.family = family;
                     reinsert = true;
                     reinsert_error = Some(error);
@@ -9325,6 +9359,7 @@ impl SandboxBackend for FirecrackerBackend {
                     }
                 }
             }
+            self.release_family_references_for_runtime(&key)?;
             self.retire_unreferenced_families()?;
         }
         cleanup_persisted_runtime_files(&persisted, config, paths, &media)?;
@@ -10954,6 +10989,14 @@ mod tests {
             let base = dir.join(format!("c{index}"));
             let mut config = helper_live_config(&base, 200);
             config.store = store.clone();
+            config.firecracker = Some(crate::sandbox_runtime::FirecrackerSettings {
+                binary: PathBuf::from("/bin/sh"),
+                kernel_image: base.join("vmlinuz"),
+                initrd: None,
+                vcpu_count: 1,
+                mem_size_mib: 1,
+                boot_args: None,
+            });
             let (runtime, paths, _media) = helper_runtime(&base, &config);
             let pins = LifetimeTargetPins::acquire(
                 &config,
@@ -11025,6 +11068,69 @@ mod tests {
             parent_store_layers: &[],
         };
         backend.stop_or_kill_live(&call, &child.config, &child.paths, &media)
+    }
+
+    fn family_spawn_recover_child(
+        backend: &FirecrackerBackend,
+        case: &FamilySpawnPinCase,
+        index: usize,
+    ) -> Result<BackendRecoverOutcome, RuntimeError> {
+        let child = &case.children[index];
+        let op_id =
+            crate::sandbox_runtime::OperationId::new(format!("recover-fsp-{index}")).unwrap();
+        let call = BackendCall {
+            op_id: &op_id,
+            handle: &child.handle,
+            config: &child.config,
+            paths: &child.paths,
+            last_published: None,
+            committed_checkpoints: &[],
+            parent_store_layers: &[],
+        };
+        backend.recover(&call, None)
+    }
+
+    fn establish_retained_partial_family(
+        case: &FamilySpawnPinCase,
+        backend: &FirecrackerBackend,
+    ) -> ProcessIdentity {
+        let config = FamilyServeConfig::new(case.fake_serve.clone(), case.family_log.clone())
+            .with_ready_timeout_ms(120)
+            .with_poll_interval_ms(10)
+            .with_stop_policy(
+                StopPolicy::default()
+                    .with_term_grace_ms(100)
+                    .with_kill_grace_ms(300),
+            )
+            .with_working_dir(&case.dir);
+        FORCE_POST_SPAWN_PERSIST_ERROR.with(|flag| flag.set(true));
+        crate::sandbox_runtime_family::set_test_family_spawn_kill_timeouts(1);
+        let error = match backend.spawn_family_serve_for_fork(
+            &case.plan,
+            config,
+            &case.children,
+            &case.child_pairs,
+            &case.child_pins,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("injected post-spawn family failure unexpectedly succeeded"),
+        };
+        assert!(
+            error.to_string().contains("injected post-spawn persistence failure"),
+            "unexpected retained-family setup error: {error}"
+        );
+        for slot in &case.child_pins {
+            assert!(lock_unpoisoned(slot).is_none());
+        }
+        let families = lock_unpoisoned(&backend.families);
+        assert_eq!(families.len(), 1);
+        let family = families
+            .values()
+            .next()
+            .cloned()
+            .expect("registered retained family");
+        assert_eq!(family.held_owner_paths().len(), 2);
+        family.process_identity()
     }
 
     fn assert_family_spawn_gc_refused(store: &Path, target_commit: &Hash) {
@@ -11232,6 +11338,292 @@ mod tests {
     #[test]
     fn family_spawn_readiness_kill_timeout_retains_pins_gc_and_stop_retry() {
         run_family_spawn_kill_timeout_case("fsp-ready", false);
+    }
+
+    fn run_retained_partial_final_child_direct_timeout_case(name: &str, use_recover: bool) {
+        let mut case = family_spawn_pin_case(name);
+        let backend = FirecrackerBackend::new();
+        let mut direct_identities = Vec::new();
+        for (child, runtime) in case.children.iter().zip(case.runtimes.drain(..)) {
+            direct_identities.push(
+                runtime
+                    .firecracker
+                    .expect("fixture direct process handle")
+                    .identity,
+            );
+            backend.insert_runtime(&child.handle, runtime);
+        }
+        let serve_identity = establish_retained_partial_family(&case, &backend);
+        {
+            let writer = ObjectStore::new_pack(&case.store);
+            writer.init_layout().expect("init target-ref writer");
+            writer
+                .write_ref("main", &case.base_commit)
+                .expect("move main ref to base");
+            drop(writer);
+        }
+        // One sibling is stopped while the retained partial family remains
+        // owned by the final child.
+        family_spawn_stop_child(&backend, &case, 0).expect("stop sibling child");
+        assert!(
+            wait_until_ms(Duration::from_secs(2), || {
+                matches!(
+                    observe_process(&direct_identities[0]),
+                    Ok(ProcessObservation::Gone) | Ok(ProcessObservation::PidReused { .. })
+                )
+            }),
+            "stopped sibling direct process must be reaped"
+        );
+        assert!(
+            matches!(
+                observe_process(&serve_identity).expect("observe retained partial serve"),
+                ProcessObservation::Running { .. }
+            ),
+            "partial family serve must stay alive while final child refs it"
+        );
+        for pin in &case.pin_files {
+            assert!(pin.is_file() && test_pin_live_locked(pin));
+        }
+        for owner_dir in &case.owner_dirs {
+            assert!(
+                fs::read_dir(owner_dir)
+                    .map(|mut entries| entries.next().is_some())
+                    .unwrap_or(false),
+                "both child sidecars must remain after sibling stop"
+            );
+        }
+        assert_family_spawn_gc_refused(&case.store, &case.target_commit);
+
+        // Direct kill timeout on the final child must keep the family ref,
+        // linked runtime, held pins and sidecars untouched.
+        FORCE_LIVE_KILL_TIMEOUT.with(|flag| flag.set(true));
+        let error = if use_recover {
+            family_spawn_recover_child(&backend, &case, 1)
+                .err()
+                .expect("recover final child must fail on direct kill timeout")
+        } else {
+            family_spawn_stop_child(&backend, &case, 1)
+                .err()
+                .expect("stop final child must fail on direct kill timeout")
+        };
+        assert!(
+            matches!(&error, RuntimeError::Timeout { phase, .. } if phase == "stop"),
+            "unexpected final-child direct timeout error: {error:?}"
+        );
+        assert_eq!(backend.tracked_runtime_count(), 1);
+        let final_key = FirecrackerBackend::key(&case.children[1].handle);
+        let final_cell = backend
+            .runtime(&case.children[1].handle)
+            .expect("final child runtime must be reinserted");
+        {
+            let runtime = lock_unpoisoned(&final_cell);
+            assert!(
+                runtime.family.is_some(),
+                "direct kill failure must keep the child's family reference"
+            );
+            assert!(
+                runtime.target_pins.is_none(),
+                "retained partial family must still own the pins"
+            );
+            assert_eq!(
+                runtime
+                    .firecracker
+                    .expect("failed direct kill restores handle")
+                    .identity,
+                direct_identities[1]
+            );
+        }
+        assert!(
+            matches!(
+                observe_process(&direct_identities[1]).expect("observe final direct process"),
+                ProcessObservation::Running { .. }
+            ),
+            "direct process must survive the injected kill timeout"
+        );
+        let family = {
+            let families = lock_unpoisoned(&backend.families);
+            assert_eq!(
+                families.len(),
+                1,
+                "family must remain registered on direct kill failure"
+            );
+            families
+                .values()
+                .next()
+                .cloned()
+                .expect("retained family")
+        };
+        assert!(
+            family.has_ref(&final_key),
+            "final child's family reference must remain held"
+        );
+        assert_eq!(family.process_identity(), serve_identity);
+        assert_eq!(family.held_owner_paths().len(), 2);
+        assert!(
+            matches!(
+                observe_process(&serve_identity).expect("observe surviving partial serve"),
+                ProcessObservation::Running { .. }
+            ),
+            "family serve must not be shut down on direct kill failure"
+        );
+        for pin in &case.pin_files {
+            assert!(
+                pin.is_file() && test_pin_live_locked(pin),
+                "lifetime pin must stay live-locked after final-child direct timeout: {}",
+                pin.display()
+            );
+        }
+        for owner_dir in &case.owner_dirs {
+            assert!(
+                fs::read_dir(owner_dir)
+                    .map(|mut entries| entries.next().is_some())
+                    .unwrap_or(false),
+                "ownership sidecar must stay present: {}",
+                owner_dir.display()
+            );
+        }
+        assert_family_spawn_gc_refused(&case.store, &case.target_commit);
+
+        FORCE_LIVE_KILL_TIMEOUT.with(|flag| flag.set(false));
+        if use_recover {
+            family_spawn_recover_child(&backend, &case, 1)
+                .expect("recover retry confirms final direct death and releases family pins");
+        } else {
+            family_spawn_stop_child(&backend, &case, 1)
+                .expect("stop retry confirms final direct death and releases family pins");
+        }
+        assert!(
+            wait_until_ms(Duration::from_secs(2), || {
+                matches!(
+                    observe_process(&direct_identities[1]),
+                    Ok(ProcessObservation::Gone) | Ok(ProcessObservation::PidReused { .. })
+                ) && matches!(
+                    observe_process(&serve_identity),
+                    Ok(ProcessObservation::Gone) | Ok(ProcessObservation::PidReused { .. })
+                )
+            }),
+            "retry must reap final direct process and retained family serve"
+        );
+        assert_eq!(backend.tracked_runtime_count(), 0);
+        assert!(
+            lock_unpoisoned(&backend.families).is_empty(),
+            "confirmed final owner reaping must unregister the family"
+        );
+        for pin in &case.pin_files {
+            assert!(!pin.exists(), "pin must be removed after confirmed reap");
+        }
+        for owner_dir in &case.owner_dirs {
+            assert!(!owner_dir.exists(), "sidecar dir must be removed after confirmed reap");
+        }
+        let writer = ObjectStore::new_pack(&case.store);
+        writer.init_layout().expect("init final gc writer");
+        writer
+            .gc(true)
+            .expect("GC must succeed once final owner pins are released");
+        drop(writer);
+        let reader =
+            ObjectStore::new_pack_read_only(&case.store).expect("open fixture store read-only");
+        assert!(reader.object_exists(&case.base_commit));
+        assert!(!reader.object_exists(&case.target_commit));
+        assert!(!reader.object_exists(&case.target_tree));
+    }
+
+    #[test]
+    fn retained_partial_final_child_direct_timeout_stop_retry() {
+        run_retained_partial_final_child_direct_timeout_case("rpf-stop", false);
+    }
+
+    #[test]
+    fn retained_partial_final_child_direct_timeout_recover_retry() {
+        run_retained_partial_final_child_direct_timeout_case("rpf-recover", true);
+    }
+
+    fn run_retained_partial_runtime_absent_case(name: &str, use_recover: bool) {
+        let mut case = family_spawn_pin_case(name);
+        let backend = FirecrackerBackend::new();
+        for (child, runtime) in case.children.iter().zip(case.runtimes.drain(..)) {
+            backend.insert_runtime(&child.handle, runtime);
+        }
+        let serve_identity = establish_retained_partial_family(&case, &backend);
+        {
+            let writer = ObjectStore::new_pack(&case.store);
+            writer.init_layout().expect("init target-ref writer");
+            writer
+                .write_ref("main", &case.base_commit)
+                .expect("move main ref to base");
+            drop(writer);
+        }
+        family_spawn_stop_child(&backend, &case, 0).expect("stop sibling child");
+        // Remove the final child's runtime without releasing its family ref,
+        // leaving a registered retained-partial family with live pins while
+        // only the persisted serve identity remains for reaping.
+        let final_key = FirecrackerBackend::key(&case.children[1].handle);
+        let final_cell = lock_unpoisoned(&backend.runtimes)
+            .remove(&final_key)
+            .expect("final child runtime");
+        drop(final_cell);
+        assert!(
+            matches!(
+                observe_process(&serve_identity).expect("observe retained partial serve"),
+                ProcessObservation::Running { .. }
+            ),
+            "family serve must stay alive after final runtime removal"
+        );
+        for pin in &case.pin_files {
+            assert!(
+                pin.is_file() && test_pin_live_locked(pin),
+                "runtime-absent cleanup must retain live pins before retry"
+            );
+        }
+        for owner_dir in &case.owner_dirs {
+            assert!(owner_dir.is_dir());
+        }
+        assert_family_spawn_gc_refused(&case.store, &case.target_commit);
+
+        if use_recover {
+            family_spawn_recover_child(&backend, &case, 1)
+                .expect("runtime-absent recover releases final family ref after persisted reap");
+        } else {
+            family_spawn_stop_child(&backend, &case, 1)
+                .expect("runtime-absent stop releases final family ref after persisted reap");
+        }
+        assert!(
+            wait_until_ms(Duration::from_secs(2), || {
+                matches!(
+                    observe_process(&serve_identity),
+                    Ok(ProcessObservation::Gone) | Ok(ProcessObservation::PidReused { .. })
+                )
+            }),
+            "runtime-absent retry must reap the persisted family serve"
+        );
+        assert!(lock_unpoisoned(&backend.families).is_empty());
+        for pin in &case.pin_files {
+            assert!(!pin.exists(), "pin must be removed after confirmed persisted reap");
+        }
+        for owner_dir in &case.owner_dirs {
+            assert!(!owner_dir.exists(), "sidecar dir must be removed after confirmed reap");
+        }
+        let writer = ObjectStore::new_pack(&case.store);
+        writer.init_layout().expect("init final gc writer");
+        writer
+            .gc(true)
+            .expect("GC must succeed once runtime-absent family pins are released");
+        drop(writer);
+        let reader =
+            ObjectStore::new_pack_read_only(&case.store).expect("open fixture store read-only");
+        assert!(reader.object_exists(&case.base_commit));
+        assert!(!reader.object_exists(&case.target_commit));
+        assert!(!reader.object_exists(&case.target_tree));
+    }
+
+    #[test]
+    fn retained_partial_runtime_absent_stop_releases_family_after_persisted_reap() {
+        run_retained_partial_runtime_absent_case("rpa-stop", false);
+    }
+
+    #[test]
+    fn retained_partial_runtime_absent_recover_releases_family_after_persisted_reap() {
+        run_retained_partial_runtime_absent_case("rpa-recover", true);
     }
 
 }

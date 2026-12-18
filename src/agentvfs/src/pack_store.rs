@@ -4035,6 +4035,29 @@ fn open_pack_append(root: &Path, name: &str, magic: &[u8; 8]) -> Result<std::fs:
     }
 }
 
+/// Open an existing pack data/meta file read-only, validating its magic.
+/// Missing files and bad magic fail the open; nothing is created.
+fn open_pack_existing(root: &Path, name: &str, magic: &[u8; 8]) -> Result<std::fs::File> {
+    let path = root.join(name);
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&path)
+        .map_err(|e| {
+            CasError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+    let mut buf = [0u8; MAGIC_LEN as usize];
+    match f.read_exact_at(&mut buf, 0) {
+        Ok(()) if &buf == magic => Ok(f),
+        _ => Err(CasError::Corrupt(format!(
+            "{}: bad magic (not a pack file)",
+            path.display()
+        ))),
+    }
+}
+
 /// The pre-p66 mem snapshot's adoption rule, mirroring load_index_snap:
 /// parse + checksum + version, the same mem.pack/meta.log identities (a
 /// compact rename swap invalidates), and both files still reaching the
@@ -4917,6 +4940,9 @@ pub struct MemStore {
     /// Phase 20: mirror of the store's version-file compression flag —
     /// page-chunk records encode compressed when set.
     compress: bool,
+    /// Opened by `open_read_only`: read paths work against the frozen
+    /// consistent prefix; every mutating call fails closed.
+    read_only: bool,
 }
 
 impl MemStore {
@@ -4932,6 +4958,38 @@ impl MemStore {
     /// the rare path) or a cold envelope rescan, and the next merge
     /// re-establishes the table.
     pub fn open(root: &Path) -> Result<MemStore> {
+        Self::open_with_mode(root, false)
+    }
+
+    /// Open an EXISTING memory half read-only: the lower parent layer of a
+    /// forked child's layered store. No directory or file creation, no
+    /// truncate/sweep of index-cache tmp files, no index-cache writes and
+    /// no writer/append-epoch lock: both `mem.pack` and `meta.log` must
+    /// already exist with their pack magic. The index is built by the same
+    /// scan as `open`, but reads stop at the open-time consistent prefix,
+    /// so a live parent writer may keep appending without conflict. Every
+    /// mutating call (`write_record*`, `commit`, `note_mem_anchor`,
+    /// `begin_append_epoch`, batch append) fails closed.
+    pub fn open_read_only(root: &Path) -> Result<MemStore> {
+        Self::open_with_mode(root, true)
+    }
+
+    /// Whether this handle was opened by `open_read_only`.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn ensure_writable(&self, op: &str) -> Result<()> {
+        if self.read_only {
+            return Err(CasError::InvalidInput(format!(
+                "mem store '{}' is read-only: {op} refused",
+                self.root.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn open_with_mode(root: &Path, read_only: bool) -> Result<MemStore> {
         let open_t0 = std::time::Instant::now();
         let content = std::fs::read(root.join("version"))?;
         // The mem half only consumes the compression axis — the v4 identity
@@ -4946,18 +5004,28 @@ impl MemStore {
                 )))
             }
         };
-        let mem = open_pack_append(root, MEM_PACK_FILE, MEM_FILE_MAGIC)?;
-        let meta = open_pack_append(root, META_LOG_FILE, META_FILE_MAGIC)?;
-        let data = std::fs::OpenOptions::new()
-            .read(true)
-            .open(root.join(DATA_PACK_FILE))
-            .ok();
+        let (mem, meta, data) = if read_only {
+            (
+                open_pack_existing(root, MEM_PACK_FILE, MEM_FILE_MAGIC)?,
+                open_pack_existing(root, META_LOG_FILE, META_FILE_MAGIC)?,
+                None,
+            )
+        } else {
+            let mem = open_pack_append(root, MEM_PACK_FILE, MEM_FILE_MAGIC)?;
+            let meta = open_pack_append(root, META_LOG_FILE, META_FILE_MAGIC)?;
+            let data = std::fs::OpenOptions::new()
+                .read(true)
+                .open(root.join(DATA_PACK_FILE))
+                .ok();
 
-        // A crash mid-merge leaves the tmp orphaned (the rename never
-        // happened, so the previous mem.idx — or none — is intact); sweep
-        // the orphans like the image builder's .staging-*/.copy-* restart
-        // sweeps (a live sibling's tagged tmp survives — p71).
-        sweep_idx_tmps(root, IdxKind::Mem);
+            // A crash mid-merge leaves the tmp orphaned (the rename never
+            // happened, so the previous mem.idx — or none — is intact); sweep
+            // the orphans like the image builder's .staging-*/.copy-* restart
+            // sweeps (a live sibling's tagged tmp survives — p71). A read-only
+            // open touches nothing.
+            sweep_idx_tmps(root, IdxKind::Mem);
+            (mem, meta, data)
+        };
 
         // Adopt the sorted table as the base, or fall back: the pre-p66
         // snap (kept for migration) supplies the delta wholesale; nothing
@@ -5037,6 +5105,7 @@ impl MemStore {
             idx_meta_end,
             meta_pos: first_unresolved.unwrap_or(pos),
             compress,
+            read_only,
         };
         // p66 measurement hook (the spike A/B scripts): env-gated open-
         // phase timing + tier sizes on stderr, quiet by default.
@@ -5054,6 +5123,7 @@ impl MemStore {
     /// the mem-GC's liveness input. Written BEFORE the commit it belongs
     /// to: an anchor without its manifest makes the sweep fail closed.
     pub fn note_mem_anchor(&self, fs_root: &Hash, mman: &Hash) -> Result<()> {
+        self.ensure_writable("note_mem_anchor")?;
         append_mem_anchor(&self.root, fs_root, mman)
     }
 
@@ -5090,6 +5160,7 @@ impl MemStore {
     /// would put the whole CPU cost back on the single writer thread.
     /// Identical on-disk effect to `write_record`.
     pub fn write_record_hashed(&mut self, tag: &[u8], body: &[u8], hash: Hash) -> Result<Hash> {
+        self.ensure_writable("write_record")?;
         debug_assert_eq!(
             object_hash(tag, body),
             hash,
@@ -5117,6 +5188,7 @@ impl MemStore {
     /// thread. Same dedup + index-envelope discipline as
     /// `write_record_hashed`.
     pub fn write_record_pre_encoded(&mut self, hash: Hash, record: &[u8]) -> Result<Hash> {
+        self.ensure_writable("write_record_pre_encoded")?;
         if self.index.contains(&hash) {
             return Ok(hash);
         }
@@ -5130,6 +5202,7 @@ impl MemStore {
     }
 
     fn append_record_bytes(&mut self, hash: Hash, record: &[u8]) -> Result<Hash> {
+        self.ensure_writable("append_record")?;
         let record_len = record.len() as u64;
         let offset = self.mem_len;
         if let Err(e) = self.mem.write_all(record) {
@@ -5253,6 +5326,7 @@ impl MemStore {
     /// its recorded watermarks bound the next open's re-harvest into the
     /// delta to exactly the envelopes they fsynced.
     pub fn commit(&mut self) -> Result<()> {
+        self.ensure_writable("commit")?;
         #[cfg(test)]
         crate::sync_seam::note(crate::sync_seam::SyncKind::MemPack);
         self.mem.sync_data().map_err(|e| {
@@ -5333,6 +5407,7 @@ impl MemStore {
     /// merge coverage (whose b_len then covers only envelopes this process
     /// has harvested) are all sound under interleave.
     pub fn begin_append_epoch(&mut self) -> Result<AppendEpoch> {
+        self.ensure_writable("begin_append_epoch")?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -5350,6 +5425,7 @@ impl MemStore {
     /// the open harvest: an envelope is kept only when it resolves within
     /// the (just-extended) prefix.
     fn resync(&mut self) -> Result<()> {
+        self.ensure_writable("append_epoch_resync")?;
         let mut mem_reader = BufferedTail::new(self.mem.try_clone()?);
         let mut meta_reader = BufferedTail::new(self.meta.try_clone()?);
         let mem_file_len = self.mem.metadata()?.len();
@@ -5514,6 +5590,7 @@ impl MemStore {
     where
         I: IntoIterator<Item = (Hash, &'a [u8])>,
     {
+        self.ensure_writable("mem_append_framed")?;
         let mut iov: Vec<std::io::IoSlice<'a>> = Vec::new();
         let mut hashes: Vec<Hash> = Vec::new();
         let mut bytes = 0usize;
@@ -5610,6 +5687,7 @@ impl<'b> MemBatchAppender<'_, 'b> {
     /// the caller's (debug-checked as in write_record_hashed). Framing is
     /// deferred to the flush.
     pub(crate) fn push_record(&mut self, tag: &'b [u8], body: &'b [u8], hash: Hash) -> Result<()> {
+        self.store.ensure_writable("mem_batch_append")?;
         debug_assert_eq!(
             object_hash(tag, body),
             hash,
@@ -5637,6 +5715,7 @@ impl<'b> MemBatchAppender<'_, 'b> {
     /// Buffer one fully-framed record (the capture's pre-encoded spans),
     /// dedup-probed.
     pub(crate) fn push_pre_encoded(&mut self, hash: Hash, record: &'b [u8]) -> Result<()> {
+        self.store.ensure_writable("mem_batch_append")?;
         if self.store.index.contains(&hash) || !self.pending.insert(hash) {
             return Ok(());
         }
@@ -5654,6 +5733,7 @@ impl<'b> MemBatchAppender<'_, 'b> {
 
     /// Flush the tail. Idempotent on an empty batch.
     pub(crate) fn finish(mut self) -> Result<()> {
+        self.store.ensure_writable("mem_batch_append")?;
         self.flush()
     }
 
@@ -5666,6 +5746,7 @@ impl<'b> MemBatchAppender<'_, 'b> {
     /// per-record path's partial-append rule); nothing is indexed for
     /// unwritten bytes.
     fn flush(&mut self) -> Result<()> {
+        self.store.ensure_writable("mem_batch_append")?;
         if self.recs.is_empty() {
             return Ok(());
         }
@@ -7078,5 +7159,190 @@ mod tests {
             Some(libc::SIGBUS),
             "an unguarded mapping past the file end must fault, got {status:?}"
         );
+    }
+
+    fn open_fds_under(root: &std::path::Path) -> Vec<String> {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
+                if target.starts_with(&root) {
+                    out.push(target.display().to_string());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn dir_snapshot(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let bytes = std::fs::read(&path).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mem_read_only_open_touches_nothing_and_refuses_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+        let body1 = b"first-mem-record".to_vec();
+        let body2 = b"second-mem-record".to_vec();
+        let (h1, h2) = {
+            let mut writer = MemStore::open(dir.path()).unwrap();
+            assert!(!writer.is_read_only());
+            let h1 = writer.write_record(b"chunk", &body1).unwrap();
+            let h2 = writer.write_record(b"mman", &body2).unwrap();
+            writer.commit().unwrap();
+            (h1, h2)
+        };
+        // No mem.idx after dropping the writer (a small commit still writes
+        // one; remove it so the read-only open must not recreate it), plus
+        // orphan tmp files the writer open would sweep but read-only must not.
+        let _ = std::fs::remove_file(dir.path().join(MEM_IDX_FILE));
+        let legacy_tmp = dir.path().join(format!("{MEM_IDX_FILE}.tmp"));
+        let dead_tmp = dir.path().join(format!("{MEM_IDX_FILE}.tmp.4194304.7"));
+        std::fs::write(&legacy_tmp, b"legacy-orphan").unwrap();
+        std::fs::write(&dead_tmp, b"dead-orphan").unwrap();
+        let before = dir_snapshot(dir.path());
+
+        let ro = MemStore::open_read_only(dir.path()).unwrap();
+        assert!(ro.is_read_only());
+        assert_eq!(ro.read_record(b"chunk", &h1).unwrap(), body1);
+        assert_eq!(ro.read_record(b"mman", &h2).unwrap(), body2);
+        assert!(ro.contains(&h1));
+        assert_eq!(dir_snapshot(dir.path()), before, "open_read_only/read must touch nothing");
+
+        // Every mutating path fails closed, even for an already-present
+        // record (which the writer path would dedup to Ok).
+        let pre_encoded = encode_data_record(b"chunk", &body1).unwrap();
+        let pre_hash = object_hash(b"chunk", &body1);
+        let mut ro = ro;
+        assert!(ro.write_record(b"chunk", b"new").is_err());
+        assert!(ro.write_record(b"chunk", &body1).is_err());
+        assert!(ro
+            .write_record_hashed(b"chunk", &body1, pre_hash)
+            .is_err());
+        assert!(ro.write_record_pre_encoded(pre_hash, &pre_encoded).is_err());
+        assert!(ro.commit().is_err());
+        assert!(ro.note_mem_anchor(&ZERO_HASH, &h1).is_err());
+        assert!(ro.begin_append_epoch().is_err());
+        {
+            let mut batch = ro.mem_batch_appender();
+            assert!(batch.push_record(b"chunk", b"batch", object_hash(b"chunk", b"batch")).is_err());
+            assert!(batch.push_pre_encoded(pre_hash, &pre_encoded).is_err());
+            assert!(batch.finish().is_err());
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(ro
+            .mem_append_framed(&mut seen, [(pre_hash, pre_encoded.as_slice())])
+            .is_err());
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            before,
+            "every refused mutation must leave parent files untouched"
+        );
+        assert!(!dir.path().join(MEM_IDX_FILE).exists());
+        assert!(!dir.path().join(APPEND_LOCK_FILE).exists());
+        assert!(!dir.path().join(MEM_ANCHORS_FILE).exists());
+        drop(ro);
+
+        // Writer semantics are unchanged and the writer still appends.
+        let mut writer = MemStore::open(dir.path()).unwrap();
+        assert!(!writer.is_read_only());
+        let h3 = writer.write_record(b"chunk", b"third").unwrap();
+        writer.commit().unwrap();
+        assert!(writer.read_record(b"chunk", &h3).is_ok());
+        drop(writer);
+        // With a mem.idx cache present, a read-only open adopts/maps it
+        // without rewriting or sweeping any cache file.
+        let with_idx = dir_snapshot(dir.path());
+        {
+            let idx_open = MemStore::open_read_only(dir.path()).unwrap();
+            assert_eq!(idx_open.read_record(b"chunk", &h3).unwrap(), b"third");
+        }
+        assert_eq!(
+            dir_snapshot(dir.path()),
+            with_idx,
+            "read-only open must leave an existing index cache untouched"
+        );
+    }
+
+    #[test]
+    fn mem_read_only_open_requires_existing_files_and_leaves_no_fds() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(MemStore::open_read_only(empty.path()).is_err());
+        assert!(dir_snapshot(empty.path()).is_empty(), "no files created");
+
+        let version_only = tempfile::tempdir().unwrap();
+        std::fs::write(version_only.path().join("version"), b"2\n").unwrap();
+        assert!(MemStore::open_read_only(version_only.path()).is_err());
+        assert_eq!(
+            dir_snapshot(version_only.path())
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>(),
+            vec!["version".to_string()],
+            "missing mem.pack/meta.log must not be created"
+        );
+
+        let bad_magic = tempfile::tempdir().unwrap();
+        std::fs::write(bad_magic.path().join("version"), b"2\n").unwrap();
+        std::fs::write(bad_magic.path().join(MEM_PACK_FILE), b"not-a-pack-file").unwrap();
+        let err = match MemStore::open_read_only(bad_magic.path()) {
+            Ok(_) => panic!("bad magic must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("bad magic"), "got: {err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+        {
+            let mut writer = MemStore::open(dir.path()).unwrap();
+            writer.write_record(b"chunk", b"held-open").unwrap();
+            writer.commit().unwrap();
+        }
+        assert!(open_fds_under(dir.path()).is_empty());
+        let held = object_hash(b"chunk", b"held-open");
+        {
+            let ro = MemStore::open_read_only(dir.path()).unwrap();
+            assert_eq!(ro.read_record(b"chunk", &held).unwrap(), b"held-open");
+            // The read-only open holds only its own store fds; dropping it
+            // closes every one (no fd leak).
+            assert!(!open_fds_under(dir.path()).is_empty());
+        }
+        assert!(open_fds_under(dir.path()).is_empty(), "read-only open leaked fds");
+    }
+
+    #[test]
+    fn mem_read_only_open_reads_frozen_prefix_beside_a_live_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+        let mut writer = MemStore::open(dir.path()).unwrap();
+        let h1 = writer.write_record(b"chunk", b"old-page").unwrap();
+        writer.commit().unwrap();
+        let ro = MemStore::open_read_only(dir.path()).unwrap();
+        // The live writer keeps appending while the read-only layer stays a
+        // frozen open-time snapshot; no lock file is involved.
+        let h2 = writer.write_record(b"chunk", b"new-page").unwrap();
+        writer.commit().unwrap();
+        assert_eq!(ro.read_record(b"chunk", &h1).unwrap(), b"old-page");
+        assert!(!ro.contains(&h2), "frozen prefix does not advance");
+        assert!(!dir.path().join(APPEND_LOCK_FILE).exists());
+        let fresh = MemStore::open_read_only(dir.path()).unwrap();
+        assert_eq!(fresh.read_record(b"chunk", &h2).unwrap(), b"new-page");
+        assert!(writer.read_record(b"chunk", &h2).is_ok());
     }
 }

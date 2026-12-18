@@ -130,7 +130,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
-use crate::memsnap::{zero_chunk_hash, Manifest, MANIFEST_VERSION_FC, PAGE_SIZE};
+use crate::memsnap::{
+    load_manifest_from_reader, zero_chunk_hash, Manifest, MemoryRecordReader, MANIFEST_VERSION_FC,
+    PAGE_SIZE,
+};
 use crate::memserve::{fill_extent_ioctl, prefault_copy_slots, SharedChunks, TouchedSet};
 use crate::pack_store::MemStore;
 
@@ -373,15 +376,31 @@ pub fn send_handshake(sock: &UnixStream, regions: &[RegionMapping], fd: RawFd) -
 /// would mis-serve every fault (different page space), so reject it at
 /// startup rather than at the first fault. A v4 sparse manifest resolves
 /// through its parent chain (the dense decoder refuses it by design); the
-/// resolved form is the v3 shape the serve walks.
-pub fn load_fc_manifest(store: &MemStore, manifest: &Hash) -> Result<Manifest> {
-    let m = crate::memsnap::load_manifest(store, manifest)?;
+/// resolved form is the v3 shape the serve walks. Accepts any
+/// `MemoryRecordReader` (`MemStore` or a `LayeredMemoryReader`).
+pub fn load_fc_manifest(store: &dyn MemoryRecordReader, manifest: &Hash) -> Result<Manifest> {
+    let m = load_manifest_from_reader(store, manifest)?;
     if m.version != MANIFEST_VERSION_FC {
         return Err(err(
             "not a firecracker manifest (use plain memsnap serve for QEMU snapshots)",
         ));
     }
     Ok(m)
+}
+
+/// `load_fc_manifest` over the writable primary store plus read-only parent
+/// layers, nearest-first: manifest records (including a sparse v4 chain)
+/// resolve through child then parents.
+pub fn load_fc_manifest_layered(
+    store: &MemStore,
+    parent_layers: &[MemStore],
+    manifest: &Hash,
+) -> Result<Manifest> {
+    if parent_layers.is_empty() {
+        return load_fc_manifest(store, manifest);
+    }
+    let reader = crate::memserve::layered_memory_reader(store, parent_layers)?;
+    load_fc_manifest(&reader, manifest)
 }
 
 /// Resolve a linear page slot to its chunk hash, walking the manifest's

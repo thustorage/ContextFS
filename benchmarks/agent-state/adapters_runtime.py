@@ -96,7 +96,7 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
     def __init__(self, cfg):
         super().__init__(cfg)
         base = os.environ.get("AGENTVFS_RUNTIME_SANDBOX_BASE") or \
-            os.environ.get("AGENTVFS_FC_SANDBOX_BASE") or "/mnt/disk/p2t/rt"
+            os.environ.get("AGENTVFS_FC_SANDBOX_BASE") or "/mnt/disk/p3t/rt"
         self.cell = Path(base) / str(os.getpid())
         self.sandbox = self.cell / "sb"
         self.act = self.sandbox
@@ -115,6 +115,9 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
         self._ckpt_seq = {}
         self._ckpt_order = []
         self._restore_n = 0
+        self._last_ckpt = None
+        self._fork_n = 0
+        self._children = []
         self.fc_proc = None  # parent wait_done reads this as the liveness probe
         self.fifo_fd = None
         self.glog_off = 0
@@ -206,6 +209,14 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
         self._record(req, resp)
         return req, resp
 
+    def _request_handle(self, op_id, sandbox_id, generation, body,
+                        timeout=600.0):
+        req, resp = _runtime_request(
+            self._rt_sock, op_id, sandbox_id, generation, body,
+            timeout=timeout)
+        self._record(req, resp)
+        return req, resp
+
     def _require_ok(self, resp, what):
         if resp.get("status") != "ok":
             raise RuntimeError(f"{what} failed: {json.dumps(resp)[:1200]}")
@@ -262,6 +273,8 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
                 "flatten_every": 16,
             },
             "socket_dir": str(self._sdir),
+            "fork_serve": os.environ.get("AGENTVFS_RUNTIME_FORK_SERVE",
+                                         "family"),
             "agentvfs": {},
             "pool": {"fc_warm": 0},
             "timeouts": {
@@ -346,11 +359,8 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
         self.glog_off = 0
         self.prepare_s = time.perf_counter() - t0
 
-    def _write_go(self, seq, resume, lineage=None, timeout=15.0):
-        fifo = self.sandbox / "fifo"
-        line = f"GO {seq} {resume if resume is not None else '-'}"
-        if lineage:
-            line += f" lin:{lineage}"
+    def _fifo_write_line(self, fifo, line, timeout=15.0):
+        fifo = Path(fifo)
         payload = (line + "\n").encode()
 
         def fifo_ready():
@@ -380,6 +390,13 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
                 os.close(fd)
             return
         raise RuntimeError(f"guest fifo open failed: {last_error}")
+
+    def _write_go(self, seq, resume, lineage=None, timeout=15.0):
+        fifo = self.sandbox / "fifo"
+        line = f"GO {seq} {resume if resume is not None else '-'}"
+        if lineage:
+            line += f" lin:{lineage}"
+        self._fifo_write_line(fifo, line, timeout=timeout)
 
     def start_driver(self):
         pass  # guest-init runs replay_driver after the Runtime boot
@@ -416,8 +433,7 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
         if verb == "rollback":
             return self._runtime_restore(extra)
         if verb == "fork":
-            return {"verb": "fork", "latency_us": 0, "status": "failed",
-                    "note": "fork is Phase 3 (not implemented in Phase 2 Runtime)"}
+            return self._runtime_fork(extra)
         return {"verb": verb, "latency_us": 0, "status": "failed",
                 "note": f"unknown verb {verb}"}
 
@@ -464,6 +480,7 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
             "generation": self._generation,
         }
         self._ckpt_seq[label] = seq
+        self._last_ckpt = label
         if label not in self._ckpt_order:
             self._ckpt_order.append(label)
         m = {
@@ -531,6 +548,255 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
         }
         return m
 
+    def _slot_records(self, sandbox_id, generation=1):
+        for path in sorted(self._state_dir.glob("sb-*/process-state.json")):
+            try:
+                doc = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if doc.get("sandbox_id") != sandbox_id:
+                continue
+            if int(doc.get("generation") or 0) != int(generation):
+                continue
+            return {p.get("key") or p.get("role"): p
+                    for p in doc.get("processes", [])}
+        return {}
+
+    def _wait_slot_records(self, sandbox_id, generation=1, timeout=5.0):
+        recs = _wait_for(
+            lambda: self._slot_records(sandbox_id, generation) or None,
+            timeout, 0.02)
+        return recs or {}
+
+    def _child_config(self, parent_config, label, idx):
+        cbase = self.cell / f"{label}-c{idx}"
+        cfg = json.loads(json.dumps(parent_config))
+        cfg["sandbox_dir"] = str(cbase / "sb")
+        cfg["store"] = str(cbase / "store")
+        cfg["parent_store"] = str(parent_config["store"])
+        cfg["socket_dir"] = str(self._sdir / f"{label}-c{idx}")
+        cfg["nydusd"]["cache_dir"] = str(cbase / "cache")
+        cfg["pool"] = {"fc_warm": 0}
+        return cfg, cbase
+
+    def _child_paths(self, child, records):
+        cfg = child["config"]
+        sandbox_dir = Path(cfg["sandbox_dir"])
+        fifo = sandbox_dir / "fifo"
+        guest_log = sandbox_dir / "guest.log"
+        fc = None
+        for key in ("firecracker",):
+            if key in records:
+                fc = records[key]
+                break
+        if fc is None:
+            for proc in records.values():
+                if proc.get("role") == "firecracker":
+                    fc = proc
+                    break
+        extra = (fc or {}).get("extra") or {}
+        if extra.get("fifo"):
+            fifo = Path(extra["fifo"])
+        if extra.get("guest_log"):
+            guest_log = Path(extra["guest_log"])
+        return fifo, guest_log, extra
+
+    def _stop_child(self, child):
+        handle = child["handle"]
+        op_id = f"gate14-fork-{child['label']}-stop-{child['idx']}-{os.getpid()}"
+        try:
+            _, resp = self._request_handle(
+                op_id, handle["sandbox_id"], handle["generation"],
+                {"kind": "stop"}, timeout=60.0)
+        except Exception as exc:  # noqa: BLE001
+            return f"stop error: {type(exc).__name__}: {exc}"
+        if resp.get("status") == "ok":
+            child["stopped"] = True
+            return None
+        rec = resp.get("receipt") or {}
+        if rec.get("state") in ("stopped", "failed"):
+            child["stopped"] = True
+            return None
+        try:
+            _, kresp = self._request_handle(
+                f"{op_id}-kill", handle["sandbox_id"],
+                handle["generation"], {"kind": "kill"}, timeout=60.0)
+            if kresp.get("status") == "ok":
+                return None
+        except Exception as exc:  # noqa: BLE001
+            return f"stop {json.dumps(resp)[:200]}; kill error: {exc}"
+        return f"stop/kill failed: {json.dumps(resp)[:300]} / {json.dumps(kresp)[:200]}"
+
+    def _runtime_fork(self, extra):
+        label = extra["label"]
+        n = int(extra["n"])
+        pc = extra.get("pc")
+        if self._last_ckpt is None or self._last_ckpt not in self._ckpt_refs:
+            raise RuntimeError("fork needs a Runtime checkpoint (fs-only has none)")
+        parent_label = self._last_ckpt
+        ref = self._ckpt_refs[parent_label]
+        parent_cfg = self._config()
+        suffix = self.run_dir / f"fork-{label}-suffix.jsonl"
+        fork_len = (len(suffix.read_text().splitlines())
+                    if suffix.exists() else 12)
+        ckpt_seq = self._ckpt_seq[parent_label]
+        self._fork_n += 1
+        children = []
+        t0 = time.perf_counter()
+        try:
+            for idx in range(1, n + 1):
+                cfg, cbase = self._child_config(parent_cfg, label, idx)
+                sandbox_id = f"{self._sandbox_id}-{label}-c{idx}"
+                handle = {"sandbox_id": sandbox_id, "generation": 1}
+                child = {
+                    "idx": idx, "label": label, "handle": handle,
+                    "config": cfg, "base": cbase, "load_us": None,
+                    "done": False, "records": {},
+                }
+                children.append(child)
+                self._children.append(child)
+                _, resp = self._request_handle(
+                    f"gate14-fork-{label}-create-{idx}-{os.getpid()}",
+                    sandbox_id, 1, {"kind": "create", "config": cfg})
+                receipt = self._require_ok(resp, f"fork child {label}-c{idx} create")
+                if receipt.get("kind") != "lifecycle" or \
+                        receipt.get("operator", receipt.get("operation")) != "create" or \
+                        receipt.get("state") != "preparing":
+                    raise RuntimeError(
+                        f"unexpected fork child create receipt: {receipt}")
+            _, resp = self._request(
+                f"gate14-fork-{label}-{ckpt_seq}-{os.getpid()}",
+                {"kind": "fork",
+                 "parent": {"commit": ref["commit"],
+                            "manifest": ref["manifest"],
+                            "generation": ref["generation"]},
+                 "children": [c["handle"] for c in children]},
+                timeout=600.0)
+            receipt = self._require_ok(resp, "runtime fork")
+            if receipt.get("kind") != "fork" or receipt.get("state") != "running":
+                raise RuntimeError(f"unexpected fork receipt: {receipt}")
+            if receipt.get("parent_checkpoint") != {
+                    "commit": ref["commit"], "manifest": ref["manifest"],
+                    "generation": ref["generation"]}:
+                raise RuntimeError(f"fork parent_checkpoint mismatch: {receipt}")
+            rchildren = receipt.get("children", [])
+            if len(rchildren) != n:
+                raise RuntimeError(
+                    f"fork returned {len(rchildren)} child results for {n}: {receipt}")
+            for idx, (child, result) in enumerate(zip(children, rchildren), 1):
+                if result.get("handle") != child["handle"]:
+                    raise RuntimeError(
+                        f"fork child order mismatch at {idx}: {result}")
+                outcome = result.get("outcome") or {}
+                if outcome.get("status") != "loaded" or \
+                        not outcome.get("resume_token"):
+                    raise RuntimeError(
+                        f"fork child {label}-c{idx} not loaded: {result}")
+                child["load_us"] = int(result.get("load_us") or 0)
+                child["outcome"] = outcome
+            family = receipt.get("family_serve")
+            if family is not None and family.get("manifest") != ref["manifest"]:
+                raise RuntimeError(f"family serve manifest mismatch: {family}")
+            # children are Running; discover actual FIFO/log paths (pool-aware)
+            for child in children:
+                child["records"] = self._wait_slot_records(
+                    child["handle"]["sandbox_id"], 1, 5.0)
+                fifo, glog, extra = self._child_paths(child, child["records"])
+                child["fifo"] = fifo
+                child["guest_log"] = glog
+                child["fc_extra"] = extra
+                self._fifo_write_line(
+                    fifo, f"GO {ckpt_seq} {pc + 1} fork:{fork_len}")
+            # poll all children concurrently for CHILD_DONE / ASRUN_DONE
+            deadline = time.time() + wait_done_timeout_s(600)
+            while time.time() < deadline:
+                pending = False
+                for child in children:
+                    if child["done"]:
+                        continue
+                    try:
+                        text = child["guest_log"].read_text(errors="replace")
+                    except OSError:
+                        text = ""
+                    if "ASRUN_DONE" in text or "CHILD_DONE" in text:
+                        child["done"] = True
+                        child["done_us"] = int((time.perf_counter() - t0) * 1e6)
+                    else:
+                        pending = True
+                if not pending:
+                    break
+                time.sleep(0.05)
+            cleanup_errors = []
+            per_child = []
+            for child in children:
+                store = child["base"] / "store"
+                store_bytes = du_bytes(store) if store.exists() else 0
+                per_child.append({
+                    "idx": child["idx"], "load_us": child["load_us"],
+                    "done_us": child.get("done_us"),
+                    "store_bytes": store_bytes,
+                    "done": bool(child["done"]),
+                    "pooled": bool((child.get("fc_extra") or {}).get("pooled")),
+                })
+                # preserve child logs in the run dir before cleanup
+                try:
+                    run_dir = self.run_dir / "run"
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    if child["guest_log"].exists():
+                        shutil.copy2(
+                            child["guest_log"],
+                            run_dir / f"guest-{label}-c{child['idx']}.log")
+                    for lf in ("serve.log", "nydusd.log", "fc.log"):
+                        src = child["base"] / "sb" / lf
+                        if src.exists():
+                            shutil.copy2(
+                                src, run_dir /
+                                f"{lf[:-4]}-{label}-c{child['idx']}.log")
+                except OSError:
+                    pass
+                err = self._stop_child(child)
+                if err:
+                    cleanup_errors.append(f"c{child['idx']}: {err}")
+            if cleanup_errors:
+                raise RuntimeError(
+                    "fork child cleanup failed: " + "; ".join(cleanup_errors))
+            latency_us = int((time.perf_counter() - t0) * 1e6)
+            status = "ok" if all(c["done"] for c in per_child) and \
+                all(c["done"] for c in children) else "failed"
+            return {
+                "verb": "fork", "label": label, "n": n,
+                "resume_step": pc + 1, "fork_len": fork_len,
+                "latency_us": latency_us, "status": status,
+                "children": per_child,
+                "store_bytes_delta": sum(c["store_bytes"] for c in per_child),
+                "rss_bytes_delta": 0,
+                "runtime_live_deferred": True,
+                "family_serve": family,
+                "timings_us": receipt.get("timings_us"),
+                "parent_checkpoint": receipt.get("parent_checkpoint"),
+            }
+        finally:
+            for child in children:
+                if child.get("stopped"):
+                    continue
+                recs = child.get("records") or self._slot_records(
+                    child["handle"]["sandbox_id"], 1)
+                if not any(proc.get("status") == "running"
+                           for proc in recs.values()):
+                    continue
+                try:
+                    st = self._request_handle(
+                        f"gate14-fork-{label}-cleanup-{child['idx']}-{os.getpid()}",
+                        child["handle"]["sandbox_id"], 1,
+                        {"kind": "stop"}, timeout=30.0)
+                    if st[1].get("status") != "ok":
+                        self._request_handle(
+                            f"gate14-fork-{label}-kill-{child['idx']}-{os.getpid()}",
+                            child["handle"]["sandbox_id"], 1,
+                            {"kind": "kill"}, timeout=30.0)
+                except Exception:  # noqa: BLE001
+                    pass
+
     def wait_done(self):
         # Parent wait_done tails self.sandbox/guest.log, detects ASRUN_DONE,
         # extracts steps-log.csv and reports a dead FC via self.fc_proc. The
@@ -539,6 +805,17 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
         return super().wait_done()
 
     def teardown(self):
+        for child in self._children:
+            if child.get("stopped"):
+                continue
+            handle = child["handle"]
+            try:
+                self._request_handle(
+                    f"gate14-teardown-child-{child['idx']}-{os.getpid()}",
+                    handle["sandbox_id"], handle["generation"],
+                    {"kind": "stop"}, timeout=30.0)
+            except Exception:  # noqa: BLE001 — best-effort cleanup
+                pass
         if self._created and self._server is not None and \
                 self._server.poll() is None:
             try:
@@ -571,6 +848,18 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
                     shutil.copy2(src, run_dir / name)
                 except OSError:
                     pass
+        for child in self._children:
+            cdir = child.get("base")
+            if cdir is None:
+                continue
+            for lf in ("guest.log", "serve.log", "nydusd.log", "fc.log"):
+                src = cdir / "sb" / lf
+                dst = run_dir / f"{lf[:-4]}-{child['label']}-c{child['idx']}.log"
+                if src.exists() and not dst.exists():
+                    try:
+                        shutil.copy2(src, dst)
+                    except OSError:
+                        pass
         collect_coverage_probes(self.run_dir)
         self._write_teardown_evidence()
         # Remove the cell's sandbox/state/store unless explicitly kept; logs
@@ -599,7 +888,7 @@ class RuntimeFcAdapter(FcAgentvfsAdapter):
                     continue
                 base = os.path.basename(parts[0])
                 if base not in ("firecracker", "nydusd", "memsnap",
-                                "agentvfs-sandbox"):
+                                "memsnap-driver", "agentvfs-sandbox"):
                     continue
                 if any(needle in arg for arg in parts):
                     leaked.append({"pid": pid, "role": base,

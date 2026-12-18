@@ -1578,6 +1578,81 @@ pub struct MemsnapFamilyServe {
     ready: ReadyInfo,
 }
 
+/// Failure returned by [`MemsnapFamilyServe::spawn_with_post_spawn`]. When
+/// post-spawn persistence or readiness fails, cleanup skips/errs killing the
+/// spawned process: `cleanup_confirmed == false` and `serve == Some(partial)`
+/// carrying the still-owned process so the caller can retain its lifetime
+/// pins (or register the partial serve) and retry reaping before releasing
+/// any CAS/GC protection. `cleanup_confirmed == true` means the serve was
+/// reaped and no process remains.
+pub struct FamilyServeSpawnFailure {
+    pub error: RuntimeError,
+    pub cleanup_confirmed: bool,
+    pub cleanup_error: Option<RuntimeError>,
+    pub serve: Option<MemsnapFamilyServe>,
+}
+
+impl From<RuntimeError> for FamilyServeSpawnFailure {
+    fn from(error: RuntimeError) -> Self {
+        Self {
+            error,
+            cleanup_confirmed: true,
+            cleanup_error: None,
+            serve: None,
+        }
+    }
+}
+
+impl From<RuntimeError> for Box<FamilyServeSpawnFailure> {
+    fn from(error: RuntimeError) -> Self {
+        Box::new(FamilyServeSpawnFailure::from(error))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAMILY_SPAWN_KILL_TIMEOUTS: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+    static TEST_FAMILY_READY_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_family_spawn_kill_timeouts(count: u32) {
+    TEST_FAMILY_SPAWN_KILL_TIMEOUTS.with(|remaining| remaining.set(count));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_family_spawn_ready_failure(fail: bool) {
+    TEST_FAMILY_READY_FAILURE.with(|flag| flag.set(fail));
+}
+
+fn kill_after_spawn_failure(
+    supervisor: &mut ProcessSupervisor,
+    handle: ProcessHandle,
+    kill_grace_ms: u64,
+) -> Result<(), RuntimeError> {
+    #[cfg(test)]
+    if TEST_FAMILY_SPAWN_KILL_TIMEOUTS.with(|remaining| {
+        let left = remaining.get();
+        if left > 0 {
+            remaining.set(left - 1);
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(RuntimeError::Timeout {
+            phase: "stop".into(),
+            timeout_ms: kill_grace_ms,
+        });
+    }
+    supervisor
+        .kill(handle, kill_grace_ms)
+        .map(|_| ())
+        .map_err(RuntimeError::from)
+}
+
 impl MemsnapFamilyServe {
     /// Spawn and wait for one family serve. The plan's committed landed
     /// checkpoint is revalidated against `plan.store` before any
@@ -1590,19 +1665,40 @@ impl MemsnapFamilyServe {
     /// removes planned sockets/created dirs and returns a structured error
     /// carrying the bounded log tail.
     pub fn spawn(plan: &ForkFamilyPlan, config: FamilyServeConfig) -> Result<Self, RuntimeError> {
-        Self::spawn_with_post_spawn(plan, config, |_| Ok(()))
+        match Self::spawn_with_post_spawn(plan, config, |_| Ok(())) {
+            Ok(serve) => Ok(serve),
+            Err(failure) => {
+                let FamilyServeSpawnFailure {
+                    error,
+                    cleanup_confirmed,
+                    cleanup_error,
+                    serve,
+                } = *failure;
+                if let Some(serve) = serve {
+                    eprintln!(
+                        "agentvfs: family serve {} standalone spawn cleanup unconfirmed (confirmed={cleanup_confirmed}, cleanup={cleanup_error:?}); dropping partial serve after primary error: {error}",
+                        serve.identity.serve_id
+                    );
+                    drop(serve);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Spawn and wait for one family serve, invoking `post_spawn` immediately
     /// after the process exists and before all-socket readiness is awaited.
     /// The hook lets the Runtime durably persist ownership of the serve
-    /// identity before any readiness/config work; a hook failure kills and
-    /// reaps the child and cleans planned sockets/dirs before returning.
+    /// identity before any readiness/config work; a hook or readiness failure
+    /// attempts kill/reap cleanup and propagates whether that cleanup was
+    /// confirmed. When unconfirmed, the partial serve is returned so the
+    /// caller can retain its lifetime pins and retry reaping before any
+    /// CAS/GC protection is released.
     pub fn spawn_with_post_spawn<F>(
         plan: &ForkFamilyPlan,
         config: FamilyServeConfig,
         post_spawn: F,
-    ) -> Result<Self, RuntimeError>
+    ) -> Result<Self, Box<FamilyServeSpawnFailure>>
     where
         F: FnOnce(ProcessHandle) -> Result<(), RuntimeError>,
     {
@@ -1629,11 +1725,11 @@ impl MemsnapFamilyServe {
         }
         if let Err(error) = preflight {
             remove_created_dirs(&created_dirs);
-            return Err(error);
+            return Err(error.into());
         }
         if let Err(error) = create_log_parent_if_missing(&config.log_path) {
             remove_created_dirs(&created_dirs);
-            return Err(error);
+            return Err(error.into());
         }
 
         let spec = match memsnap_family_serve_spec(
@@ -1645,7 +1741,7 @@ impl MemsnapFamilyServe {
             Ok(spec) => spec,
             Err(error) => {
                 remove_created_dirs(&created_dirs);
-                return Err(error);
+                return Err(error.into());
             }
         };
         let mut supervisor = ProcessSupervisor::new();
@@ -1654,21 +1750,61 @@ impl MemsnapFamilyServe {
             Err(error) => {
                 let _ = remove_planned_sockets(&socket_paths);
                 remove_created_dirs(&created_dirs);
-                return Err(error.to_runtime_error());
+                return Err(error.to_runtime_error().into());
             }
         };
         if let Err(error) = post_spawn(handle) {
-            let _ = supervisor.kill(handle, config.stop_policy.kill_grace_ms.max(1));
+            let kill_grace_ms = config.stop_policy.kill_grace_ms.max(1);
+            let cleanup = kill_after_spawn_failure(&mut supervisor, handle, kill_grace_ms);
             let _ = remove_planned_sockets(&socket_paths);
             remove_created_dirs(&created_dirs);
-            return Err(error);
+            if let Err(cleanup_error) = cleanup {
+                let partial = Self {
+                    supervisor,
+                    handle,
+                    identity: plan.identity.clone(),
+                    child_handles: plan.children.iter().map(|c| c.handle.clone()).collect(),
+                    sockets: plan.socket_pairs(),
+                    socket_paths,
+                    created_dirs,
+                    log_path: config.log_path,
+                    max_log_tail_bytes: config.max_log_tail_bytes,
+                    stop_policy: config.stop_policy,
+                    ready: ReadyInfo {
+                        waited_ms: 0,
+                        attempts: 0,
+                    },
+                };
+                return Err(Box::new(FamilyServeSpawnFailure {
+                    error,
+                    cleanup_confirmed: false,
+                    cleanup_error: Some(cleanup_error),
+                    serve: Some(partial),
+                }));
+            }
+            return Err(Box::new(FamilyServeSpawnFailure {
+                error,
+                cleanup_confirmed: true,
+                cleanup_error: None,
+                serve: None,
+            }));
         }
         let policy = ReadyPolicy::new(config.ready_timeout_ms, FAMILY_SERVE_READY_PHASE)
             .with_poll_interval_ms(config.ready_poll_ms);
         let probe_paths = socket_paths.clone();
-        let ready = supervisor.wait_ready_with(handle, &policy, move |_| {
-            probe_paths.iter().all(|path| is_socket_file(path))
-        });
+        #[cfg(test)]
+        let injected_ready_failure = TEST_FAMILY_READY_FAILURE.with(|flag| flag.replace(false));
+        #[cfg(not(test))]
+        let injected_ready_failure = false;
+        let ready: Result<ReadyInfo, String> = if injected_ready_failure {
+            Err("injected family readiness failure".to_string())
+        } else {
+            supervisor
+                .wait_ready_with(handle, &policy, move |_| {
+                    probe_paths.iter().all(|path| is_socket_file(path))
+                })
+                .map_err(|error| error.to_string())
+        };
         match ready {
             Ok(info) => Ok(Self {
                 supervisor,
@@ -1686,13 +1822,44 @@ impl MemsnapFamilyServe {
             Err(error) => {
                 let tail =
                     read_bounded_family_log_tail(&config.log_path, config.max_log_tail_bytes);
-                let _ = supervisor.kill(handle, config.stop_policy.kill_grace_ms.max(1));
-                let _ = remove_planned_sockets(&socket_paths);
-                remove_created_dirs(&created_dirs);
-                Err(invalid(format!(
+                let error = invalid(format!(
                     "memsnap family serve not ready: {error}; bounded log tail: {}",
                     tail.trim_end()
-                )))
+                ));
+                let kill_grace_ms = config.stop_policy.kill_grace_ms.max(1);
+                let cleanup = kill_after_spawn_failure(&mut supervisor, handle, kill_grace_ms);
+                let _ = remove_planned_sockets(&socket_paths);
+                remove_created_dirs(&created_dirs);
+                if let Err(cleanup_error) = cleanup {
+                    let partial = Self {
+                        supervisor,
+                        handle,
+                        identity: plan.identity.clone(),
+                        child_handles: plan.children.iter().map(|c| c.handle.clone()).collect(),
+                        sockets: plan.socket_pairs(),
+                        socket_paths,
+                        created_dirs,
+                        log_path: config.log_path,
+                        max_log_tail_bytes: config.max_log_tail_bytes,
+                        stop_policy: config.stop_policy,
+                        ready: ReadyInfo {
+                            waited_ms: 0,
+                            attempts: 0,
+                        },
+                    };
+                    return Err(Box::new(FamilyServeSpawnFailure {
+                        error,
+                        cleanup_confirmed: false,
+                        cleanup_error: Some(cleanup_error),
+                        serve: Some(partial),
+                    }));
+                }
+                Err(Box::new(FamilyServeSpawnFailure {
+                    error,
+                    cleanup_confirmed: true,
+                    cleanup_error: None,
+                    serve: None,
+                }))
             }
         }
     }
@@ -1875,11 +2042,22 @@ impl std::fmt::Debug for MemsnapFamilyServe {
 impl Drop for MemsnapFamilyServe {
     fn drop(&mut self) {
         if self.supervisor.is_live(self.handle) {
-            let _ = self
+            if let Err(error) = self
                 .supervisor
-                .kill(self.handle, self.stop_policy.kill_grace_ms.max(1));
+                .kill(self.handle, self.stop_policy.kill_grace_ms.max(1))
+            {
+                eprintln!(
+                    "agentvfs: family serve {} drop kill not confirmed: {error}",
+                    self.identity.serve_id
+                );
+            }
         }
-        let _ = self.cleanup_sockets();
+        if let Err(error) = self.cleanup_sockets() {
+            eprintln!(
+                "agentvfs: family serve {} drop socket cleanup failed: {error}",
+                self.identity.serve_id
+            );
+        }
         self.cleanup_dirs();
     }
 }

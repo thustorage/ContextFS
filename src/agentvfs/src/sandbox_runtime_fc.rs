@@ -72,7 +72,8 @@ use crate::pack_store::{
 };
 use crate::sandbox_runtime_family::{
     plan_fork_family, validate_landed_fork_checkpoint_layered, ChildSocketPair, FamilyServeConfig,
-    ForkFamilyRequest, LandedForkCheckpoint, MemsnapFamilyServe, FAMILY_SERVE_LOG_FILE,
+    FamilyServeSpawnFailure, ForkFamilyPlan, ForkFamilyRequest, LandedForkCheckpoint,
+    MemsnapFamilyServe, FAMILY_SERVE_LOG_FILE,
 };
 use crate::sandbox_runtime_pool::{
     ClaimedFcSlot, FcWarmPool, WarmPoolConfig, WarmPoolError, WarmPoolShape,
@@ -4035,6 +4036,46 @@ fn merge_spawned_process_extra(
     store.write(&record).map_err(RuntimeError::from)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_POST_SPAWN_PERSIST_ERROR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn persist_family_serve_for_children(
+    children: &[ForkChildCall],
+    child_pairs: &[ChildSocketPair],
+    serve_handle: ProcessHandle,
+    serve_id: &str,
+    serve_log: &Path,
+) -> Result<(), RuntimeError> {
+    let extra = json!({
+        "family_serve_id": serve_id,
+        "log": path_string(serve_log),
+    });
+    let mut first_error: Option<RuntimeError> = None;
+    for (child, pair) in children.iter().zip(child_pairs.iter()) {
+        if let Err(error) = merge_spawned_process_extra(
+            &child.handle,
+            &child.paths,
+            "serve",
+            serve_handle,
+            pair.front.clone(),
+            Some(extra.clone()),
+        ) {
+            first_error.get_or_insert(error);
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    #[cfg(test)]
+    if FORCE_POST_SPAWN_PERSIST_ERROR.with(|flag| flag.replace(false)) {
+        return Err(invalid("injected post-spawn persistence failure"));
+    }
+    Ok(())
+}
+
 fn read_cas_truth(
     store_root: &Path,
     parent_layers: &[PathBuf],
@@ -5745,6 +5786,130 @@ impl FirecrackerBackend {
             Ok(false) => FamilyPinRelease::Shared,
             Err(error) => FamilyPinRelease::ShutdownFailed(error),
         }
+    }
+
+    fn spawn_family_serve_for_fork(
+        &self,
+        plan: &ForkFamilyPlan,
+        family_config: FamilyServeConfig,
+        children: &[ForkChildCall],
+        child_pairs: &[ChildSocketPair],
+        child_pins: &[Mutex<Option<LifetimeTargetPins>>],
+    ) -> Result<Arc<FamilyRuntime>, RuntimeError> {
+        let serve_id = plan.identity.serve_id.clone();
+        let serve_log = family_config.log_path.clone();
+        let post_spawn = |serve_handle: ProcessHandle| {
+            persist_family_serve_for_children(
+                children,
+                child_pairs,
+                serve_handle,
+                &serve_id,
+                &serve_log,
+            )
+        };
+        let serve = match MemsnapFamilyServe::spawn_with_post_spawn(
+            plan,
+            family_config,
+            post_spawn,
+        ) {
+            Ok(serve) => serve,
+            Err(failure) => {
+                let FamilyServeSpawnFailure {
+                    error,
+                    cleanup_confirmed,
+                    cleanup_error,
+                    serve,
+                } = *failure;
+                if let Some(partial) = serve {
+                    if let Err(persist_error) = persist_family_serve_for_children(
+                        children,
+                        child_pairs,
+                        partial.handle(),
+                        &serve_id,
+                        &serve_log,
+                    ) {
+                        eprintln!(
+                            "agentvfs: failed to persist retained family serve {serve_id} after spawn failure: {persist_error}"
+                        );
+                    }
+                    if let Some(cleanup_error) = cleanup_error {
+                        eprintln!(
+                            "agentvfs: family serve {serve_id} spawn cleanup unconfirmed (confirmed={cleanup_confirmed}): {cleanup_error}; retaining all child lifetime pins"
+                        );
+                    }
+                    self.retain_unconfirmed_family_spawn(
+                        children,
+                        child_pairs,
+                        child_pins,
+                        partial,
+                    );
+                } else if !cleanup_confirmed {
+                    eprintln!(
+                        "agentvfs: family serve {serve_id} spawn cleanup unconfirmed without a retained partial serve"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let refs: BTreeMap<RuntimeKey, PathBuf> = children
+            .iter()
+            .zip(child_pairs.iter())
+            .map(|(child, pair)| (Self::key(&child.handle), pair.front.clone()))
+            .collect();
+        let family = Arc::new(FamilyRuntime::new(serve, refs));
+        self.register_family(&family);
+        Ok(family)
+    }
+
+    /// Retain a partial family serve whose cleanup after post-spawn/readiness
+    /// failure could not be confirmed reaped. Every child's lifetime target
+    /// pins move into the registered family owner (so they stay live-locked
+    /// and their sidecars on disk), and each pre-created child runtime is
+    /// linked to the shared family so Stop/Recover retries reaping through
+    /// the normal child release path before dropping any pins.
+    fn retain_unconfirmed_family_spawn(
+        &self,
+        children: &[ForkChildCall],
+        child_pairs: &[ChildSocketPair],
+        child_pins: &[Mutex<Option<LifetimeTargetPins>>],
+        partial: MemsnapFamilyServe,
+    ) -> Arc<FamilyRuntime> {
+        let refs: BTreeMap<RuntimeKey, PathBuf> = children
+            .iter()
+            .zip(child_pairs.iter())
+            .map(|(child, pair)| (Self::key(&child.handle), pair.front.clone()))
+            .collect();
+        let family = Arc::new(FamilyRuntime::new(partial, refs));
+        let mut held = Vec::new();
+        for slot in child_pins {
+            if let Some(pins) = lock_unpoisoned(slot).take() {
+                held.push(pins);
+            }
+        }
+        family.hold_pins(held);
+        self.register_family(&family);
+        for (child, pair) in children.iter().zip(child_pairs.iter()) {
+            if let Some(cell) = self.runtime(&child.handle) {
+                let mut runtime = lock_unpoisoned(&cell);
+                runtime.family = Some(Arc::clone(&family));
+                runtime.family_serve_socket = Some(pair.front.clone());
+            } else {
+                match family.release_child(&Self::key(&child.handle)) {
+                    Ok(true) => {
+                        self.unregister_family(&family);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "agentvfs: retained family serve {} for child {} unconfirmed on release: {error}; pins retained",
+                            family.identity().serve_id,
+                            child.handle.sandbox_id.as_str()
+                        );
+                    }
+                }
+            }
+        }
+        family
     }
 
     fn cleanup_uninstalled_live_runtime(
@@ -7679,6 +7844,41 @@ impl FirecrackerBackend {
             .map(|child| ChildSocketPair::for_socket_dir(&child.config.socket_dir))
             .collect::<Result<_, _>>()?;
 
+        let family_prep: Option<(ForkFamilyPlan, FamilyServeConfig)> = if family_mode {
+            let child_handles: Vec<SandboxHandle> =
+                children.iter().map(|child| child.handle.clone()).collect();
+            let committed = vec![parent_checkpoint.clone()];
+            let plan = plan_fork_family(&ForkFamilyRequest {
+                op_id: call.op_id,
+                parent: call.handle,
+                store: &config.store,
+                parent_stores: &parent_layers,
+                state: SandboxState::Running,
+                capture_mode: CaptureMode::LiveDeferred,
+                pending: None,
+                committed_checkpoints: &committed,
+                boundaries_blocked: false,
+                busy: false,
+                checkpoint: &checkpoint,
+                children: &child_handles,
+                child_socket_pairs: &child_pairs,
+            })?;
+            let family_log = config
+                .sandbox_dir
+                .join(format!("fork-{}", plan.identity.serve_id))
+                .join(FAMILY_SERVE_LOG_FILE);
+            let family_config = FamilyServeConfig::from_runtime_limits(
+                memsnap_binary.clone(),
+                family_log,
+                &config.timeouts,
+                &config.kill_escalation,
+            )
+            .with_working_dir(config.sandbox_dir.clone());
+            Some((plan, family_config))
+        } else {
+            None
+        };
+
         // Acquire the child-lifetime exact-target closure pins on every
         // layer (including ancestor checkpoint closure) before the family
         // serve or any child process can read the layered stores. The pins
@@ -7706,69 +7906,15 @@ impl FirecrackerBackend {
             .map(Mutex::new)
             .collect();
 
-        let family_arc: Option<Arc<FamilyRuntime>> = if family_mode {
-            let child_handles: Vec<SandboxHandle> =
-                children.iter().map(|child| child.handle.clone()).collect();
-            let committed = vec![parent_checkpoint.clone()];
-            let plan = plan_fork_family(&ForkFamilyRequest {
-                op_id: call.op_id,
-                parent: call.handle,
-                store: &config.store,
-                parent_stores: &parent_layers,
-                state: SandboxState::Running,
-                capture_mode: CaptureMode::LiveDeferred,
-                pending: None,
-                committed_checkpoints: &committed,
-                boundaries_blocked: false,
-                busy: false,
-                checkpoint: &checkpoint,
-                children: &child_handles,
-                child_socket_pairs: &child_pairs,
-            })?;
-            let family_log = config
-                .sandbox_dir
-                .join(format!("fork-{}", plan.identity.serve_id))
-                .join(FAMILY_SERVE_LOG_FILE);
-            let family_config = FamilyServeConfig::from_runtime_limits(
-                memsnap_binary.clone(),
-                family_log.clone(),
-                &config.timeouts,
-                &config.kill_escalation,
-            )
-            .with_working_dir(config.sandbox_dir.clone());
-            let serve_id = plan.identity.serve_id.clone();
-            let serve_log = family_log.clone();
-            let serve = MemsnapFamilyServe::spawn_with_post_spawn(
+        let family_arc: Option<Arc<FamilyRuntime>> = match family_prep {
+            Some((plan, family_config)) => Some(self.spawn_family_serve_for_fork(
                 &plan,
                 family_config,
-                |serve_handle| {
-                    let extra = json!({
-                        "family_serve_id": serve_id,
-                        "log": path_string(&serve_log),
-                    });
-                    for (child, pair) in children.iter().zip(child_pairs.iter()) {
-                        merge_spawned_process_extra(
-                            &child.handle,
-                            &child.paths,
-                            "serve",
-                            serve_handle,
-                            pair.front.clone(),
-                            Some(extra.clone()),
-                        )?;
-                    }
-                    Ok(())
-                },
-            )?;
-            let refs: BTreeMap<RuntimeKey, PathBuf> = children
-                .iter()
-                .zip(child_pairs.iter())
-                .map(|(child, pair)| (Self::key(&child.handle), pair.front.clone()))
-                .collect();
-            let family = Arc::new(FamilyRuntime::new(serve, refs));
-            self.register_family(&family);
-            Some(family)
-        } else {
-            None
+                children,
+                &child_pairs,
+                &child_pins,
+            )?),
+            None => None,
         };
 
         // Serial pre-stop of every pre-created nydusd (SIGKILL, no SIGTERM
@@ -10658,6 +10804,434 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    struct FamilySpawnPinCase {
+        dir: PathBuf,
+        store: PathBuf,
+        base_commit: Hash,
+        target_commit: Hash,
+        target_tree: Hash,
+        plan: ForkFamilyPlan,
+        children: Vec<ForkChildCall>,
+        child_pairs: Vec<ChildSocketPair>,
+        runtimes: Vec<SandboxRuntime>,
+        child_pins: Vec<Mutex<Option<LifetimeTargetPins>>>,
+        pin_files: Vec<PathBuf>,
+        owner_dirs: Vec<PathBuf>,
+        fake_serve: PathBuf,
+        family_log: PathBuf,
+    }
+
+    impl Drop for FamilySpawnPinCase {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn family_spawn_pin_case(name: &str) -> FamilySpawnPinCase {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = helper_temp_dir(name);
+        let store = dir.join("pstore");
+        fs::create_dir_all(&store).expect("create fixture store");
+        fs::write(store.join("version"), b"2\n").expect("write fixture version");
+        let objects = ObjectStore::new_pack(&store);
+        objects.init_layout().expect("init fixture store");
+        let mut mem = MemStore::open(&store).expect("open fixture mem store");
+        let base_tree = objects
+            .write_tree(&crate::tree_serialize::serialize_tree_v1(&[]))
+            .expect("write base tree");
+        let target_tree = objects
+            .write_tree(&crate::tree_serialize::serialize_tree_v2(&[]))
+            .expect("write target tree");
+        let base_commit = objects
+            .write_commit(&Commit::new(base_tree, Vec::new(), 1))
+            .expect("write base commit");
+        let page_size = crate::memsnap::PAGE_SIZE as usize;
+        let chunk = |fill: u8| {
+            let page = vec![fill; page_size];
+            let mut body = (page_size as u64).to_le_bytes().to_vec();
+            body.extend_from_slice(&page);
+            body
+        };
+        let _zero = mem
+            .write_record(b"chunk", &chunk(0))
+            .expect("write zero chunk");
+        let page_hash = mem
+            .write_record(b"chunk", &chunk(0x11))
+            .expect("write page chunk");
+        let vmstate = b"family-spawn-vmstate";
+        let mut tail = (vmstate.len() as u64).to_le_bytes().to_vec();
+        tail.extend_from_slice(vmstate);
+        let tail_hash = mem.write_record(b"mtail", &tail).expect("write tail");
+        let manifest = crate::memsnap::Manifest {
+            version: crate::memsnap::MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![crate::memsnap::BlockManifest {
+                name: b"fc-mem".to_vec(),
+                used_length: page_size as u64,
+                page_hashes: vec![page_hash],
+            }],
+            tail_hash,
+            branch: "main".into(),
+            fs_root: target_tree,
+        };
+        let manifest_body =
+            crate::memsnap::encode_manifest(&manifest).expect("encode fixture manifest");
+        let target_manifest = mem
+            .write_record(b"mman", &manifest_body)
+            .expect("write manifest");
+        mem.note_mem_anchor(&target_tree, &target_manifest)
+            .expect("note fixture anchor");
+        mem.commit().expect("commit fixture mem");
+        drop(mem);
+        let mut target_commit_obj = Commit::new(target_tree, vec![base_commit], 2);
+        target_commit_obj.runtime_snapshot_ref = Some(target_manifest);
+        target_commit_obj.runtime_compat = Some(RuntimeCompat::new(
+            "firecracker",
+            "1.17.0",
+            page_size as u64,
+            1,
+            "machine",
+        ));
+        let target_commit = objects
+            .write_commit(&target_commit_obj)
+            .expect("write target commit");
+        objects
+            .write_ref("main", &target_commit)
+            .expect("write fixture main ref");
+        drop(objects);
+        let checkpoint = CheckpointRef {
+            commit: target_commit,
+            manifest: Some(target_manifest),
+            generation: 1,
+        };
+        let landed = validate_landed_fork_checkpoint_layered(&store, &[], &checkpoint)
+            .expect("fixture checkpoint validates");
+        let parent = SandboxHandle {
+            sandbox_id: crate::sandbox_runtime::SandboxId::new("sb-fsp-parent").unwrap(),
+            generation: 1,
+        };
+        let child_handles: Vec<SandboxHandle> = (0..2)
+            .map(|index| SandboxHandle {
+                sandbox_id: crate::sandbox_runtime::SandboxId::new(format!("sb-fsp-c{index}"))
+                    .unwrap(),
+                generation: 1,
+            })
+            .collect();
+        let child_pairs: Vec<ChildSocketPair> = (0..2)
+            .map(|index| {
+                ChildSocketPair::for_socket_dir(&dir.join(format!("s{index}")))
+                    .expect("fixture child socket pair")
+            })
+            .collect();
+        let op_id = crate::sandbox_runtime::OperationId::new("op-fsp").unwrap();
+        let committed = vec![checkpoint.clone()];
+        let plan = plan_fork_family(&ForkFamilyRequest {
+            op_id: &op_id,
+            parent: &parent,
+            store: &store,
+            parent_stores: &[],
+            state: SandboxState::Running,
+            capture_mode: CaptureMode::LiveDeferred,
+            pending: None,
+            committed_checkpoints: &committed,
+            boundaries_blocked: false,
+            busy: false,
+            checkpoint: &landed,
+            children: &child_handles,
+            child_socket_pairs: &child_pairs,
+        })
+        .expect("fixture family plan");
+        let mut children = Vec::new();
+        let mut runtimes = Vec::new();
+        let mut child_pins = Vec::new();
+        let mut owner_dirs = Vec::new();
+        for (index, handle) in child_handles.iter().enumerate() {
+            let base = dir.join(format!("c{index}"));
+            let mut config = helper_live_config(&base, 200);
+            config.store = store.clone();
+            let (runtime, paths, _media) = helper_runtime(&base, &config);
+            let pins = LifetimeTargetPins::acquire(
+                &config,
+                &[],
+                "fork",
+                target_commit,
+                target_manifest,
+            )
+            .expect("acquire fixture child pins");
+            child_pins.push(Mutex::new(Some(pins)));
+            owner_dirs.push(config.sandbox_dir.join(TARGET_PIN_OWNER_DIR));
+            children.push(ForkChildCall {
+                handle: handle.clone(),
+                config,
+                paths,
+                parent_store_layers: Vec::new(),
+            });
+            runtimes.push(runtime);
+        }
+        let pin_files: Vec<PathBuf> = fs::read_dir(store.join(PINS_DIR))
+            .expect("read fixture pins")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("runtime-"))
+            })
+            .collect();
+        assert_eq!(pin_files.len(), 2, "fixture pins");
+        let fake_serve = dir.join("fake-family-serve.sh");
+        fs::write(&fake_serve, "#!/bin/sh\nexec sleep 60\n").expect("write fake serve");
+        fs::set_permissions(&fake_serve, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake serve");
+        let family_log = dir.join("family-serve.log");
+        FamilySpawnPinCase {
+            dir,
+            store,
+            base_commit,
+            target_commit,
+            target_tree,
+            plan,
+            children,
+            child_pairs,
+            runtimes,
+            child_pins,
+            pin_files,
+            owner_dirs,
+            fake_serve,
+            family_log,
+        }
+    }
+
+    fn family_spawn_stop_child(
+        backend: &FirecrackerBackend,
+        case: &FamilySpawnPinCase,
+        index: usize,
+    ) -> Result<BackendStopOutcome, RuntimeError> {
+        let child = &case.children[index];
+        let op_id = crate::sandbox_runtime::OperationId::new(format!("stop-fsp-{index}")).unwrap();
+        let media = sandbox_media_paths(&child.config);
+        let call = BackendCall {
+            op_id: &op_id,
+            handle: &child.handle,
+            config: &child.config,
+            paths: &child.paths,
+            last_published: None,
+            committed_checkpoints: &[],
+            parent_store_layers: &[],
+        };
+        backend.stop_or_kill_live(&call, &child.config, &child.paths, &media)
+    }
+
+    fn assert_family_spawn_gc_refused(store: &Path, target_commit: &Hash) {
+        let writer = ObjectStore::new_pack(store);
+        writer.init_layout().expect("init gc writer");
+        let refs = writer.list_refs().expect("list fixture refs");
+        if refs.iter().any(|(name, target)| name != "main" && target == target_commit) {
+            for (name, target) in refs {
+                if name != "main" && &target == target_commit {
+                    assert!(writer.delete_ref(&name).expect("delete target ref"));
+                }
+            }
+        }
+        let error = writer
+            .gc(true)
+            .expect_err("live family spawn pins must refuse GC");
+        let text = error.to_string();
+        assert!(
+            text.contains("gc refused") && text.contains("live child pin"),
+            "unexpected gc refusal: {text}"
+        );
+    }
+
+    fn run_family_spawn_kill_timeout_case(name: &str, post_spawn_failure: bool) {
+        let mut case = family_spawn_pin_case(name);
+        let backend = FirecrackerBackend::new();
+        for (child, runtime) in case.children.iter().zip(case.runtimes.drain(..)) {
+            backend.insert_runtime(&child.handle, runtime);
+        }
+        let config = FamilyServeConfig::new(&case.fake_serve, &case.family_log)
+            .with_ready_timeout_ms(120)
+            .with_poll_interval_ms(10)
+            .with_stop_policy(
+                StopPolicy::default()
+                    .with_term_grace_ms(100)
+                    .with_kill_grace_ms(300),
+            )
+            .with_working_dir(&case.dir);
+        if post_spawn_failure {
+            FORCE_POST_SPAWN_PERSIST_ERROR.with(|flag| flag.set(true));
+        } else {
+            crate::sandbox_runtime_family::set_test_family_spawn_ready_failure(true);
+        }
+        crate::sandbox_runtime_family::set_test_family_spawn_kill_timeouts(1);
+        let error = match backend.spawn_family_serve_for_fork(
+            &case.plan,
+            config,
+            &case.children,
+            &case.child_pairs,
+            &case.child_pins,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("injected family spawn failure unexpectedly succeeded"),
+        };
+        if post_spawn_failure {
+            assert!(
+                error.to_string().contains("injected post-spawn persistence failure"),
+                "unexpected post-spawn error: {error}"
+            );
+        } else {
+            assert!(
+                error.to_string().contains("memsnap family serve not ready"),
+                "unexpected readiness error: {error}"
+            );
+        }
+        for slot in &case.child_pins {
+            assert!(
+                lock_unpoisoned(slot).is_none(),
+                "all child lifetime pins must move into the retained family owner"
+            );
+        }
+        let family = {
+            let families = lock_unpoisoned(&backend.families);
+            assert_eq!(families.len(), 1, "retained family must be registered");
+            families
+                .values()
+                .next()
+                .cloned()
+                .expect("registered retained family")
+        };
+        assert_eq!(
+            family.held_owner_paths().len(),
+            2,
+            "every child sidecar must be retained by family"
+        );
+        let serve_identity = family.process_identity();
+        assert!(
+            matches!(
+                observe_process(&serve_identity).expect("observe partial serve"),
+                ProcessObservation::Running { .. }
+            ),
+            "injected cleanup kill timeout must leave the partial serve alive"
+        );
+        for pin in &case.pin_files {
+            assert!(
+                pin.is_file() && test_pin_live_locked(pin),
+                "lifetime pin must stay live-locked: {}",
+                pin.display()
+            );
+        }
+        for (child, owner_dir) in case.children.iter().zip(case.owner_dirs.iter()) {
+            assert!(
+                fs::read_dir(owner_dir)
+                    .map(|mut entries| entries.next().is_some())
+                    .unwrap_or(false),
+                "child pin owner sidecar must remain: {}",
+                owner_dir.display()
+            );
+            let records = read_persisted_processes(&child.paths);
+            assert!(
+                records.iter().any(|record| {
+                    record.role == "serve" && record.identity == Some(serve_identity)
+                }),
+                "persisted serve identity must be recorded for child {}",
+                child.handle.sandbox_id.as_str()
+            );
+            let cell = backend
+                .runtime(&child.handle)
+                .expect("pre-created child runtime retained");
+            assert!(
+                lock_unpoisoned(&cell).family.is_some(),
+                "pre-created child runtime must be linked to the retained family"
+            );
+        }
+        {
+            let writer = ObjectStore::new_pack(&case.store);
+            writer.init_layout().expect("init target-ref writer");
+            writer
+                .write_ref("main", &case.base_commit)
+                .expect("move main ref to base");
+            drop(writer);
+        }
+        assert_family_spawn_gc_refused(&case.store, &case.target_commit);
+
+        family_spawn_stop_child(&backend, &case, 0).expect("stop first child");
+        assert!(
+            matches!(
+                observe_process(&serve_identity).expect("observe shared partial serve"),
+                ProcessObservation::Running { .. }
+            ),
+            "partial family serve must remain until the final child release"
+        );
+        for pin in &case.pin_files {
+            assert!(
+                pin.is_file() && test_pin_live_locked(pin),
+                "pin must stay live-locked after first child stop: {}",
+                pin.display()
+            );
+        }
+        for owner_dir in &case.owner_dirs {
+            assert!(
+                fs::read_dir(owner_dir)
+                    .map(|mut entries| entries.next().is_some())
+                    .unwrap_or(false),
+                "sidecar must remain after first child stop: {}",
+                owner_dir.display()
+            );
+        }
+        assert_family_spawn_gc_refused(&case.store, &case.target_commit);
+
+        family_spawn_stop_child(&backend, &case, 1).expect("stop last child retries serve reaping");
+        assert!(
+            wait_until_ms(Duration::from_secs(2), || {
+                matches!(
+                    observe_process(&serve_identity),
+                    Ok(ProcessObservation::Gone) | Ok(ProcessObservation::PidReused { .. })
+                )
+            }),
+            "retry stop must reap the retained partial serve"
+        );
+        assert!(
+            lock_unpoisoned(&backend.families).is_empty(),
+            "confirmed family shutdown must unregister the retained family"
+        );
+        for pin in &case.pin_files {
+            assert!(!pin.exists(), "pin must be removed after confirmed reap");
+        }
+        for owner_dir in &case.owner_dirs {
+            assert!(!owner_dir.exists(), "owner sidecar dir must be removed");
+        }
+        let writer = ObjectStore::new_pack(&case.store);
+        writer.init_layout().expect("init final gc writer");
+        writer
+            .gc(true)
+            .expect("GC must succeed once retained pins are released");
+        drop(writer);
+        let reader =
+            ObjectStore::new_pack_read_only(&case.store).expect("open fixture store read-only");
+        assert!(reader.object_exists(&case.base_commit));
+        assert!(
+            !reader.object_exists(&case.target_commit),
+            "unreachable target commit must be reclaimed after retry"
+        );
+        assert!(
+            !reader.object_exists(&case.target_tree),
+            "unreachable target tree must be reclaimed after retry"
+        );
+    }
+
+    #[test]
+    fn family_spawn_post_spawn_kill_timeout_retains_pins_gc_and_stop_retry() {
+        run_family_spawn_kill_timeout_case("fsp-post", true);
+    }
+
+    #[test]
+    fn family_spawn_readiness_kill_timeout_retains_pins_gc_and_stop_retry() {
+        run_family_spawn_kill_timeout_case("fsp-ready", false);
     }
 
 }

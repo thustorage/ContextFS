@@ -1,10 +1,10 @@
-//! `agentvfs-sandbox`: UDS Runtime service binary (Phase 1 `fs_only` plus
-//! Phase 2 single-sandbox live-deferred checkpoint/land/restore/rollback).
+//! `agentvfs-sandbox`: UDS Runtime service binary (Phase 1 `fs_only`, Phase
+//! 2 live-deferred checkpoint/land/restore/rollback, and Phase 3 fork).
 //!
 //! `serve` runs the synchronous line-JSON runtime control server on a `0600`
 //! Unix socket; the remaining forms are a one-shot newline-JSON client
-//! (including `land`/`force-land` and `restore`/`rollback --mode restore`
-//! generation receipts).
+//! (including `land`/`force-land`, `restore`/`rollback --mode restore`
+//! generation receipts, and typed `fork` receipts).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,7 @@ fn usage() -> String {
         "       agentvfs-sandbox --socket PATH <status|start|checkpoint|stop|kill|recover> --sandbox-id ID --generation N [--op-id ID]",
         "       agentvfs-sandbox --socket PATH rollback --sandbox-id ID --generation N --target-commit HEX --target-generation N [--target-manifest HEX] [--mode inplace|restore] [--op-id ID]",
         "       agentvfs-sandbox --socket PATH restore --sandbox-id ID --generation N --target-commit HEX --target-generation N --target-manifest HEX [--op-id ID]",
+        "       agentvfs-sandbox --socket PATH fork --sandbox-id ID --generation N --parent-commit HEX --parent-generation N --parent-manifest HEX --children ID:GEN[,ID:GEN...] [--op-id ID]",
         "       agentvfs-sandbox --socket PATH (land|force-land) --sandbox-id ID --generation N --op-id ID --manifest HEX --depth N [--force]",
     ]
     .join("\n")
@@ -311,6 +312,56 @@ fn client_line(op: &str, args: &[String]) -> Result<String, String> {
                         "manifest": target_manifest,
                         "generation": target_generation,
                     },
+                }),
+            )
+        }
+        "fork" => {
+            reject_unknown_flags(
+                &flags,
+                &[
+                    "--sandbox-id",
+                    "--generation",
+                    "--op-id",
+                    "--parent-commit",
+                    "--parent-generation",
+                    "--parent-manifest",
+                    "--children",
+                ],
+            )?;
+            let parent_commit = require_flag(&flags, "--parent-commit")?;
+            let parent_generation = parse_u64_flag(&flags, "--parent-generation")?;
+            let parent_manifest = require_flag(&flags, "--parent-manifest")?;
+            let children_flag = require_flag(&flags, "--children")?;
+            let mut children = Vec::new();
+            for token in children_flag.split(',').filter(|part| !part.is_empty()) {
+                let Some((id, generation)) = token.rsplit_once(':') else {
+                    return Err(format!(
+                        "--children entry {token:?} must be ID:GEN"
+                    ));
+                };
+                if id.is_empty() {
+                    return Err(format!("--children entry {token:?} has an empty id"));
+                }
+                let generation = generation.parse::<u64>().map_err(|error| {
+                    format!("--children generation in {token:?} must be an unsigned integer: {error}")
+                })?;
+                children.push(json!({"sandbox_id": id, "generation": generation}));
+            }
+            if children.is_empty() {
+                return Err("--children must name at least one ID:GEN".into());
+            }
+            build_request(
+                &op_id,
+                &sandbox_id,
+                generation,
+                json!({
+                    "kind": "fork",
+                    "parent": {
+                        "commit": parent_commit,
+                        "manifest": parent_manifest,
+                        "generation": parent_generation,
+                    },
+                    "children": children,
                 }),
             )
         }

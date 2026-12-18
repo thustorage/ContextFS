@@ -36,6 +36,7 @@ use agentvfs::sandbox_runtime::{
 };
 use agentvfs::sandbox_runtime_family::{
     plan_fork_family, read_bounded_family_log_tail, validate_landed_fork_checkpoint,
+    validate_landed_fork_checkpoint_layered,
     ChildSocketPair, FamilyServeConfig, ForkChildOutcome, ForkFamilyPlan, ForkFamilyRequest,
     LandedForkCheckpoint, MemsnapFamilyServe, MAX_FAMILY_SERVE_LOG_TAIL_BYTES,
     MAX_FORK_FAMILY_CHILDREN, MAX_FORK_FAMILY_GENERATION,
@@ -423,11 +424,12 @@ fn plan_for(
         fixture.diff_checkpoint.clone(),
     ];
     let parent = handle("sb-parent", 1);
+    let parent_stores: Vec<PathBuf> = parent_store.map(Path::to_path_buf).into_iter().collect();
     plan_fork_family(&ForkFamilyRequest {
         op_id: &op_id(),
         parent: &parent,
         store: &fixture.store,
-        parent_store,
+        parent_stores: &parent_stores,
         state: SandboxState::Running,
         capture_mode: CaptureMode::LiveDeferred,
         pending: None,
@@ -609,7 +611,7 @@ fn landed_root_and_sparse_diff_validate_and_plan_ordered_pairs() {
         op_id: &OperationId::new("op-other").unwrap(),
         parent: &parent,
         store: &fixture.store,
-        parent_store: None,
+        parent_stores: &[],
         state: SandboxState::Running,
         capture_mode: CaptureMode::LiveDeferred,
         pending: None,
@@ -649,14 +651,14 @@ fn plan_request_builds_from_operation_context_with_parent_store() {
         &op,
         &parent,
         &fixture.store,
-        Some(&parent_store),
+        std::slice::from_ref(&parent_store),
         &context,
         &checkpoint,
         &children,
         &pairs,
     );
     let plan = plan_fork_family(&request).expect("plan from OperationContext");
-    assert_eq!(plan.parent_store, Some(parent_store));
+    assert_eq!(plan.parent_stores, vec![parent_store]);
     assert_eq!(plan.store, fixture.store);
     assert_eq!(plan.children[0].handle, children[0]);
     assert_eq!(plan.identity.manifest, fixture.root_manifest);
@@ -732,7 +734,7 @@ fn plan_rejects_fs_only_pending_busy_state_and_uncommitted_parent() {
             op_id: &op_id(),
             parent: &parent,
             store: &fixture.store,
-            parent_store: None,
+            parent_stores: &[],
             state,
             capture_mode,
             pending,
@@ -1066,7 +1068,7 @@ fn plan_bounds_children_handles_generations_and_socket_collisions() {
             op_id: &op_id(),
             parent: &parent,
             store: &fixture.store,
-            parent_store: None,
+            parent_stores: &[],
             state: SandboxState::Running,
             capture_mode: CaptureMode::LiveDeferred,
             pending: None,
@@ -1196,7 +1198,7 @@ fn plan_bounds_children_handles_generations_and_socket_collisions() {
         Some(&parent_store),
     )
     .expect("distinct parent_store plans");
-    assert_eq!(plan.parent_store, Some(parent_store));
+    assert_eq!(plan.parent_stores, vec![parent_store]);
     let err = plan_for(
         &fixture,
         &checkpoint,
@@ -1240,7 +1242,7 @@ fn relative_store_paths_are_rejected_at_validation_plan_spec_and_spawn() {
         op_id: &op_id(),
         parent: &parent,
         store: &relative_store,
-        parent_store: None,
+        parent_stores: &[],
         state: SandboxState::Running,
         capture_mode: CaptureMode::LiveDeferred,
         pending: None,
@@ -1258,7 +1260,7 @@ fn relative_store_paths_are_rejected_at_validation_plan_spec_and_spawn() {
     assert!(!relative_parent.is_absolute());
     let relative_parent_request = ForkFamilyRequest {
         store: &fixture.store,
-        parent_store: Some(&relative_parent),
+        parent_stores: std::slice::from_ref(&relative_parent),
         ..relative_request
     };
     let err = plan_fork_family(&relative_parent_request)
@@ -1299,7 +1301,7 @@ fn relative_store_paths_are_rejected_at_validation_plan_spec_and_spawn() {
     assert_paths_absent(&plan.socket_paths());
 
     plan.store = fixture.store.clone();
-    plan.parent_store = Some(relative_parent.clone());
+    plan.parent_stores = vec![relative_parent.clone()];
     assert_absolute_store_rejected(plan.validate().expect_err("relative plan parent_store"));
     let err = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(
         &plan,
@@ -2290,4 +2292,326 @@ fn family_serve_child_outcomes_are_explicit_and_bounded() {
     file.flush().unwrap();
     let tail = read_bounded_family_log_tail(&log, MAX_FAMILY_SERVE_LOG_TAIL_BYTES * 4);
     assert!(tail.len() <= MAX_FAMILY_SERVE_LOG_TAIL_BYTES);
+}
+
+fn seed_sparse_diff_depth(
+    mem: &mut MemStore,
+    depth: u32,
+    parent_manifest: Hash,
+    fs_root: Hash,
+    branch: &str,
+    fills: &[u8],
+    vmstate: &[u8],
+) -> (Hash, Hash) {
+    mem.write_record(b"chunk", &zero_body())
+        .expect("zero chunk");
+    let mut nonzero_runs = Vec::new();
+    let mut zero_runs = Vec::new();
+    let mut hashes = Vec::new();
+    for (slot, fill) in fills.iter().enumerate() {
+        if *fill == 0 {
+            if zero_runs
+                .last()
+                .is_some_and(|r: &SparseRun| r.start + r.len == slot as u64)
+            {
+                zero_runs.last_mut().unwrap().len += 1;
+            } else {
+                zero_runs.push(SparseRun {
+                    start: slot as u64,
+                    len: 1,
+                });
+            }
+        } else {
+            let hash = mem
+                .write_record(b"chunk", &chunk_body(&fill_page(*fill, slot as u8)))
+                .expect("diff chunk");
+            if nonzero_runs
+                .last()
+                .is_some_and(|r: &SparseRun| r.start + r.len == slot as u64)
+            {
+                nonzero_runs.last_mut().unwrap().len += 1;
+            } else {
+                nonzero_runs.push(SparseRun {
+                    start: slot as u64,
+                    len: 1,
+                });
+            }
+            hashes.push(hash);
+        }
+    }
+    let tail_hash = mem
+        .write_record(b"mtail", &tail_body(vmstate))
+        .expect("diff mtail");
+    let sparse = SparseManifest {
+        depth,
+        parent: parent_manifest,
+        section_id: depth,
+        instance_id: depth + 1,
+        version_id: depth + 2,
+        block: SparseBlock {
+            name: b"fc-mem".to_vec(),
+            used_length: (fills.len() * PAGE) as u64,
+            nonzero_runs,
+            hashes,
+            zero_runs,
+        },
+        tail_hash,
+        branch: branch.to_string(),
+        fs_root,
+    };
+    let mbody = encode_sparse_manifest(&sparse).expect("encode sparse manifest");
+    let mhash = mem.write_record(b"mman", &mbody).expect("diff mman");
+    mem.note_mem_anchor(&fs_root, &mhash).expect("anchor diff");
+    mem.commit().expect("commit diff");
+    (mhash, tail_hash)
+}
+
+#[test]
+fn layered_validate_and_plan_accept_parent_layer_manifests_and_nested_chain() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("layered-family");
+    let parent_store = dir.join("parent-store");
+    let child_store = dir.join("child-store");
+    let grand_store = dir.join("grand-store");
+    let mem_bytes = (3 * PAGE) as u64;
+
+    let parent_tree = Hash([0x10; 32]);
+    let child_tree = Hash([0x20; 32]);
+    let grand_tree = Hash([0x30; 32]);
+    let (parent_commit, parent_manifest) = {
+        let (objects, mut mem) = init_pack_store(&parent_store);
+        let (manifest, _tail) = seed_dense_manifest(
+            &mut mem,
+            parent_tree,
+            "main",
+            &[0x11, 0x22, 0x33],
+            b"parent-vmstate",
+        );
+        let commit = write_commit(
+            &objects,
+            "main",
+            parent_tree,
+            Vec::new(),
+            manifest,
+            mem_bytes,
+            1,
+        );
+        (commit, manifest)
+    };
+
+    let (child_commit, child_manifest) = {
+        let (objects, mut mem) = init_pack_store(&child_store);
+        let (manifest, _tail) = seed_sparse_diff_depth(
+            &mut mem,
+            1,
+            parent_manifest,
+            child_tree,
+            "main",
+            &[0x44, 0x00, 0x00],
+            b"child-vmstate",
+        );
+        let commit = write_commit(
+            &objects,
+            "main",
+            child_tree,
+            vec![parent_commit],
+            manifest,
+            mem_bytes,
+            2,
+        );
+        (commit, manifest)
+    };
+
+    let (grand_commit, grand_manifest) = {
+        let (objects, mut mem) = init_pack_store(&grand_store);
+        let (manifest, _tail) = seed_sparse_diff_depth(
+            &mut mem,
+            2,
+            child_manifest,
+            grand_tree,
+            "main",
+            &[0x00, 0x55, 0x00],
+            b"grand-vmstate",
+        );
+        let commit = write_commit(
+            &objects,
+            "main",
+            grand_tree,
+            vec![child_commit],
+            manifest,
+            mem_bytes,
+            3,
+        );
+        (commit, manifest)
+    };
+
+    // A parent-layer commit/manifest validates only when its parent layer is
+    // supplied; single-store validation fails closed.
+    let parent_checkpoint = CheckpointRef {
+        commit: parent_commit,
+        manifest: Some(parent_manifest),
+        generation: 1,
+    };
+    assert!(validate_landed_fork_checkpoint(&child_store, &parent_checkpoint).is_err());
+    let parent_validated = validate_landed_fork_checkpoint_layered(
+        &child_store,
+        std::slice::from_ref(&parent_store),
+        &parent_checkpoint,
+    )
+    .expect("parent-layer manifest validates through the child layer");
+    assert_eq!(parent_validated.manifest(), parent_manifest);
+    assert_eq!(parent_validated.tree(), parent_tree);
+
+    // Nested two-layer chain: grandchild manifest -> child manifest -> parent
+    // manifest and chunks across all three stores.
+    let grand_checkpoint = CheckpointRef {
+        commit: grand_commit,
+        manifest: Some(grand_manifest),
+        generation: 1,
+    };
+    let grand_layers = vec![child_store.clone(), parent_store.clone()];
+    assert!(validate_landed_fork_checkpoint(&grand_store, &grand_checkpoint).is_err());
+    let grand_validated = validate_landed_fork_checkpoint_layered(
+        &grand_store,
+        &grand_layers,
+        &grand_checkpoint,
+    )
+    .expect("nested layered manifest validates");
+    assert_eq!(grand_validated.manifest(), grand_manifest);
+    assert_eq!(grand_validated.manifest_depth(), 2);
+    // Missing parent layer fails closed.
+    assert!(validate_landed_fork_checkpoint_layered(
+        &grand_store,
+        std::slice::from_ref(&child_store),
+        &grand_checkpoint
+    )
+    .is_err());
+
+    let pairs = make_pairs(&dir, 1);
+    let children = [handle("sb-grand-child", 1)];
+    let parent = handle("sb-grand-parent", 1);
+    let committed = vec![grand_checkpoint.clone()];
+    let request = ForkFamilyRequest {
+        op_id: &op_id(),
+        parent: &parent,
+        store: &grand_store,
+        parent_stores: &grand_layers,
+        state: SandboxState::Running,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: None,
+        committed_checkpoints: &committed,
+        boundaries_blocked: false,
+        busy: false,
+        checkpoint: &grand_validated,
+        children: &children,
+        child_socket_pairs: &pairs,
+    };
+    let plan = plan_fork_family(&request).expect("nested layered family plan");
+    assert_eq!(plan.parent_stores, grand_layers);
+    let bin = memsnap_binary();
+    let log = dir.join("serve-family.log");
+    let spec = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(
+        &plan, &bin, &log, None,
+    )
+    .expect("layered spec");
+    let args: Vec<String> = spec
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let store_pos = args.iter().position(|a| a == "--store").unwrap();
+    assert_eq!(args[store_pos + 1], grand_store.display().to_string());
+    assert_eq!(args[store_pos + 2], "--parent-store");
+    assert_eq!(args[store_pos + 3], child_store.display().to_string());
+    assert_eq!(args[store_pos + 4], "--parent-store");
+    assert_eq!(args[store_pos + 5], parent_store.display().to_string());
+
+    // Spawn validates the layered checkpoint against the supplied chain
+    // before touching sockets/logs; a missing layer fails closed.
+    let mut missing_layer_plan = plan.clone();
+    missing_layer_plan.parent_stores = vec![dir.join("absent-layer")];
+    let err = MemsnapFamilyServe::spawn(
+        &missing_layer_plan,
+        serve_config(&bin, &log),
+    )
+    .expect_err("missing parent layer must fail spawn validation");
+    assert!(
+        err.to_string().contains("fork parent memory store")
+            || err.to_string().contains("open fork parent")
+            || err.to_string().contains("manifest"),
+        "{err}"
+    );
+    assert!(!log.exists(), "rejected layered spawn must not create a log");
+    assert_paths_absent(&plan.socket_paths());
+    let _ = (parent_commit, child_commit, grand_manifest);
+}
+
+#[test]
+fn family_serve_spec_emits_repeated_parent_stores() {
+    let _guard = serial_guard();
+    let fixture = store_fixture("spec-repeated-parents");
+    let checkpoint = validate_landed_fork_checkpoint(&fixture.store, &fixture.root_checkpoint)
+        .expect("validate root");
+    let pairs = make_pairs(&fixture.dir, 2);
+    let children = vec![handle("sb-c0", 1), handle("sb-c1", 1)];
+    let parent = handle("sb-parent", 1);
+    let committed = vec![fixture.root_checkpoint.clone()];
+    let parent_a = fixture.dir.join("parent-a");
+    let parent_b = fixture.dir.join("parent-b");
+    let parents = vec![parent_a.clone(), parent_b.clone()];
+    let plan = plan_fork_family(&ForkFamilyRequest {
+        op_id: &op_id(),
+        parent: &parent,
+        store: &fixture.store,
+        parent_stores: &parents,
+        state: SandboxState::Running,
+        capture_mode: CaptureMode::LiveDeferred,
+        pending: None,
+        committed_checkpoints: &committed,
+        boundaries_blocked: false,
+        busy: false,
+        checkpoint: &checkpoint,
+        children: &children,
+        child_socket_pairs: &pairs,
+    })
+    .expect("repeated layered plan");
+    assert_eq!(plan.parent_stores, vec![parent_a.clone(), parent_b.clone()]);
+    let bin = memsnap_binary();
+    let log = fixture.dir.join("serve-family.log");
+    let spec = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(
+        &plan, &bin, &log, None,
+    )
+    .expect("spec");
+    let args: Vec<String> = spec
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let store_pos = args.iter().position(|a| a == "--store").unwrap();
+    assert_eq!(args[store_pos + 2], "--parent-store");
+    assert_eq!(args[store_pos + 3], parent_a.display().to_string());
+    assert_eq!(args[store_pos + 4], "--parent-store");
+    assert_eq!(args[store_pos + 5], parent_b.display().to_string());
+    // Duplicate parent layer rejected.
+    let dup = vec![parent_a.clone(), parent_a.clone()];
+    let err = plan_fork_family(&ForkFamilyRequest {
+        parent_stores: &dup,
+        ..ForkFamilyRequest {
+            op_id: &op_id(),
+            parent: &parent,
+            store: &fixture.store,
+            parent_stores: &parents,
+            state: SandboxState::Running,
+            capture_mode: CaptureMode::LiveDeferred,
+            pending: None,
+            committed_checkpoints: &committed,
+            boundaries_blocked: false,
+            busy: false,
+            checkpoint: &checkpoint,
+            children: &children,
+            child_socket_pairs: &pairs,
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(err, RuntimeError::InvalidRequest { .. }), "{err:?}");
 }

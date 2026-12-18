@@ -370,6 +370,7 @@ fn real_zombie_leader_stop_kill_recover_cleanup() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+        parent_store_layers: &[],
     };
     let started = Instant::now();
     let outcome = backend.stop(&call).expect("stop recorded zombie");
@@ -405,6 +406,7 @@ fn real_zombie_leader_stop_kill_recover_cleanup() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+        parent_store_layers: &[],
     };
     let started = Instant::now();
     let outcome = backend.kill(&call).expect("kill recorded zombie");
@@ -439,6 +441,7 @@ fn real_zombie_leader_stop_kill_recover_cleanup() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+        parent_store_layers: &[],
     };
     let started = Instant::now();
     let outcome = backend.recover(&call, None).expect("recover recorded zombie");
@@ -488,6 +491,7 @@ fn real_zombie_leader_stop_kill_recover_cleanup() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+        parent_store_layers: &[],
     };
     let started = Instant::now();
     let outcome = backend
@@ -695,6 +699,7 @@ fn real_reaped_leader_still_cleans_term_ignoring_group_descendant() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+        parent_store_layers: &[],
     };
     let started = Instant::now();
     let outcome = backend

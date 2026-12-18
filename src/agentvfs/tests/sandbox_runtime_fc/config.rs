@@ -1,12 +1,14 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agentvfs::sandbox_runtime::sandbox_runtime_fc::{
     derive_sandbox_paths, derived_sockets_checked, ensure_fifo, firecracker_process_spec,
     nydusd_process_spec, nydusd_restore_process_spec, open_fifo_nonblocking, render_nydusd_config,
-    resolve_nydusd_sources, sandbox_media_paths, serve_socket_paths, write_nydusd_config,
+    render_nydusd_config_with_options, resolve_nydusd_sources, sandbox_media_paths,
+    serve_socket_paths, write_nydusd_config, write_nydusd_config_with_options,
     FC_MAX_UNIX_SOCKET_BYTES, FIRECRACKER_LOG_FILE, GUEST_FIFO_FILE, GUEST_LOG_FILE,
     MEMSERVE_SOCK_ENV, NYDUSD_CONFIG_FILE, NYDUSD_STDERR_LOG_FILE,
 };
@@ -107,6 +109,92 @@ fn nydusd_config_render_maps_fs_only_fields() {
     assert_eq!(
         fs::metadata(&written_path).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+}
+
+#[test]
+fn nydusd_config_renders_recursive_parent_stores_chain() {
+    let dir = TestDir::new("cfgchain");
+    let config = parse_config(full_config_value(&dir));
+    let parent = dir.join("parent");
+    let grand = dir.join("grand");
+    let great = dir.join("great");
+
+    let single = render_nydusd_config_with_options(&config, None, &[parent.clone()])
+        .expect("single layer chain renders");
+    assert_eq!(
+        single["agentvfs"]["parent_store"],
+        json!(parent.to_string_lossy())
+    );
+    assert!(single["agentvfs"].get("parent_stores").is_none());
+
+    let chain = vec![parent.clone(), grand.clone(), great.clone()];
+    let rendered = render_nydusd_config_with_options(&config, None, &chain)
+        .expect("recursive chain renders");
+    assert_eq!(
+        rendered["agentvfs"]["parent_store"],
+        json!(parent.to_string_lossy())
+    );
+    assert_eq!(
+        rendered["agentvfs"]["parent_stores"],
+        json!(vec![
+            parent.to_string_lossy(),
+            grand.to_string_lossy(),
+            great.to_string_lossy(),
+        ])
+    );
+    let written_path = dir.join("chain.json");
+    let written =
+        write_nydusd_config_with_options(&config, &written_path, None, &chain).unwrap();
+    assert_eq!(written, rendered);
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(&written_path).unwrap()).unwrap();
+    assert_eq!(on_disk, rendered);
+    assert_eq!(
+        fs::metadata(&written_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let mismatched = render_nydusd_config_with_options(
+        &config,
+        None,
+        &[grand.clone(), parent.clone()],
+    )
+    .expect_err("direct parent must be the nearest chain entry");
+    assert!(
+        mismatched
+            .to_string()
+            .contains("must equal the nearest parent_stores entry"),
+        "unexpected error: {mismatched}"
+    );
+    let relative = render_nydusd_config_with_options(
+        &config,
+        None,
+        &[parent.clone(), PathBuf::from("relative/grand")],
+    )
+    .expect_err("relative layer rejected");
+    assert!(
+        relative.to_string().contains("must be absolute"),
+        "unexpected error: {relative}"
+    );
+
+    let parentless = parse_config(json!({
+        "sandbox_dir": dir.join("sb2").to_string_lossy(),
+        "store": dir.join("store2").to_string_lossy(),
+        "branch": "main",
+        "bootstrap": dir.join("boot.rafs").to_string_lossy(),
+        "nydusd": {"binary": "/usr/bin/nydusd"},
+        "vmm": "firecracker",
+        "mem": {"capture": "fs_only"},
+        "socket_dir": dir.join("s2").to_string_lossy(),
+    }));
+    let unexpected = render_nydusd_config_with_options(&parentless, None, &[parent.clone()])
+        .expect_err("chain requires a matching direct parent");
+    assert!(
+        unexpected
+            .to_string()
+            .contains("must equal the nearest parent_stores entry"),
+        "unexpected error: {unexpected}"
     );
 }
 
@@ -268,7 +356,7 @@ fn firecracker_process_spec_uses_serial_fifo_and_guest_logs() {
     );
     assert_eq!(
         spec.current_dir.as_deref(),
-        Some(config.sandbox_dir.as_path())
+        Some(config.socket_dir.as_path())
     );
     assert_eq!(
         spec.stdin,

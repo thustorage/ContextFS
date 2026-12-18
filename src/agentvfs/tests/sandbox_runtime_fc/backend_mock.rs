@@ -395,6 +395,7 @@ impl MockSandbox {
     }
 
     fn set_fc_mode(&self, mode: &str) {
+        fs::write(self.config.socket_dir.join("mock-fc-mode"), mode).expect("write fc mode");
         fs::write(self.config.sandbox_dir.join("mock-fc-mode"), mode).expect("write fc mode");
     }
 
@@ -579,7 +580,7 @@ fn mock_full_lifecycle_payloads_checkpoint_failure_and_stop() {
         puts[2].1,
         json!({
             "fs_id": "agentvfs",
-            "socket": sandbox.sockets.vhost.to_string_lossy(),
+            "socket": "vhost.sock",
             "tag": "agentvfs",
         })
     );
@@ -1240,6 +1241,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let outcome = backend.recover(&call, None).expect("recover orphans");
     assert_eq!(outcome.cas.branch, "main");
@@ -1288,6 +1290,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let error = backend
         .recover(&reused_call, None)
@@ -1322,6 +1325,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let backend = FirecrackerBackend::new();
     let error = backend
@@ -1353,6 +1357,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let backend = FirecrackerBackend::new();
     let error = backend
@@ -1394,6 +1399,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let killed = backend.kill(&stop_call).expect("kill created sandbox");
     assert_eq!(killed.processes.len(), 1);
@@ -1423,6 +1429,7 @@ fn mock_orphan_cleanup_pid_reuse_writer_lock_and_recover_boundaries() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let backend = FirecrackerBackend::new();
     let outcome = backend.recover(&call, None).expect("recover cas truth");
@@ -1479,6 +1486,7 @@ fn mock_direct_stop_and_kill_clean_recorded_orphans() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let stopped = backend.stop(&call).expect("stop orphan");
     assert_eq!(stopped.processes.len(), 1);
@@ -1519,6 +1527,7 @@ fn mock_direct_stop_and_kill_clean_recorded_orphans() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let killed = backend.kill(&call).expect("kill orphans");
     assert_eq!(killed.processes.len(), 1);
@@ -1552,6 +1561,7 @@ fn mock_direct_stop_and_kill_clean_recorded_orphans() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let error = backend
         .kill(&reused_call)
@@ -1941,6 +1951,7 @@ fn mock_spawn_merge_persistence_failure_cleans_spawned_process() {
         paths: &paths,
         last_published: None,
         committed_checkpoints: &[],
+            parent_store_layers: &[],
     };
     let children_before = child_pids();
     let error = backend

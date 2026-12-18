@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use agentvfs::hash::{hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
 use agentvfs::memsnap::{
-    encode_manifest, BlockManifest, Manifest, CHUNK_TAG, MANIFEST_VERSION_FC,
-    MANIFEST_VERSION_FC_SPARSE, MMAN_TAG, MTAIL_TAG, PAGE_SIZE,
+    encode_manifest, encode_sparse_manifest, BlockManifest, Manifest, SparseBlock, SparseManifest,
+    SparseRun, CHUNK_TAG, MANIFEST_VERSION_FC, MANIFEST_VERSION_FC_SPARSE, MMAN_TAG, MTAIL_TAG,
+    PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::join_firecracker;
 use agentvfs::pack_store::MemStore;
@@ -33,7 +34,8 @@ use agentvfs::sandbox_runtime_capture::{
     apply_prefault_outcome, apply_prefault_plan, build_live_split_args, capture_diff_live,
     capture_root_live, ensure_root_absent_zero_allowed, fetch_guest_dirty_log, monotonic_now_ns,
     observe_guest_smaps_swap_proof, parse_guest_mem_maps_text, parse_guest_mem_maps_va_text,
-    read_log_tail_bounded, run_prefault_plan, validate_landed_manifest, BoundedTail,
+    read_log_tail_bounded, run_prefault_plan, validate_landed_manifest,
+    validate_landed_manifest_layered, BoundedTail,
     BrokeredGuestMem, BrokeredProcFds, CaptureError, CaptureRole, CaptureState, CaptureTimeouts,
     DiffCaptureRequest, DiffManifestShape, DirtyUnionLog, LiveSplitArgsRequest,
     ManifestExpectation, ManifestShape, PrefaultOptions, PrefaultPlanOutcome, PrefaultPlanV1,
@@ -550,6 +552,7 @@ fn live_split_args_root_rejects_parent_and_dirty_bitmap() {
         mem_size: 4 * PAGE_SIZE,
         vmstate: PathBuf::from("/tmp/vmstate"),
         store: PathBuf::from("/tmp/store"),
+        parent_stores: Vec::new(),
         fs_root: object_hash(b"tree", b"root"),
         parent_manifest: None,
         dirty_bitmap: None,
@@ -1942,6 +1945,7 @@ fn real_parented_diff_sparse_and_prefault_evidence() {
         mem_size,
         parent_manifest,
         store: store.clone(),
+        parent_stores: Vec::new(),
         memsnap_binary: PathBuf::from(MEMSNAP_BIN),
         work_dir: dir.path().to_path_buf(),
         timeouts,
@@ -1996,6 +2000,7 @@ fn real_parented_diff_sparse_and_prefault_evidence() {
         fs_root: child_fs,
         vmstate: child_vmstate,
         store: store.clone(),
+        parent_stores: Vec::new(),
         memsnap_binary: PathBuf::from(MEMSNAP_BIN),
         work_dir: dir.path().to_path_buf(),
         parent_manifest,
@@ -2478,6 +2483,7 @@ fn prefault_apply_and_fake_plan_helpers() {
         mem_size,
         parent_manifest: object_hash(b"parent", b"prefault"),
         store: store.clone(),
+        parent_stores: Vec::new(),
         memsnap_binary: script,
         work_dir: dir.path().to_path_buf(),
         timeouts: CaptureTimeouts {
@@ -3797,6 +3803,7 @@ fn continuous_stderr_flood_is_bounded_for_capture_prefault_and_abort() {
         mem_size,
         parent_manifest: object_hash(b"parent", b"pf-flood"),
         store: store_pf,
+        parent_stores: Vec::new(),
         memsnap_binary: pf_script,
         work_dir: dir.path().to_path_buf(),
         timeouts: CaptureTimeouts {
@@ -3972,4 +3979,249 @@ fn unix_http_connect_deadline_on_full_backlog() {
         libc::close(listener);
     }
     let _ = fs::remove_file(&socket_path);
+}
+
+fn layered_chunk_body(page: &[u8]) -> Vec<u8> {
+    assert_eq!(page.len(), PAGE_SIZE as usize);
+    let mut body = (PAGE_SIZE as u64).to_le_bytes().to_vec();
+    body.extend_from_slice(page);
+    body
+}
+
+fn layered_tail_body(vmstate: &[u8]) -> Vec<u8> {
+    let mut body = (vmstate.len() as u64).to_le_bytes().to_vec();
+    body.extend_from_slice(vmstate);
+    body
+}
+
+#[test]
+fn layered_validate_landed_manifest_and_split_args_parent_store_chain() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("layered-manifest");
+    let parent_store = dir.init_store("parent-store");
+    let child_store = dir.init_store("child-store");
+    let pages = 3usize;
+    let mem_size = (pages as u64) * PAGE_SIZE;
+
+    let parent_tree = object_hash(b"tree", b"layered-parent-tree");
+    let child_tree = object_hash(b"tree", b"layered-child-tree");
+    let parent_vmstate = b"layered-parent-vmstate";
+    let child_vmstate = b"layered-child-vmstate";
+
+    let (parent_manifest, parent_tail) = {
+        let mut mem = MemStore::open(&parent_store).unwrap();
+        let zero = mem
+            .write_record(CHUNK_TAG, &layered_chunk_body(&[0u8; PAGE_SIZE as usize]))
+            .unwrap();
+        let mut page_hashes = Vec::new();
+        for (slot, fill) in [0x11u8, 0x00, 0x22].into_iter().enumerate() {
+            let hash = if fill == 0 {
+                zero
+            } else {
+                let mut page = vec![fill; PAGE_SIZE as usize];
+                page[PAGE_SIZE as usize - 1] = slot as u8;
+                mem.write_record(CHUNK_TAG, &layered_chunk_body(&page)).unwrap()
+            };
+            page_hashes.push(hash);
+        }
+        let tail_hash = mem
+            .write_record(MTAIL_TAG, &layered_tail_body(parent_vmstate))
+            .unwrap();
+        let manifest = Manifest {
+            version: MANIFEST_VERSION_FC,
+            prefix: Vec::new(),
+            section_id: 0,
+            instance_id: 0,
+            version_id: 0,
+            blocks: vec![BlockManifest {
+                name: b"fc-mem".to_vec(),
+                used_length: mem_size,
+                page_hashes,
+            }],
+            tail_hash,
+            branch: "main".into(),
+            fs_root: parent_tree,
+        };
+        let manifest_hash = mem
+            .write_record(MMAN_TAG, &encode_manifest(&manifest).unwrap())
+            .unwrap();
+        mem.note_mem_anchor(&parent_tree, &manifest_hash).unwrap();
+        mem.commit().unwrap();
+        (manifest_hash, tail_hash)
+    };
+
+    let (child_manifest, child_tail) = {
+        let mut mem = MemStore::open(&child_store).unwrap();
+        let _zero = mem
+            .write_record(CHUNK_TAG, &layered_chunk_body(&[0u8; PAGE_SIZE as usize]))
+            .unwrap();
+        let mut page = vec![0x33u8; PAGE_SIZE as usize];
+        page[PAGE_SIZE as usize - 1] = 1;
+        let override_hash = mem
+            .write_record(CHUNK_TAG, &layered_chunk_body(&page))
+            .unwrap();
+        let tail_hash = mem
+            .write_record(MTAIL_TAG, &layered_tail_body(child_vmstate))
+            .unwrap();
+        let sparse = SparseManifest {
+            depth: 1,
+            parent: parent_manifest,
+            section_id: 1,
+            instance_id: 2,
+            version_id: 3,
+            block: SparseBlock {
+                name: b"fc-mem".to_vec(),
+                used_length: mem_size,
+                nonzero_runs: vec![SparseRun { start: 0, len: 1 }],
+                hashes: vec![override_hash],
+                zero_runs: Vec::new(),
+            },
+            tail_hash,
+            branch: "main".into(),
+            fs_root: child_tree,
+        };
+        let manifest_hash = mem
+            .write_record(
+                MMAN_TAG,
+                &encode_sparse_manifest(&sparse).unwrap(),
+            )
+            .unwrap();
+        mem.note_mem_anchor(&child_tree, &manifest_hash).unwrap();
+        mem.commit().unwrap();
+        (manifest_hash, tail_hash)
+    };
+
+    let expectation = ManifestExpectation {
+        manifest: child_manifest,
+        fs_root: child_tree,
+        mem_size,
+        shape: ManifestShape::DiffSparse {
+            parent: parent_manifest,
+        },
+        expected_depth: 1,
+        tail_hash: child_tail,
+    };
+    let validation =
+        validate_landed_manifest_layered(&child_store, &[parent_store.clone()], &expectation)
+            .expect("layered validation resolves parent manifest and parent chunks");
+    assert_eq!(validation.depth, 1);
+    assert_eq!(validation.parent, Some(parent_manifest));
+    assert!(validation.closure_records > 0);
+    assert_eq!(parent_tail, {
+        let mem = MemStore::open(&parent_store).unwrap();
+        agentvfs::memsnap::manifest_head(&mem, &parent_manifest)
+            .unwrap()
+            .tail_hash
+    });
+
+    // Single-store validation and a missing/duplicate parent layer fail
+    // closed (the child store alone has no parent manifest).
+    assert!(validate_landed_manifest(&child_store, &expectation).is_err());
+    let missing_parent = dir.join("missing-parent");
+    assert!(validate_landed_manifest_layered(
+        &child_store,
+        &[missing_parent],
+        &expectation
+    )
+    .is_err());
+    assert!(validate_landed_manifest_layered(
+        &child_store,
+        &[child_store.clone()],
+        &expectation
+    )
+    .is_err());
+    // A wrong parent manifest still fails the sparse parent pairing.
+    let mut bad_expectation = expectation.clone();
+    bad_expectation.shape = ManifestShape::DiffSparse {
+        parent: Hash([0x44; 32]),
+    };
+    assert!(validate_landed_manifest_layered(
+        &child_store,
+        &[parent_store.clone()],
+        &bad_expectation
+    )
+    .is_err());
+
+    // Split argument builder emits the full nearest-first parent layer chain
+    // and refuses a parent layer without a parent manifest.
+    let grandparent_store = dir.join("grandparent-store");
+    let diff_args_request = LiveSplitArgsRequest {
+        role: CaptureRole::Diff,
+        identity: FcProcessIdentity {
+            pid: 4242,
+            start_time_ticks: 99,
+        },
+        mem_size,
+        vmstate: dir.join("diff.vmstate"),
+        store: child_store.clone(),
+        parent_stores: vec![parent_store.clone(), grandparent_store.clone()],
+        fs_root: child_tree,
+        parent_manifest: Some(parent_manifest),
+        dirty_bitmap: None,
+        incremental: true,
+        defer_land: true,
+        hash_threads: Some(1),
+        maps_fd: None,
+    };
+    let rendered: Vec<String> = build_live_split_args(&diff_args_request)
+        .expect("layered split args")
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let store_pos = rendered.iter().position(|a| a == "--store").unwrap();
+    assert_eq!(rendered[store_pos + 1], child_store.display().to_string());
+    assert_eq!(rendered[store_pos + 2], "--parent-store");
+    assert_eq!(rendered[store_pos + 3], parent_store.display().to_string());
+    assert_eq!(rendered[store_pos + 4], "--parent-store");
+    assert_eq!(rendered[store_pos + 5], grandparent_store.display().to_string());
+    let fs_pos = rendered.iter().position(|a| a == "--fs-root").unwrap();
+    assert!(store_pos + 5 < fs_pos);
+    let mut without_parent_manifest = diff_args_request.clone();
+    without_parent_manifest.parent_manifest = None;
+    assert!(build_live_split_args(&without_parent_manifest).is_err());
+    let mut root_with_parent_store = diff_args_request.clone();
+    root_with_parent_store.role = CaptureRole::Root;
+    root_with_parent_store.parent_manifest = None;
+    assert!(build_live_split_args(&root_with_parent_store).is_err());
+}
+
+#[test]
+fn layered_prefault_request_emits_repeated_parent_store() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("layered-prefault-args");
+    let mut supervisor = ProcessSupervisor::new();
+    let mem_size = 2 * PAGE_SIZE;
+    let (helper, helper_id) = spawn_memfd_helper(&mut supervisor, &dir, mem_size, &[(0, 0x51)]);
+    let store = dir.init_store("prefault-store");
+    let parent_store = dir.join("prefault-parent");
+    let grandparent_store = dir.join("prefault-grandparent");
+    let args_file = dir.join("prefault-args.txt");
+    let script = dir.write_script(
+        "fake-prefault.sh",
+        &format!("printf '%s\\n' \"$@\" > '{}'\nexit 7", args_file.display()),
+    );
+    let request = PrefaultRequest {
+        operation_id: OperationId::new("op-layered-prefault").unwrap(),
+        identity: helper_id,
+        mem_size,
+        parent_manifest: object_hash(b"parent", b"layered-prefault"),
+        store: store.clone(),
+        parent_stores: vec![parent_store.clone(), grandparent_store.clone()],
+        memsnap_binary: script,
+        work_dir: dir.path().to_path_buf(),
+        timeouts: capture_timeouts_for_tests(),
+        options: PrefaultOptions::default(),
+        stderr_log: None,
+    };
+    let error = run_prefault_plan(&request).expect_err("fake prefault exits non-zero");
+    assert!(matches!(error, CaptureError::PrefaultUnsafe { .. }), "{error:?}");
+    let recorded = fs::read_to_string(&args_file).expect("fake prefault recorded args");
+    let args: Vec<&str> = recorded.lines().collect();
+    let store_pos = args.iter().position(|a| *a == "--store").expect("--store");
+    assert_eq!(args[store_pos + 1], store.display().to_string());
+    assert_eq!(args[store_pos + 2], "--parent-store");
+    assert_eq!(args[store_pos + 3], parent_store.display().to_string());
+    assert_eq!(args[store_pos + 4], "--parent-store");
+    assert_eq!(args[store_pos + 5], grandparent_store.display().to_string());
+    let _ = supervisor.kill(helper, 1_000);
 }

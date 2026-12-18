@@ -1,7 +1,8 @@
 //! Phase 3 fork-family boundary for the synchronous Firecracker Runtime.
 //!
-//! This module owns two boundaries that sit beside the Phase 2 single-sandbox
-//! runtime without adding service/fork integration yet:
+//! This module owns the fork-family planning and family `memsnap serve`
+//! boundaries consumed by the Runtime fork integration in
+//! `sandbox_runtime_fc`:
 //!
 //! - typed fork-family planning from a validated landed FC `live_deferred`
 //!   root/Diff checkpoint: bounded children/handles/generations, ordered and
@@ -35,12 +36,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit::{RuntimeCompat, COMMIT_TAG};
 use crate::hash::{hash_to_hex, Hash};
+use crate::memserve;
 use crate::memsnap::{
-    manifest_head, verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
+    verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
     MANIFEST_VERSION_FC_SPARSE, PAGE_SIZE,
 };
 use crate::object_store::ObjectStore;
-use crate::pack_store::MemStore;
 use crate::sandbox_runtime::sandbox_runtime_fc::{
     MEMSERVE_SOCK_ENV, SERVE_BACKEND_SOCKET_NAME, SERVE_FRONT_SOCKET_NAME,
 };
@@ -286,7 +287,17 @@ impl LandedForkCheckpoint {
     /// Revalidate this checkpoint token against the store and require exact
     /// field equality (manifest identity, closure, commit pairing, compat).
     pub fn validate_against_store(&self, store: &Path) -> Result<(), RuntimeError> {
-        let current = validate_landed_fork_checkpoint(store, &self.checkpoint)?;
+        self.validate_against_store_layered(store, &[])
+    }
+
+    /// Layered revalidation: the primary store plus nearest-first read-only
+    /// parent layers resolve commit, manifest head and memory closure.
+    pub fn validate_against_store_layered(
+        &self,
+        store: &Path,
+        parent_stores: &[PathBuf],
+    ) -> Result<(), RuntimeError> {
+        let current = validate_landed_fork_checkpoint_layered(store, parent_stores, &self.checkpoint)?;
         if current != *self {
             return Err(invalid(format!(
                 "fork manifest identity mismatch in store {}: planned manifest {} (depth {}, fs_root {}) vs store manifest {} (depth {}, fs_root {})",
@@ -303,6 +314,53 @@ impl LandedForkCheckpoint {
     }
 }
 
+fn open_object_store_read_only_layered(
+    store: &Path,
+    parent_stores: &[PathBuf],
+) -> Result<ObjectStore, RuntimeError> {
+    let mut seen = BTreeSet::new();
+    for parent in parent_stores {
+        check_store_path(parent, "fork parent layer")?;
+        if parent == store || !seen.insert(parent.as_path()) {
+            return Err(invalid(format!(
+                "fork parent layer {} duplicates the primary store or another layer",
+                parent.display()
+            )));
+        }
+    }
+    if parent_stores.is_empty() {
+        return ObjectStore::new_pack_read_only(store).map_err(|error| {
+            invalid(format!(
+                "open fork parent store read-only {}: {error}",
+                store.display()
+            ))
+        });
+    }
+    let deepest = parent_stores
+        .last()
+        .expect("non-empty parent layers");
+    let mut parent = ObjectStore::new_pack_read_only(deepest).map_err(|error| {
+        invalid(format!(
+            "open fork parent layer read-only {}: {error}",
+            deepest.display()
+        ))
+    })?;
+    for layer in parent_stores[..parent_stores.len() - 1].iter().rev() {
+        parent = ObjectStore::new_pack_layered_read_only(layer, parent).map_err(|error| {
+            invalid(format!(
+                "open fork parent layer read-only {}: {error}",
+                layer.display()
+            ))
+        })?;
+    }
+    ObjectStore::new_pack_layered_read_only(store, parent).map_err(|error| {
+        invalid(format!(
+            "open fork parent store read-only {}: {error}",
+            store.display()
+        ))
+    })
+}
+
 /// Validate one committed landed FC `live_deferred` checkpoint from CAS:
 /// commit object pairing (`runtime_snapshot_ref == manifest`, Firecracker
 /// `RuntimeCompat`), FC dense-v3/v4-sparse manifest shape/depth, exact
@@ -313,6 +371,17 @@ impl LandedForkCheckpoint {
 /// active pending capture before validating the target.
 pub fn validate_landed_fork_checkpoint(
     store: &Path,
+    checkpoint: &CheckpointRef,
+) -> Result<LandedForkCheckpoint, RuntimeError> {
+    validate_landed_fork_checkpoint_layered(store, &[], checkpoint)
+}
+
+/// Layered form of [`validate_landed_fork_checkpoint`]: the primary store
+/// plus nearest-first read-only parent layers resolve the commit chain,
+/// manifest head and complete memory closure (nested fork chains allowed).
+pub fn validate_landed_fork_checkpoint_layered(
+    store: &Path,
+    parent_stores: &[PathBuf],
     checkpoint: &CheckpointRef,
 ) -> Result<LandedForkCheckpoint, RuntimeError> {
     checkpoint.validate()?;
@@ -332,12 +401,7 @@ pub fn validate_landed_fork_checkpoint(
         )));
     }
 
-    let objects = ObjectStore::new_pack_read_only(store).map_err(|error| {
-        invalid(format!(
-            "open fork parent store read-only {}: {error}",
-            store.display()
-        ))
-    })?;
+    let objects = open_object_store_read_only_layered(store, parent_stores)?;
     let tag = objects.object_tag(&checkpoint.commit).map_err(|error| {
         invalid(format!(
             "fork parent commit {}: {error}",
@@ -378,18 +442,20 @@ pub fn validate_landed_fork_checkpoint(
         )));
     }
 
-    let mem = MemStore::open(store).map_err(|error| {
+    let layers = memserve::open_memory_layers_read_only(store, parent_stores).map_err(|error| {
         invalid(format!(
             "open fork parent memory store {}: {error}",
             store.display()
         ))
     })?;
-    let head = manifest_head(&mem, &manifest).map_err(|error| {
-        invalid(format!(
-            "fork parent manifest head {}: {error}",
-            hash_to_hex(&manifest)
-        ))
-    })?;
+    let head = memserve::manifest_head_layered(&layers[0], &layers[1..], &manifest).map_err(
+        |error| {
+            invalid(format!(
+                "fork parent manifest head {}: {error}",
+                hash_to_hex(&manifest)
+            ))
+        },
+    )?;
     if !head.is_fc() || head.block_count != 1 || head.page_count == 0 {
         return Err(invalid(format!(
             "fork parent manifest {} is not a non-empty single-block Firecracker manifest (version {}, blocks {}, pages {})",
@@ -458,7 +524,13 @@ pub fn validate_landed_fork_checkpoint(
             runtime_compat.mem_bytes, mem_size
         )));
     }
-    let closure_records = verify_memory_closure(&mem, &[manifest]).map_err(|error| {
+    let reader = memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
+        invalid(format!(
+            "fork parent manifest closure layers {}: {error}",
+            hash_to_hex(&manifest)
+        ))
+    })?;
+    let closure_records = verify_memory_closure(&reader, &[manifest]).map_err(|error| {
         invalid(format!(
             "fork parent manifest closure {}: {error}",
             hash_to_hex(&manifest)
@@ -570,7 +642,8 @@ pub struct ForkFamilyRequest<'a> {
     pub op_id: &'a OperationId,
     pub parent: &'a SandboxHandle,
     pub store: &'a Path,
-    pub parent_store: Option<&'a Path>,
+    /// Nearest-first read-only parent memory layers (nested fork chain).
+    pub parent_stores: &'a [PathBuf],
     pub state: SandboxState,
     pub capture_mode: CaptureMode,
     pub pending: Option<&'a PendingCapture>,
@@ -593,7 +666,7 @@ impl<'a> ForkFamilyRequest<'a> {
         op_id: &'a OperationId,
         parent: &'a SandboxHandle,
         store: &'a Path,
-        parent_store: Option<&'a Path>,
+        parent_stores: &'a [PathBuf],
         context: &'a OperationContext<'a>,
         checkpoint: &'a LandedForkCheckpoint,
         children: &'a [SandboxHandle],
@@ -603,7 +676,7 @@ impl<'a> ForkFamilyRequest<'a> {
             op_id,
             parent,
             store,
-            parent_store,
+            parent_stores,
             state: context.state,
             capture_mode: context.capture_mode,
             pending: context.pending,
@@ -632,7 +705,8 @@ pub struct ForkFamilyPlan {
     pub checkpoint: LandedForkCheckpoint,
     pub identity: FamilyServeIdentity,
     pub store: PathBuf,
-    pub parent_store: Option<PathBuf>,
+    /// Nearest-first read-only parent memory layers (nested fork chain).
+    pub parent_stores: Vec<PathBuf>,
     pub children: Vec<ForkChildPlan>,
 }
 
@@ -664,12 +738,15 @@ impl ForkFamilyPlan {
     pub fn validate(&self) -> Result<(), RuntimeError> {
         validate_plan_generation(&self.parent, "parent")?;
         check_store_path(&self.store, "fork memory store")?;
-        if let Some(parent_store) = &self.parent_store {
+        let mut seen_layers: BTreeSet<&Path> = BTreeSet::new();
+        seen_layers.insert(self.store.as_path());
+        for parent_store in &self.parent_stores {
             check_store_path(parent_store, "fork parent store")?;
-            if parent_store == &self.store {
-                return Err(invalid(
-                    "fork parent_store must be a distinct parent layer, not the primary store",
-                ));
+            if !seen_layers.insert(parent_store.as_path()) {
+                return Err(invalid(format!(
+                    "fork parent_store {} duplicates the primary store or another parent layer",
+                    parent_store.display()
+                )));
             }
         }
         self.checkpoint.validate()?;
@@ -856,12 +933,15 @@ pub fn plan_fork_family(request: &ForkFamilyRequest<'_>) -> Result<ForkFamilyPla
     request.parent.validate()?;
     validate_plan_generation(request.parent, "parent")?;
     check_store_path(request.store, "fork memory store")?;
-    if let Some(parent_store) = request.parent_store {
+    let mut seen_layers: BTreeSet<&Path> = BTreeSet::new();
+    seen_layers.insert(request.store);
+    for parent_store in request.parent_stores {
         check_store_path(parent_store, "fork parent store")?;
-        if parent_store == request.store {
-            return Err(invalid(
-                "fork parent_store must be a distinct parent layer, not the primary store",
-            ));
+        if !seen_layers.insert(parent_store.as_path()) {
+            return Err(invalid(format!(
+                "fork parent_store {} duplicates the primary store or another parent layer",
+                parent_store.display()
+            )));
         }
     }
     if request.busy {
@@ -1001,7 +1081,7 @@ pub fn plan_fork_family(request: &ForkFamilyRequest<'_>) -> Result<ForkFamilyPla
         checkpoint: request.checkpoint.clone(),
         identity,
         store: request.store.to_path_buf(),
-        parent_store: request.parent_store.map(Path::to_path_buf),
+        parent_stores: request.parent_stores.to_vec(),
         children,
     };
     plan.validate()?;
@@ -1155,7 +1235,7 @@ pub fn memsnap_family_serve_spec(
         .arg(hash_to_hex(&manifest))
         .arg("--store")
         .arg(&plan.store);
-    if let Some(parent_store) = &plan.parent_store {
+    for parent_store in &plan.parent_stores {
         spec = spec.arg("--parent-store").arg(parent_store);
     }
     for child in &plan.children {
@@ -1448,7 +1528,8 @@ impl MemsnapFamilyServe {
     pub fn spawn(plan: &ForkFamilyPlan, config: FamilyServeConfig) -> Result<Self, RuntimeError> {
         plan.validate()?;
         config.validate()?;
-        plan.checkpoint.validate_against_store(&plan.store)?;
+        plan.checkpoint
+            .validate_against_store_layered(&plan.store, &plan.parent_stores)?;
 
         let socket_paths = plan.socket_paths();
         let mut created_dirs: Vec<PathBuf> = Vec::new();

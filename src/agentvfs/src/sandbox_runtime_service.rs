@@ -6,8 +6,9 @@
 //!
 //! - a synchronous [`RuntimeService`] owning the per-sandbox state table,
 //!   rebuildable [`ProcessStateStore`] cache, non-blocking [`RuntimeLease`],
-//!   per-sandbox operation locks, receipt recording/idempotency, completion
-//!   state transitions, and Phase 2 `NotImplemented` boundaries;
+//!   deterministic per-sandbox lock ordering, receipt recording/idempotency,
+//!   completion state transitions, fork child-slot registration and the
+//!   fs_only `NotImplemented` boundaries;
 //! - a [`SandboxBackend`] trait that keeps Firecracker/nydusd/memsnap
 //!   specifics behind a synchronous backend boundary, with a deterministic
 //!   [`MockBackend`] for service/client smoke tests;
@@ -19,10 +20,13 @@
 //! Phase 1 `fs_only` behavior is preserved; Phase 2 adds single-sandbox
 //! Firecracker `live_deferred` checkpoint/land/restore/rollback with atomic
 //! rebuildable pending persistence, resume-fence and post-fetch dirty-safety
-//! semantics. Fork/warm-pool (Phase 3) stay `NotImplemented`, and no async
-//! runtime, new database, or per-sandbox supervisor thread is introduced.
+//! semantics; Phase 3 adds fork into pre-created Preparing child sandboxes
+//! (family or per-child memsnap serve, layered child stores, per-child
+//! failure isolation), per-sandbox warm-pool acceptance, and rebuildable
+//! persisted parent-store layer chains across restarts. No async runtime,
+//! new database, or per-sandbox supervisor thread is introduced.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -41,8 +45,9 @@ use crate::commit::RuntimeCompat;
 use crate::hash::{hash_to_hex, object_hash, Hash};
 use crate::sandbox_runtime::{
     complete_publish, plan_operation, reconcile_recovery, CaptureMode, CasTruth,
-    CheckpointReceipt, CheckpointRef, CheckpointTimings, CheckpointWatermark, CleanupContext,
-    CleanupPolicy, DerivedSockets, DirtyMode, FetchState, LifecycleReceipt, OperationBody,
+    CheckpointReceipt, CheckpointRef, CheckpointTimings, CheckpointWatermark, ChildForkOutcome,
+    ChildForkResult, CleanupContext, CleanupPolicy, DerivedSockets, DirtyMode, FamilyServeIdentity,
+    FetchState, ForkReceipt, LifecycleReceipt, OperationBody,
     OperationContext,
     OperationId, OperationKind, OperationPlan, PendingArtifactState, PendingCapture,
     PendingCheckpointRecord, PendingManifestShape, PendingRecoveryOutcome, PendingState,
@@ -130,6 +135,42 @@ pub struct BackendCall<'a> {
     pub paths: &'a SandboxPaths,
     pub last_published: Option<&'a CheckpointRef>,
     pub committed_checkpoints: &'a [CheckpointRef],
+    /// Nearest-first read-only parent memory/FS store layers, derived from
+    /// `config.parent_store` and extended across nested forks. When empty the
+    /// backend falls back to `config.parent_store` alone.
+    pub parent_store_layers: &'a [PathBuf],
+}
+
+/// One pre-created child sandbox handed to [`SandboxBackend::fork`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkChildCall {
+    pub handle: SandboxHandle,
+    pub config: RuntimeConfigV1,
+    pub paths: SandboxPaths,
+    pub parent_store_layers: Vec<PathBuf>,
+}
+
+/// Per-child backend outcome of one fork operation. A failed child is
+/// already isolated and reaped by the backend; its `processes` are stopped
+/// records and sibling/parent runtimes are untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendForkChildOutcome {
+    pub handle: SandboxHandle,
+    pub outcome: ChildForkOutcome,
+    pub load_us: u64,
+    pub processes: Vec<ProcessRecord>,
+}
+
+/// Outcome of one fork operation against a committed landed checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendForkOutcome {
+    pub children: Vec<BackendForkChildOutcome>,
+    pub family_serve: Option<FamilyServeIdentity>,
+    pub parent_tree: Hash,
+    pub manifest_depth: u32,
+    pub runtime_compat: RuntimeCompat,
+    pub timings_us: u64,
+    pub parent_processes: Vec<ProcessRecord>,
 }
 
 /// Current memory base (landed manifest + depth) of a live-deferred VM. A
@@ -259,15 +300,17 @@ pub struct BackendRecoverOutcome {
     pub pending_artifact: Option<PendingArtifactState>,
 }
 
-/// Synchronous backend boundary for the Firecracker `fs_only` lifecycle.
+/// Synchronous backend boundary for the Firecracker `fs_only` and
+/// live-deferred lifecycle, including fork and layered recovery.
 ///
 /// Implementations must be `Send + Sync`: the fixed worker pool may call the
 /// backend concurrently for different sandboxes, while every call for one
 /// sandbox — including [`SandboxBackend::status`] — is serialized through
-/// that sandbox's operation lock. A concurrent request for a busy sandbox
-/// returns `Busy(state)` without entering the backend. Methods receive no
-/// `RuntimeService` state handles: process supervision (for example the
-/// Phase 1 `ProcessSupervisor`) is owned by the backend and returned as
+/// that sandbox's operation lock (a Fork holds its parent and every child
+/// lock in deterministic sorted key order). A concurrent request for a busy
+/// sandbox returns `Busy(state)` without entering the backend. Methods
+/// receive no `RuntimeService` state handles: process supervision (for
+/// example the `ProcessSupervisor`) is owned by the backend and returned as
 /// rebuildable [`ProcessRecord`] entries.
 pub trait SandboxBackend: Send + Sync {
     fn create(&self, call: &BackendCall<'_>) -> Result<BackendCreateOutcome, RuntimeError>;
@@ -331,6 +374,29 @@ pub trait SandboxBackend: Send + Sync {
             feature: "restore in this backend".into(),
         })
     }
+
+    /// Fork a committed landed live-deferred checkpoint into pre-created
+    /// child sandboxes: validate the layered checkpoint, bind the family
+    /// UFFD sockets, load children in bounded parallel with per-child failure
+    /// isolation, and keep the parent running. Per-child failures are
+    /// reported as `Failed` outcomes; an `Err` means no child was touched and
+    /// all backend cleanup already completed.
+    fn fork(
+        &self,
+        call: &BackendCall<'_>,
+        parent: &CheckpointRef,
+        children: &[ForkChildCall],
+    ) -> Result<BackendForkOutcome, RuntimeError> {
+        let _ = (call, parent, children);
+        Err(RuntimeError::NotImplemented {
+            feature: "fork in this backend".into(),
+        })
+    }
+
+    /// Release backend-owned warm resources (pure FC pool slots, family
+    /// serves) when the runtime service shuts down. Sandbox processes are
+    /// owned per sandbox and are not torn down here.
+    fn shutdown(&self) {}
 }
 
 /// Minimal deterministic in-memory backend for `agentvfs-sandbox serve`
@@ -667,6 +733,10 @@ struct PersistedSandbox {
     boundaries_blocked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_base: Option<CheckpointMemoryBase>,
+    /// Rebuildable nearest-first layered parent store chain (persisted so
+    /// nested fork children keep their full layer chain across restarts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parent_store_layers: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,6 +761,7 @@ struct SandboxInner {
     pending: Option<PendingCheckpointRecord>,
     boundaries_blocked: bool,
     memory_base: Option<CheckpointMemoryBase>,
+    parent_store_layers: Vec<PathBuf>,
 }
 
 impl SandboxInner {
@@ -708,6 +779,7 @@ impl SandboxInner {
             pending: None,
             boundaries_blocked: false,
             memory_base: None,
+            parent_store_layers: Vec::new(),
         }
     }
 
@@ -765,6 +837,110 @@ fn status_requires_healthy_processes(state: SandboxState) -> bool {
     )
 }
 
+fn effective_parent_store_layers(config: &RuntimeConfigV1, stored: &[PathBuf]) -> Vec<PathBuf> {
+    if stored.is_empty() {
+        config.parent_store.clone().into_iter().collect()
+    } else {
+        stored.to_vec()
+    }
+}
+
+/// Service-side validation of a pre-created fork child's typed config.
+/// Backend-side validation additionally rechecks CAS truth and runtime shape.
+fn validate_fork_child_config(
+    parent_config: &RuntimeConfigV1,
+    parent_layers: &[PathBuf],
+    child_config: &RuntimeConfigV1,
+    child_paths: &SandboxPaths,
+    seen_sandbox_dirs: &mut BTreeSet<PathBuf>,
+    seen_socket_dirs: &mut BTreeSet<PathBuf>,
+    seen_stores: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>, RuntimeError> {
+    let invalid = |reason: String| RuntimeError::InvalidRequest { reason };
+    if child_config.mem.capture != CaptureMode::LiveDeferred {
+        return Err(invalid(
+            "fork child requires capture=live_deferred".into(),
+        ));
+    }
+    if child_config.firecracker.is_none() {
+        return Err(invalid(
+            "fork child requires firecracker settings".into(),
+        ));
+    }
+    if child_config.branch != parent_config.branch {
+        return Err(invalid(format!(
+            "fork child branch {:?} must equal parent branch {:?}",
+            child_config.branch, parent_config.branch
+        )));
+    }
+    if child_config.parent_store.as_deref() != Some(parent_config.store.as_path()) {
+        return Err(invalid(format!(
+            "fork child parent_store {:?} must equal parent store {}",
+            child_config.parent_store,
+            parent_config.store.display()
+        )));
+    }
+    if child_config.store == parent_config.store
+        || parent_layers.contains(&child_config.store)
+    {
+        return Err(invalid(format!(
+            "fork child store {} must be a distinct child-local store, not the parent store or parent layer",
+            child_config.store.display()
+        )));
+    }
+    if child_config.sandbox_dir == parent_config.sandbox_dir
+        || child_config.socket_dir == parent_config.socket_dir
+        || child_config.sandbox_dir == parent_config.socket_dir
+        || child_config.socket_dir == parent_config.sandbox_dir
+    {
+        return Err(invalid(format!(
+            "fork child dirs (sandbox {}, socket {}) must be distinct from the parent dirs",
+            child_config.sandbox_dir.display(),
+            child_config.socket_dir.display()
+        )));
+    }
+    if !seen_sandbox_dirs.insert(child_config.sandbox_dir.clone()) {
+        return Err(invalid(format!(
+            "fork child sandbox_dir {} is reused by another sandbox in this fork",
+            child_config.sandbox_dir.display()
+        )));
+    }
+    if !seen_socket_dirs.insert(child_config.socket_dir.clone()) {
+        return Err(invalid(format!(
+            "fork child socket_dir {} is reused by another sandbox in this fork",
+            child_config.socket_dir.display()
+        )));
+    }
+    if !seen_stores.insert(child_config.store.clone()) {
+        return Err(invalid(format!(
+            "fork child store {} is reused by another sandbox in this fork",
+            child_config.store.display()
+        )));
+    }
+    if child_paths.sandbox_dir != child_config.sandbox_dir
+        || child_paths.socket_dir != child_config.socket_dir
+    {
+        return Err(invalid(
+            "fork child paths do not match its typed configuration".into(),
+        ));
+    }
+    if child_config.agentvfs.dax_window_mib != parent_config.agentvfs.dax_window_mib {
+        return Err(invalid(format!(
+            "fork child agentvfs.dax_window_mib {:?} must equal parent {:?} (restored guest holds S_DAX state)",
+            child_config.agentvfs.dax_window_mib, parent_config.agentvfs.dax_window_mib
+        )));
+    }
+    if child_config.nydusd.request_queues != parent_config.nydusd.request_queues {
+        return Err(invalid(format!(
+            "fork child nydusd.request_queues {} must equal parent {}",
+            child_config.nydusd.request_queues, parent_config.nydusd.request_queues
+        )));
+    }
+    let mut chain = vec![parent_config.store.clone()];
+    chain.extend(parent_layers.iter().cloned());
+    Ok(chain)
+}
+
 fn persist_slot(slot: &SandboxSlot, inner: &SandboxInner) -> Result<(), ProcessError> {
     let Some(config) = &inner.config else {
         return Ok(());
@@ -781,6 +957,7 @@ fn persist_slot(slot: &SandboxSlot, inner: &SandboxInner) -> Result<(), ProcessE
         pending: inner.pending.clone(),
         boundaries_blocked: inner.boundaries_blocked,
         memory_base: inner.memory_base,
+        parent_store_layers: inner.parent_store_layers.clone(),
     };
     let cache = serde_json::to_value(&persisted).map_err(|error| ProcessError::StateIo {
         path: state_path.clone(),
@@ -1165,6 +1342,12 @@ pub struct RuntimeService {
     sandboxes: Mutex<BTreeMap<SandboxKey, Arc<SandboxSlot>>>,
 }
 
+impl Drop for RuntimeService {
+    fn drop(&mut self) {
+        self.backend.shutdown();
+    }
+}
+
 impl RuntimeService {
     /// Acquire the non-blocking runtime lease and load rebuildable sandbox
     /// caches from `state_dir`. Corrupt cache entries are ignored (empty
@@ -1241,6 +1424,12 @@ impl RuntimeService {
             let original_state = persisted.state;
             let classified = classify_restart_state(original_state);
             let capture_mode = persisted.config.mem.capture;
+            let mut parent_store_layers = persisted.parent_store_layers.clone();
+            if parent_store_layers.is_empty() {
+                if let Some(parent) = &persisted.config.parent_store {
+                    parent_store_layers.push(parent.clone());
+                }
+            }
             let key = (
                 persisted.handle.sandbox_id.as_str().to_string(),
                 persisted.handle.generation,
@@ -1263,6 +1452,7 @@ impl RuntimeService {
                     pending: persisted.pending,
                     boundaries_blocked: persisted.boundaries_blocked,
                     memory_base: persisted.memory_base,
+                    parent_store_layers,
                 }),
             });
             if classified != original_state {
@@ -1332,20 +1522,14 @@ impl RuntimeService {
     }
 
     fn reject_phase2_not_implemented(&self, request: &RuntimeRequest) -> Result<(), RuntimeError> {
-        match &request.body {
-            OperationBody::Fork { .. } => Err(RuntimeError::NotImplemented {
-                feature: "fork in the Phase 2 single-sandbox runtime (Phase 3)".into(),
-            }),
-            OperationBody::Create { config } => {
-                if config.pool.fc_warm != 0 {
-                    return Err(RuntimeError::NotImplemented {
-                        feature: "warm pool in the Phase 2 runtime (Phase 3)".into(),
-                    });
-                }
-                Ok(())
+        if let OperationBody::Create { config } = &request.body {
+            if config.pool.fc_warm != 0 && config.mem.capture == CaptureMode::FsOnly {
+                return Err(RuntimeError::NotImplemented {
+                    feature: "warm pool in fs_only v1 mode (live_deferred only)".into(),
+                });
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
 
     fn reject_fs_only_memory_ops(
@@ -1365,6 +1549,9 @@ impl RuntimeService {
             OperationBody::Restore { .. } => Err(RuntimeError::NotImplemented {
                 feature: "restore in fs_only v1 mode (live_deferred only)".into(),
             }),
+            OperationBody::Fork { .. } => Err(RuntimeError::NotImplemented {
+                feature: "fork in fs_only v1 mode (live_deferred only)".into(),
+            }),
             OperationBody::Rollback {
                 mode: ResumeMode::Restore,
                 ..
@@ -1379,35 +1566,68 @@ impl RuntimeService {
         request.validate()?;
         self.reject_phase2_not_implemented(request)?;
         let kind = request.body.kind();
-        let key = (
+        let parent_key = (
             request.sandbox.sandbox_id.as_str().to_string(),
             request.sandbox.generation,
         );
-        let slot = {
+        let mut lock_keys: Vec<SandboxKey> = vec![parent_key.clone()];
+        if let OperationBody::Fork { children, .. } = &request.body {
+            for child in children {
+                let key = (child.sandbox_id.as_str().to_string(), child.generation);
+                if !lock_keys.contains(&key) {
+                    lock_keys.push(key);
+                }
+            }
+        }
+        // Deterministic per-sandbox lock order: every multi-sandbox
+        // operation (Fork) acquires all involved sandbox locks sorted by key,
+        // so two concurrent forks can never deadlock each other.
+        lock_keys.sort();
+        let mut key_to_index: BTreeMap<SandboxKey, usize> = BTreeMap::new();
+        let mut slots: Vec<Arc<SandboxSlot>> = Vec::with_capacity(lock_keys.len());
+        let mut missing_child: Option<SandboxKey> = None;
+        {
             let mut table = lock_unpoisoned(&self.sandboxes);
-            if let Some(slot) = table.get(&key) {
-                Arc::clone(slot)
-            } else if matches!(request.body, OperationBody::Create { .. }) {
-                let slot_dir = slot_dir_for(&self.state_dir, &request.sandbox);
-                let slot = Arc::new(SandboxSlot::new(request.sandbox.clone(), slot_dir));
-                table.insert(key.clone(), Arc::clone(&slot));
-                slot
-            } else {
-                return Err(RuntimeError::InvalidState {
-                    state: SandboxState::Created,
-                    operation: kind,
-                    reason: "unknown sandbox handle; create the sandbox first".into(),
-                });
+            for key in &lock_keys {
+                if let Some(slot) = table.get(key) {
+                    key_to_index.insert(key.clone(), slots.len());
+                    slots.push(Arc::clone(slot));
+                } else if *key == parent_key
+                    && matches!(request.body, OperationBody::Create { .. })
+                {
+                    let slot_dir = slot_dir_for(&self.state_dir, &request.sandbox);
+                    let slot = Arc::new(SandboxSlot::new(request.sandbox.clone(), slot_dir));
+                    table.insert(key.clone(), Arc::clone(&slot));
+                    key_to_index.insert(key.clone(), slots.len());
+                    slots.push(slot);
+                } else if *key == parent_key {
+                    return Err(RuntimeError::InvalidState {
+                        state: SandboxState::Created,
+                        operation: kind,
+                        reason: "unknown sandbox handle; create the sandbox first".into(),
+                    });
+                } else if missing_child.is_none() {
+                    missing_child = Some(key.clone());
+                }
             }
-        };
-        let _op_guard = match slot.op_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let state = lock_unpoisoned(&slot.inner).state;
-                return Err(RuntimeError::Busy { state });
+        }
+        let mut op_guards: Vec<std::sync::MutexGuard<'_, ()>> =
+            Vec::with_capacity(slots.len());
+        for locked_slot in &slots {
+            match locked_slot.op_lock.try_lock() {
+                Ok(guard) => op_guards.push(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let state = lock_unpoisoned(&locked_slot.inner).state;
+                    return Err(RuntimeError::Busy { state });
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    op_guards.push(poisoned.into_inner())
+                }
             }
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        };
+        }
+        let _op_guards = op_guards;
+        let parent_index = key_to_index[&parent_key];
+        let slot = Arc::clone(&slots[parent_index]);
         let recorded = load_operation_records(&slot, &request.op_id).map_err(RuntimeError::from)?;
         let (state, capture_mode, committed, pending_capture, boundaries_blocked) = {
             let inner = lock_unpoisoned(&slot.inner);
@@ -1432,11 +1652,26 @@ impl RuntimeService {
             OperationPlan::Replay { receipt, .. } => return Ok(*receipt),
             OperationPlan::Apply(transition) => transition,
         };
-        if boundaries_blocked && request.body.kind() == OperationKind::Checkpoint {
+        if boundaries_blocked && matches!(kind, OperationKind::Checkpoint | OperationKind::Fork) {
+            let reason = if kind == OperationKind::Fork {
+                "subsequent fork boundaries are blocked after a retained-capture dirty-failure resume; restore the last published checkpoint or start a new swap-safe root"
+            } else {
+                "subsequent checkpoint boundaries are blocked after a retained-capture dirty-failure resume; restore the last published checkpoint or start a new swap-safe root"
+            };
             return Err(RuntimeError::InvalidState {
                 state,
-                operation: OperationKind::Checkpoint,
-                reason: "subsequent checkpoint boundaries are blocked after a retained-capture dirty-failure resume; restore the last published checkpoint or start a new swap-safe root".into(),
+                operation: kind,
+                reason: reason.into(),
+            });
+        }
+        if let Some(child_key) = missing_child {
+            return Err(RuntimeError::InvalidState {
+                state: SandboxState::Created,
+                operation: kind,
+                reason: format!(
+                    "unknown fork child sandbox handle {} generation {}; pre-create the child with Create first",
+                    child_key.0, child_key.1
+                ),
             });
         }
         match &request.body {
@@ -1481,7 +1716,16 @@ impl RuntimeService {
                 &recorded,
             ),
             OperationBody::Recover => self.apply_recover(&slot, request, transition.to, &recorded),
-            OperationBody::Fork { .. } => unreachable!("fork rejected before state planning"),
+            OperationBody::Fork { parent, children } => self.apply_fork(
+                &slot,
+                request,
+                parent,
+                children,
+                transition.to,
+                &recorded,
+                &slots,
+                &key_to_index,
+            ),
         }
     }
 
@@ -1536,6 +1780,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let outcome = self.backend.status(&call)?;
         let processes_running = outcome.processes_running;
@@ -1575,10 +1820,12 @@ impl RuntimeService {
             })?;
         let paths = SandboxPaths::from_config(&slot.slot_dir, config, sockets);
         let before = lock_unpoisoned(&slot.inner).clone();
+        let parent_store_layers: Vec<PathBuf> = config.parent_store.clone().into_iter().collect();
         let mut preparing = before.clone();
         preparing.state = SandboxState::Preparing;
         preparing.config = Some(config.clone());
         preparing.capture_mode = config.mem.capture;
+        preparing.parent_store_layers = parent_store_layers.clone();
         persist_slot(slot, &preparing).map_err(RuntimeError::from)?;
         {
             let mut inner = lock_unpoisoned(&slot.inner);
@@ -1591,6 +1838,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: None,
             committed_checkpoints: &[],
+            parent_store_layers: &parent_store_layers,
         };
         let outcome = match self.backend.create(&call) {
             Ok(outcome) => outcome,
@@ -1609,6 +1857,7 @@ impl RuntimeService {
         next.state = SandboxState::Preparing;
         next.config = Some(config.clone());
         next.capture_mode = config.mem.capture;
+        next.parent_store_layers = parent_store_layers;
         next.processes = outcome.processes;
         commit_lifecycle_operation(
             slot,
@@ -1640,6 +1889,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let outcome = match self.backend.start(&call) {
             Ok(outcome) => outcome,
@@ -1691,6 +1941,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let outcome = match self.backend.checkpoint(&call) {
             Ok(outcome) => outcome,
@@ -1789,6 +2040,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let outcome = match self.backend.rollback_inplace(&call, target) {
             Ok(outcome) => outcome,
@@ -1856,6 +2108,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let outcome = match if operation == OperationKind::Stop {
             self.backend.stop(&call)
@@ -1912,6 +2165,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let outcome = match self.backend.recover(&call, before.pending.as_ref()) {
             Ok(outcome) => outcome,
@@ -2021,6 +2275,323 @@ impl RuntimeService {
         Ok(receipt)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fork(
+        &self,
+        slot: &Arc<SandboxSlot>,
+        request: &RuntimeRequest,
+        parent_checkpoint: &CheckpointRef,
+        child_handles: &[SandboxHandle],
+        intermediate: SandboxState,
+        recorded: &[RecordedOperation],
+        slots: &[Arc<SandboxSlot>],
+        key_to_index: &BTreeMap<SandboxKey, usize>,
+    ) -> Result<Receipt, RuntimeError> {
+        let before = lock_unpoisoned(&slot.inner).clone();
+        let (config, paths) = self.config_and_paths(slot, OperationKind::Fork)?;
+        let parent_manifest = parent_checkpoint.manifest.ok_or_else(|| {
+            RuntimeError::InvalidState {
+                state: before.state,
+                operation: OperationKind::Fork,
+                reason: "fork parent checkpoint has no landed memory manifest".into(),
+            }
+        })?;
+        let parent_layers = effective_parent_store_layers(&config, &before.parent_store_layers);
+        let mut child_indices: Vec<usize> = Vec::with_capacity(child_handles.len());
+        let mut child_befores: Vec<SandboxInner> = Vec::with_capacity(child_handles.len());
+        let mut child_specs: Vec<ForkChildCall> = Vec::with_capacity(child_handles.len());
+        let mut child_layers_list: Vec<Vec<PathBuf>> = Vec::with_capacity(child_handles.len());
+        let mut seen_handles: BTreeSet<SandboxKey> = BTreeSet::new();
+        let mut seen_sandbox_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut seen_socket_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut seen_stores: BTreeSet<PathBuf> = BTreeSet::new();
+        seen_sandbox_dirs.insert(config.sandbox_dir.clone());
+        seen_socket_dirs.insert(config.socket_dir.clone());
+        seen_stores.insert(config.store.clone());
+        for parent_layer in &parent_layers {
+            seen_stores.insert(parent_layer.clone());
+        }
+        for handle in child_handles {
+            let key = (handle.sandbox_id.as_str().to_string(), handle.generation);
+            if !seen_handles.insert(key.clone()) {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!(
+                        "duplicate fork child handle {} generation {} in request",
+                        handle.sandbox_id.as_str(),
+                        handle.generation
+                    ),
+                });
+            }
+            if handle.sandbox_id == slot.handle.sandbox_id {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!(
+                        "fork child {} reuses the parent sandbox id",
+                        handle.sandbox_id.as_str()
+                    ),
+                });
+            }
+            let Some(&index) = key_to_index.get(&key) else {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!(
+                        "fork child {} generation {} is not registered in the sandbox table",
+                        handle.sandbox_id.as_str(),
+                        handle.generation
+                    ),
+                });
+            };
+            let child_slot = &slots[index];
+            let child_before = lock_unpoisoned(&child_slot.inner).clone();
+            if child_before.state != SandboxState::Preparing {
+                return Err(RuntimeError::InvalidState {
+                    state: child_before.state,
+                    operation: OperationKind::Fork,
+                    reason: format!(
+                        "fork child {} generation {} must be a pre-created Preparing sandbox (state {:?})",
+                        child_slot.handle.sandbox_id.as_str(),
+                        child_slot.handle.generation,
+                        child_before.state
+                    ),
+                });
+            }
+            if child_before.pending.is_some() {
+                return Err(RuntimeError::InvalidState {
+                    state: child_before.state,
+                    operation: OperationKind::Fork,
+                    reason: "fork child has a pending capture; resolve it before fork".into(),
+                });
+            }
+            let Some(child_config) = child_before.config.clone() else {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!(
+                        "fork child {} has no typed configuration; pre-create it with a Create request",
+                        child_slot.handle.sandbox_id.as_str()
+                    ),
+                });
+            };
+            child_config
+                .validate()
+                .map_err(|error| RuntimeError::InvalidRequest {
+                    reason: error.to_string(),
+                })?;
+            let sockets =
+                child_config
+                    .derived_sockets()
+                    .map_err(|error| RuntimeError::InvalidRequest {
+                        reason: error.to_string(),
+                    })?;
+            let child_paths = SandboxPaths::from_config(&child_slot.slot_dir, &child_config, sockets);
+            let chain = validate_fork_child_config(
+                &config,
+                &parent_layers,
+                &child_config,
+                &child_paths,
+                &mut seen_sandbox_dirs,
+                &mut seen_socket_dirs,
+                &mut seen_stores,
+            )?;
+            child_indices.push(index);
+            child_befores.push(child_before);
+            child_layers_list.push(chain.clone());
+            child_specs.push(ForkChildCall {
+                handle: child_slot.handle.clone(),
+                config: child_config,
+                paths: child_paths,
+                parent_store_layers: chain,
+            });
+        }
+
+        // Mark the parent and all children Forking (persisted for children so
+        // a crash mid-fork classifies them Failed; in-memory state also makes
+        // any external request observe Busy(Forking)).
+        {
+            let mut inner = lock_unpoisoned(&slot.inner);
+            inner.state = intermediate;
+        }
+        for (position, &index) in child_indices.iter().enumerate() {
+            let child_slot = &slots[index];
+            let mut next = child_befores[position].clone();
+            next.state = SandboxState::Forking;
+            next.parent_store_layers = child_layers_list[position].clone();
+            if let Err(error) = persist_slot(child_slot, &next) {
+                for (restore_pos, &restore_index) in child_indices.iter().enumerate() {
+                    let restore_slot = &slots[restore_index];
+                    let restore_inner = child_befores[restore_pos].clone();
+                    let _ = persist_slot(restore_slot, &restore_inner);
+                    *lock_unpoisoned(&restore_slot.inner) = restore_inner;
+                }
+                {
+                    let mut inner = lock_unpoisoned(&slot.inner);
+                    *inner = before.clone();
+                }
+                return Err(RuntimeError::from(error));
+            }
+            {
+                let mut inner = lock_unpoisoned(&child_slot.inner);
+                *inner = next;
+            }
+        }
+
+        let call = BackendCall {
+            op_id: &request.op_id,
+            handle: &slot.handle,
+            config: &config,
+            paths: &paths,
+            last_published: before.last_published.as_ref(),
+            committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &parent_layers,
+        };
+        let outcome = match self.backend.fork(&call, parent_checkpoint, &child_specs) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // The backend contract guarantees an Err leaves every child
+                // untouched (no family serve, no child processes started).
+                for (position, &index) in child_indices.iter().enumerate() {
+                    let child_slot = &slots[index];
+                    let restore = child_befores[position].clone();
+                    let _ = persist_slot(child_slot, &restore);
+                    *lock_unpoisoned(&child_slot.inner) = restore;
+                }
+                {
+                    let mut inner = lock_unpoisoned(&slot.inner);
+                    *inner = before.clone();
+                }
+                return Err(error);
+            }
+        };
+        if outcome.children.len() != child_handles.len() {
+            return Err(RuntimeError::InvalidRequest {
+                reason: format!(
+                    "fork backend returned {} child outcomes for {} children",
+                    outcome.children.len(),
+                    child_handles.len()
+                ),
+            });
+        }
+        let mut receipt_children: Vec<ChildForkResult> = Vec::with_capacity(child_handles.len());
+        for (position, child_outcome) in outcome.children.iter().enumerate() {
+            if child_outcome.handle != child_specs[position].handle {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: format!(
+                        "fork backend child outcome order mismatch at child {position}: got {} generation {}, expected {} generation {}",
+                        child_outcome.handle.sandbox_id.as_str(),
+                        child_outcome.handle.generation,
+                        child_specs[position].handle.sandbox_id.as_str(),
+                        child_specs[position].handle.generation
+                    ),
+                });
+            }
+            receipt_children.push(ChildForkResult {
+                handle: child_outcome.handle.clone(),
+                outcome: child_outcome.outcome.clone(),
+                load_us: child_outcome.load_us,
+            });
+        }
+        let receipt = ForkReceipt {
+            op_id: request.op_id.clone(),
+            sandbox: slot.handle.clone(),
+            state: SandboxState::Running,
+            parent_checkpoint: parent_checkpoint.clone(),
+            children: receipt_children,
+            family_serve: outcome.family_serve.clone(),
+            timings_us: outcome.timings_us,
+        };
+        receipt.validate()?;
+
+        // Persist each child slot outcome before recording the parent receipt.
+        let mut child_persist_error: Option<RuntimeError> = None;
+        for (position, child_outcome) in outcome.children.iter().enumerate() {
+            let child_slot = &slots[child_indices[position]];
+            let mut next = child_befores[position].clone();
+            next.parent_store_layers = child_layers_list[position].clone();
+            next.pending = None;
+            next.boundaries_blocked = false;
+            match &child_outcome.outcome {
+                ChildForkOutcome::Loaded { .. } => {
+                    next.state = SandboxState::Running;
+                    next.processes = child_outcome.processes.clone();
+                    let checkpoint_ref = CheckpointRef {
+                        commit: parent_checkpoint.commit,
+                        manifest: Some(parent_manifest),
+                        generation: child_slot.handle.generation,
+                    };
+                    next.last_published = Some(checkpoint_ref.clone());
+                    next.committed_checkpoints = vec![checkpoint_ref];
+                    next.cached_head = Some(parent_checkpoint.commit);
+                    next.cached_checkpoints = vec![PublishedCheckpoint {
+                        commit: parent_checkpoint.commit,
+                        tree: outcome.parent_tree,
+                        manifest: Some(parent_manifest),
+                        manifest_depth: Some(outcome.manifest_depth),
+                        runtime_snapshot_ref: Some(parent_manifest),
+                        runtime_compat: Some(outcome.runtime_compat.clone()),
+                    }];
+                    next.cached_receipt = None;
+                    next.memory_base = Some(CheckpointMemoryBase {
+                        manifest: parent_manifest,
+                        depth: outcome.manifest_depth,
+                    });
+                }
+                ChildForkOutcome::Failed { .. } => {
+                    next.state = SandboxState::Failed;
+                    next.processes = child_outcome.processes.clone();
+                    next.last_published = None;
+                    next.committed_checkpoints.clear();
+                    next.cached_head = None;
+                    next.cached_checkpoints.clear();
+                    next.cached_receipt = None;
+                    next.memory_base = None;
+                }
+            }
+            if let Err(error) = persist_slot(child_slot, &next) {
+                let mut failed = next.clone();
+                failed.state = SandboxState::Failed;
+                failed.last_published = None;
+                failed.committed_checkpoints.clear();
+                failed.cached_head = None;
+                failed.cached_checkpoints.clear();
+                failed.cached_receipt = None;
+                failed.memory_base = None;
+                let _ = persist_slot(child_slot, &failed);
+                {
+                    let mut inner = lock_unpoisoned(&child_slot.inner);
+                    *inner = failed;
+                }
+                child_persist_error.get_or_insert(RuntimeError::from(error));
+                continue;
+            }
+            {
+                let mut inner = lock_unpoisoned(&child_slot.inner);
+                *inner = next;
+            }
+        }
+        if let Some(error) = child_persist_error {
+            let mut fence = before.clone();
+            fence.state = SandboxState::Failed;
+            fence.processes = outcome.parent_processes;
+            preserve_post_effect_fence(slot, &fence);
+            return Err(error);
+        }
+
+        let fork_receipt = Receipt::Fork(receipt);
+        let mut next = before.clone();
+        next.state = SandboxState::Running;
+        next.processes = outcome.parent_processes;
+        let mut fence = next.clone();
+        fence.state = SandboxState::Failed;
+        commit_post_effect_operation(
+            slot,
+            next,
+            fence,
+            &request.op_id,
+            recorded,
+            RecordedOperation {
+                request: request.clone(),
+                receipt: fork_receipt.clone(),
+            },
+        )?;
+        Ok(fork_receipt)
+    }
+
     fn apply_live_checkpoint(
         &self,
         slot: &SandboxSlot,
@@ -2041,6 +2612,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let live_call = LiveCheckpointCall {
             call,
@@ -2097,6 +2669,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let mut observer = ServiceLiveObserver::new(slot, pending_record.dirty_fetch);
         match self
@@ -2364,6 +2937,7 @@ impl RuntimeService {
             paths: &paths,
             last_published: before.last_published.as_ref(),
             committed_checkpoints: &before.committed_checkpoints,
+            parent_store_layers: &before.parent_store_layers,
         };
         let outcome = match self.backend.restore(&call, target) {
             Ok(outcome) => outcome,

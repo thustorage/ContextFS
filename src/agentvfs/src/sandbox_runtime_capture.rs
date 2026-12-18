@@ -1,4 +1,6 @@
-//! Phase 2 live-capture boundary for the synchronous Firecracker Runtime.
+//! Phase 2/3 live-capture boundary for the synchronous Firecracker Runtime.
+//! Diff split/prefault/validation carry nearest-first read-only parent memory
+//! layers (`--parent-store` chain) so forked children capture layered Diffs.
 //!
 //! This module owns the process/fd/proof/artifact boundary between the FC
 //! backend and the existing `memsnap` CLI without depending on the control
@@ -42,8 +44,9 @@
 //! resume -> `mark_vm_resumed` -> [`DeferredLiveCapture::land`]/
 //! [`force_land`](DeferredLiveCapture::force_land). Discard before land with
 //! [`DeferredLiveCapture::abort_before_land`] (never auto-lands on drop).
-//! [`validate_landed_manifest`] is the reusable depth/fs_root/tail/closure
-//! check for same-operation retry/reconciliation.
+//! [`validate_landed_manifest`] / [`validate_landed_manifest_layered`] are the
+//! reusable depth/fs_root/tail/closure checks for same-operation
+//! retry/reconciliation across a child store and its parent layers.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -62,15 +65,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::dax_dirty::decode_hex_words;
 use crate::hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash};
+use crate::memserve;
+use crate::pack_store::MemStore;
 use crate::memsnap::{
-    manifest_head, verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
+    verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
     MANIFEST_VERSION_FC_SPARSE, MTAIL_TAG, PAGE_SIZE,
 };
 use crate::memsnap_fc::{dirty_log_present_set, LiveRegion, LiveRegionVa};
 use crate::memsnap_prefault::{
     SwapProof, DEFAULT_PREFAULT_MAX_MIB, PREFAULT_MAX_MIB_ENV, PREFAULT_SWAP_FLOOR_MIB_ENV,
 };
-use crate::pack_store::MemStore;
 use crate::sandbox_runtime::{
     evaluate_root_guard, CaptureWindow, CapturedArtifactRef, DirtyMode, FcProcessIdentity,
     OperationId, PauseContext, ResumeFence, RootGuardVerdict, RootProofInterval, RootProofPhase,
@@ -2255,6 +2259,8 @@ pub struct PrefaultRequest {
     pub mem_size: u64,
     pub parent_manifest: Hash,
     pub store: PathBuf,
+    /// Nearest-first read-only parent memory layers (nested fork chain).
+    pub parent_stores: Vec<PathBuf>,
     pub memsnap_binary: PathBuf,
     pub work_dir: PathBuf,
     pub timeouts: CaptureTimeouts,
@@ -2581,7 +2587,11 @@ pub fn run_prefault_plan(request: &PrefaultRequest) -> Result<PrefaultPlanOutcom
         .arg("--parent-manifest")
         .arg(hash_to_hex(&request.parent_manifest))
         .arg("--store")
-        .arg(&request.store)
+        .arg(&request.store);
+    for parent_store in &request.parent_stores {
+        spec = spec.arg("--parent-store").arg(parent_store);
+    }
+    spec = spec
         .env(PREFAULT_MAX_MIB_ENV, request.options.max_mib.to_string())
         .env(
             PREFAULT_SWAP_FLOOR_MIB_ENV,
@@ -2836,12 +2846,44 @@ fn mask_shape(shape: &ManifestShape) -> &'static str {
     }
 }
 
-/// Validate a landed manifest in `store_dir` against its capture
-/// expectation: version/depth/parent shape, fs_root, tail hash, page space,
-/// single FC block, and complete memory closure (mman/mtail/chunks re-hashed
-/// and parent-chain resolution). Any mismatch fails closed.
+/// Open the primary memory store and its nearest-first read-only parent
+/// layers for manifest validation. A fork-child primary store may not have a
+/// `mem.pack` yet; only the parents are opened read-only in that case.
+pub fn open_memory_layers_for_validation(
+    store_dir: &Path,
+    parent_stores: &[PathBuf],
+) -> crate::Result<Vec<MemStore>> {
+    if !store_dir
+        .join(crate::pack_store::MEM_PACK_FILE)
+        .is_file()
+        && !parent_stores.is_empty()
+    {
+        let mut layers = Vec::with_capacity(parent_stores.len());
+        for parent in parent_stores {
+            layers.push(MemStore::open_read_only(parent)?);
+        }
+        return Ok(layers);
+    }
+    memserve::open_memory_layers_read_only(store_dir, parent_stores)
+}
+
 pub fn validate_landed_manifest(
     store_dir: &Path,
+    expectation: &ManifestExpectation,
+) -> Result<ManifestValidation, CaptureError> {
+    validate_landed_manifest_layered(store_dir, &[], expectation)
+}
+
+/// Layered form of [`validate_landed_manifest`]: validate a landed manifest
+/// in `store_dir` against its capture expectation (version/depth/parent shape,
+/// fs_root, tail hash, page space, single FC block, and complete memory
+/// closure with mman/mtail/chunks re-hashed and parent-chain resolution). The
+/// primary child store and nearest-first read-only parent layers are opened
+/// read-only (no second writer, no create/truncate). Any mismatch fails
+/// closed.
+pub fn validate_landed_manifest_layered(
+    store_dir: &Path,
+    parent_stores: &[PathBuf],
     expectation: &ManifestExpectation,
 ) -> Result<ManifestValidation, CaptureError> {
     expectation.validate_shape()?;
@@ -2855,15 +2897,21 @@ pub fn validate_landed_manifest(
             ),
         });
     }
-    let store = MemStore::open(store_dir).map_err(|error| CaptureError::Manifest {
-        manifest: expectation.manifest,
-        reason: format!("open memory store: {error}"),
-    })?;
-    let head =
-        manifest_head(&store, &expectation.manifest).map_err(|error| CaptureError::Manifest {
+    let layers = open_memory_layers_for_validation(store_dir, parent_stores).map_err(
+        |error| CaptureError::Manifest {
             manifest: expectation.manifest,
-            reason: format!("manifest head: {error}"),
-        })?;
+            reason: format!("open memory store: {error}"),
+        },
+    )?;
+    let head = memserve::manifest_head_layered(
+        &layers[0],
+        &layers[1..],
+        &expectation.manifest,
+    )
+    .map_err(|error| CaptureError::Manifest {
+        manifest: expectation.manifest,
+        reason: format!("manifest head: {error}"),
+    })?;
     let expect_version = expectation.expected_version();
     if head.version != expect_version {
         return Err(CaptureError::Manifest {
@@ -2953,8 +3001,14 @@ pub fn validate_landed_manifest(
             ),
         });
     }
+    let reader = memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
+        CaptureError::Manifest {
+            manifest: expectation.manifest,
+            reason: format!("memory closure layers: {error}"),
+        }
+    })?;
     let closure_records =
-        verify_memory_closure(&store, &[expectation.manifest]).map_err(|error| {
+        verify_memory_closure(&reader, &[expectation.manifest]).map_err(|error| {
             CaptureError::Manifest {
                 manifest: expectation.manifest,
                 reason: format!("memory closure: {error}"),
@@ -3070,6 +3124,8 @@ pub struct LiveSplitArgsRequest {
     pub mem_size: u64,
     pub vmstate: PathBuf,
     pub store: PathBuf,
+    /// Nearest-first read-only parent memory layers (nested fork chain).
+    pub parent_stores: Vec<PathBuf>,
     pub fs_root: Hash,
     pub parent_manifest: Option<Hash>,
     pub dirty_bitmap: Option<PathBuf>,
@@ -3148,6 +3204,18 @@ pub fn build_live_split_args(
     args.push(request.vmstate.as_os_str().to_os_string());
     push_arg!("--store");
     args.push(request.store.as_os_str().to_os_string());
+    if !request.parent_stores.is_empty() && request.parent_manifest.is_none() {
+        return Err(invalid(
+            "--parent-store requires --parent-manifest (the layered parent is read for parent-manifest resolution)",
+        ));
+    }
+    for parent_store in &request.parent_stores {
+        if parent_store.as_os_str().is_empty() {
+            return Err(invalid("--parent-store path must not be empty"));
+        }
+        push_arg!("--parent-store");
+        args.push(parent_store.as_os_str().to_os_string());
+    }
     push_arg!("--fs-root");
     args.push(OsString::from(hash_to_hex(&request.fs_root)));
     push_arg!("--incremental");
@@ -3169,6 +3237,7 @@ pub fn build_live_split_args(
 
 fn parent_depth_for_shape(
     store_dir: &Path,
+    parent_stores: &[PathBuf],
     parent_manifest: &Hash,
     mem_size: u64,
     shape: DiffManifestShape,
@@ -3183,11 +3252,18 @@ fn parent_depth_for_shape(
             store_dir.display()
         )));
     }
-    let store = MemStore::open(store_dir).map_err(|error| CaptureError::Manifest {
-        manifest: *parent_manifest,
-        reason: format!("open store for parent head: {error}"),
-    })?;
-    let head = manifest_head(&store, parent_manifest).map_err(|error| CaptureError::Manifest {
+    let layers = open_memory_layers_for_validation(store_dir, parent_stores).map_err(
+        |error| CaptureError::Manifest {
+            manifest: *parent_manifest,
+            reason: format!("open store for parent head: {error}"),
+        },
+    )?;
+    let head = memserve::manifest_head_layered(
+        &layers[0],
+        &layers[1..],
+        parent_manifest,
+    )
+    .map_err(|error| CaptureError::Manifest {
         manifest: *parent_manifest,
         reason: format!("parent manifest head: {error}"),
     })?;
@@ -3630,6 +3706,8 @@ pub struct CapturedArtifactMeta {
     pub tail_hash: Hash,
     pub mem_size: u64,
     pub store: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_stores: Vec<PathBuf>,
     pub vmstate: PathBuf,
     pub capture_started_ns: u64,
     pub capture_finished_ns: u64,
@@ -3702,6 +3780,7 @@ struct LiveCaptureStart {
     memsnap_binary: PathBuf,
     work_dir: PathBuf,
     parent_manifest: Option<Hash>,
+    parent_stores: Vec<PathBuf>,
     dirty_bitmap: Option<PathBuf>,
     dirty_bitmap_cleanup: Option<PathBuf>,
     shape: ManifestShape,
@@ -4105,7 +4184,11 @@ impl DeferredLiveCapture {
                 store_consistent: true,
             });
         }
-        let validation = match validate_landed_manifest(&self.meta.store, &self.meta.expectation())
+        let validation = match validate_landed_manifest_layered(
+            &self.meta.store,
+            &self.meta.parent_stores,
+            &self.meta.expectation(),
+        )
         {
             Ok(validation) => validation,
             Err(error) => {
@@ -4441,6 +4524,7 @@ fn spawn_deferred_live(
         mem_size: start.mem_size,
         vmstate: start.vmstate.clone(),
         store: start.store.clone(),
+        parent_stores: start.parent_stores.clone(),
         fs_root: start.fs_root,
         parent_manifest: start.parent_manifest,
         dirty_bitmap: start.dirty_bitmap.clone(),
@@ -4570,6 +4654,7 @@ fn spawn_deferred_live(
         tail_hash: start.tail_hash,
         mem_size: start.mem_size,
         store: start.store.clone(),
+        parent_stores: start.parent_stores.clone(),
         vmstate: start.vmstate.clone(),
         capture_started_ns: start.capture_started_ns,
         capture_finished_ns,
@@ -4857,6 +4942,7 @@ pub fn capture_root_live(
         memsnap_binary: request.memsnap_binary.clone(),
         work_dir: request.work_dir.clone(),
         parent_manifest: None,
+        parent_stores: Vec::new(),
         dirty_bitmap: None,
         dirty_bitmap_cleanup: None,
         shape: ManifestShape::RootDense,
@@ -5275,6 +5361,8 @@ pub struct DiffCaptureRequest {
     pub fs_root: Hash,
     pub vmstate: PathBuf,
     pub store: PathBuf,
+    /// Nearest-first read-only parent memory layers (nested fork chain).
+    pub parent_stores: Vec<PathBuf>,
     pub memsnap_binary: PathBuf,
     pub work_dir: PathBuf,
     pub parent_manifest: Hash,
@@ -5343,6 +5431,7 @@ pub fn capture_diff_live(
     };
     let (shape, expected_depth) = parent_depth_for_shape(
         &request.store,
+        &request.parent_stores,
         &request.parent_manifest,
         request.mem_size,
         request.shape,
@@ -5405,6 +5494,7 @@ pub fn capture_diff_live(
         memsnap_binary: request.memsnap_binary.clone(),
         work_dir: request.work_dir.clone(),
         parent_manifest: Some(request.parent_manifest),
+        parent_stores: request.parent_stores.clone(),
         dirty_bitmap: dirty_path.clone(),
         dirty_bitmap_cleanup: dirty_path,
         shape,

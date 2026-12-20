@@ -34,14 +34,13 @@ use agentvfs::sandbox_runtime_capture::{
     apply_prefault_outcome, apply_prefault_plan, build_live_split_args, capture_diff_live,
     capture_root_live, ensure_root_absent_zero_allowed, fetch_guest_dirty_log, monotonic_now_ns,
     observe_guest_smaps_swap_proof, parse_guest_mem_maps_text, parse_guest_mem_maps_va_text,
-    read_log_tail_bounded, run_prefault_plan, validate_landed_manifest,
-    validate_landed_manifest_layered, BoundedTail,
-    BrokeredGuestMem, BrokeredProcFds, CaptureError, CaptureRole, CaptureState, CaptureTimeouts,
-    DiffCaptureRequest, DiffManifestShape, DirtyUnionLog, LiveSplitArgsRequest,
-    ManifestExpectation, ManifestShape, PrefaultOptions, PrefaultPlanOutcome, PrefaultPlanV1,
-    PrefaultRangeV1, PrefaultRequest, RootCaptureError, RootProofTracker, SwapProofKind,
-    MAPS_CHILD_FD, MAX_CAPTURE_STDERR_BYTES, MAX_LOG_TAIL_BYTES, MEMFD_CHILD_FD, PAGEMAP_CHILD_FD,
-    SMAPS_CHILD_FD,
+    read_log_tail_bounded, run_prefault_plan, run_prefault_plan_with_clean_proof,
+    validate_landed_manifest, validate_landed_manifest_layered, BoundedTail, BrokeredGuestMem,
+    BrokeredProcFds, CaptureError, CaptureRole, CaptureState, CaptureTimeouts, DiffCaptureRequest,
+    DiffManifestShape, DirtyUnionLog, LiveSplitArgsRequest, ManifestExpectation, ManifestShape,
+    PrefaultOptions, PrefaultPlanOutcome, PrefaultPlanV1, PrefaultRangeV1, PrefaultRequest,
+    RootCaptureError, RootProofTracker, SwapProofKind, MAPS_CHILD_FD, MAX_CAPTURE_STDERR_BYTES,
+    MAX_LOG_TAIL_BYTES, MEMFD_CHILD_FD, PAGEMAP_CHILD_FD, SMAPS_CHILD_FD,
 };
 use agentvfs::sandbox_runtime_process::{
     observe_process, open_verified_pidfd, pidfd_getfd, ProcessError, ProcessObservation,
@@ -1952,7 +1951,8 @@ fn real_parented_diff_sparse_and_prefault_evidence() {
         options: PrefaultOptions::default(),
         stderr_log: Some(dir.join("prefault.stderr.log")),
     };
-    let prefault = run_prefault_plan(&prefault_request).expect("real prefault-plan");
+    let prefault = run_prefault_plan_with_clean_proof(&prefault_request)
+        .expect("real in-process clean prefault proof");
     assert!(
         prefault.plan.ranges.is_empty(),
         "guest swap clean yields empty plan"
@@ -1962,6 +1962,11 @@ fn real_parented_diff_sparse_and_prefault_evidence() {
     assert!(prefault
         .stderr_tail
         .contains("proof=swap-clean scope=guest"));
+    assert!(prefault
+        .stderr_tail
+        .contains("Runtime in-process guest proof"));
+    let proof_log = fs::read_to_string(dir.join("prefault.stderr.log")).unwrap();
+    assert!(proof_log.contains("proof=swap-clean scope=guest"));
     prefault.validate_proof_rules().expect("clean proof rules");
     let applied_empty =
         apply_prefault_outcome(&dir.join("unused.sock"), &prefault, timeouts.prefault_ms).unwrap();

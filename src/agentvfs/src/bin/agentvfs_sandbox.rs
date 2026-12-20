@@ -1,5 +1,6 @@
 //! `agentvfs-sandbox`: UDS Runtime service binary (Phase 1 `fs_only`, Phase
-//! 2 live-deferred checkpoint/land/restore/rollback, and Phase 3 fork).
+//! 2 live-deferred checkpoint/land/restore/rollback, Phase 3 fork, and
+//! Phase 5 Runtime-owned guest dispatch).
 //!
 //! `serve` runs the synchronous line-JSON runtime control server on a `0600`
 //! Unix socket; the remaining forms are a one-shot newline-JSON client
@@ -35,6 +36,7 @@ fn usage() -> String {
         "       agentvfs-sandbox --socket PATH raw <JSON_LINE>",
         "       agentvfs-sandbox --socket PATH create --sandbox-id ID --generation N --config FILE [--op-id ID]",
         "       agentvfs-sandbox --socket PATH <status|start|checkpoint|stop|kill|recover> --sandbox-id ID --generation N [--op-id ID]",
+        "       agentvfs-sandbox --socket PATH guest-run --sandbox-id ID --generation N [--done-timeout-ms N] [--fork-timeout-ms N] [--max-events N] [--fork-lengths JSON] [--measure-store-bytes BOOL] [--op-id ID]",
         "       agentvfs-sandbox --socket PATH rollback --sandbox-id ID --generation N --target-commit HEX --target-generation N [--target-manifest HEX] [--mode inplace|restore] [--op-id ID]",
         "       agentvfs-sandbox --socket PATH restore --sandbox-id ID --generation N --target-commit HEX --target-generation N --target-manifest HEX [--op-id ID]",
         "       agentvfs-sandbox --socket PATH fork --sandbox-id ID --generation N --parent-commit HEX --parent-generation N --parent-manifest HEX --children ID:GEN[,ID:GEN...] [--op-id ID]",
@@ -244,6 +246,48 @@ fn client_line(op: &str, args: &[String]) -> Result<String, String> {
         "status" | "start" | "checkpoint" | "stop" | "kill" | "recover" => {
             reject_unknown_flags(&flags, &["--sandbox-id", "--generation", "--op-id"])?;
             build_request(&op_id, &sandbox_id, generation, json!({"kind": op}))
+        }
+        "guest-run" => {
+            reject_unknown_flags(
+                &flags,
+                &[
+                    "--sandbox-id",
+                    "--generation",
+                    "--op-id",
+                    "--done-timeout-ms",
+                    "--fork-timeout-ms",
+                    "--max-events",
+                    "--fork-lengths",
+                    "--measure-store-bytes",
+                ],
+            )?;
+            let mut options = json!({});
+            for (flag, field) in [
+                ("--done-timeout-ms", "done_timeout_ms"),
+                ("--fork-timeout-ms", "fork_timeout_ms"),
+                ("--max-events", "max_events"),
+            ] {
+                if let Some(value) = flags.get(flag) {
+                    options[field] = json!(value.parse::<u64>().map_err(|error| {
+                        format!("{flag} must be an unsigned integer: {error}")
+                    })?);
+                }
+            }
+            if let Some(value) = flags.get("--fork-lengths") {
+                options["fork_lengths"] = serde_json::from_str(value)
+                    .map_err(|error| format!("parse --fork-lengths JSON: {error}"))?;
+            }
+            if let Some(value) = flags.get("--measure-store-bytes") {
+                options["measure_store_bytes"] = json!(value.parse::<bool>().map_err(|error| {
+                    format!("--measure-store-bytes must be true or false: {error}")
+                })?);
+            }
+            build_request(
+                &op_id,
+                &sandbox_id,
+                generation,
+                json!({"kind": "guest_run", "options": options}),
+            )
         }
         "rollback" => {
             reject_unknown_flags(

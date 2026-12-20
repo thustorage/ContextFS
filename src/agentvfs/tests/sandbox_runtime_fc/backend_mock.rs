@@ -157,7 +157,11 @@ fn handle_nydusd(state: &Arc<Mutex<NydusdMockState>>, request: &MockRequest) -> 
                 .unwrap_or_else(|| root.clone());
             state.commit = Some(root.clone());
             state.head = Some(tree);
-            MockReply::ok_json(json!({"branch": state.branch, "head": root}))
+            MockReply::ok_json(json!({
+                "branch": state.branch,
+                "head": root,
+                "delta": {"ops": [], "open_rewound": []},
+            }))
         }
         _ => MockReply::status(404, "{\"error\":\"no route\"}"),
     }
@@ -703,7 +707,7 @@ fn mock_rollback_inplace_drain_go_and_http_failure() {
         rollback_requests[0].json_body(),
         json!({
             "root": hash_to_hex(&commit_a),
-            "include_delta": false,
+            "include_delta": true,
             "include_rb_pack": false,
         })
     );

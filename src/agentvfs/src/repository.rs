@@ -2032,6 +2032,12 @@ impl Repository {
         crate::memsnap::open_memory_layers(&self.store).map_err(map_cas)
     }
 
+    fn open_memory_layers_for_publication(
+        &self,
+    ) -> io::Result<Option<Vec<crate::pack_store::MemStore>>> {
+        crate::memsnap::open_memory_layers_for_publication(&self.store).map_err(map_cas)
+    }
+
     /// Decide whether one merge parent's runtime snapshot may stand in for
     /// the merge commit. Every gate is structural: the source tree must
     /// equal the merge tree, the runtime link must exist, the memory
@@ -2199,14 +2205,15 @@ impl Repository {
         }
         let current = self.store.read_ref(branch).map_err(map_cas)?;
 
-        // Fail-closed validation before anything is minted.
+        // Fail-closed validation before anything is minted. Keep the primary
+        // handle for the anchor below instead of reopening the same store.
+        let Some(mut layers) = self.open_memory_layers_for_publication()? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "agentvfs: a runtime checkpoint requires a pack-layout memory half",
+            ));
+        };
         {
-            let Some(layers) = self.open_memory_layers()? else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "agentvfs: a runtime checkpoint requires a pack-layout memory half",
-                ));
-            };
             let reader = crate::memsnap::LayeredMemoryReader::new(
                 layers
                     .iter()
@@ -2282,8 +2289,7 @@ impl Repository {
         // Memory durability first: the anchor pairing, then the memory
         // half's fsync; the FS commit object rides the CAS's own
         // data-before-metadata fsync.
-        let mut own_mem =
-            crate::pack_store::MemStore::open(self.store.root()).map_err(map_cas)?;
+        let own_mem = &mut layers[0];
         own_mem.note_mem_anchor(&tree, &manifest).map_err(map_cas)?;
         own_mem.commit().map_err(map_cas)?;
 

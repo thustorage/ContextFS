@@ -852,16 +852,24 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
         (Some(hex), Some(dir)) => {
             let ph = hex_to_hash_strict(hex)
                 .ok_or_else(|| fc_bad_usage("--parent-manifest: invalid hash hex"))?;
-            let (store, parent_layers) =
-                memserve::open_memory_layers_with_parents(dir, &parent_stores)?;
-            let pm = memserve::load_manifest_layered(&store, &parent_layers, &ph)
+            let layers = memserve::open_memory_layers_read_only(dir, &parent_stores)?;
+            let (store, parent_layers) = layers
+                .split_first()
+                .expect("read-only layered open returns the primary");
+            let pm = memserve::load_manifest_layered(store, parent_layers, &ph)
                 .map_err(|e| fc_bad_usage(&format!("--parent-manifest: {e}")))?;
             if pm.blocks.len() != 1 {
                 return Err(fc_bad_usage(
                     "--parent-manifest: expected the firecracker single-block shape",
                 ));
             }
-            Some(pm.blocks.into_iter().next().expect("len checked").page_hashes)
+            Some(
+                pm.blocks
+                    .into_iter()
+                    .next()
+                    .expect("len checked")
+                    .page_hashes,
+            )
         }
         _ => {
             return Err(fc_bad_usage(
@@ -959,9 +967,11 @@ fn fc_join_cmd(args: &[String]) -> Result<()> {
         .ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
     let out = std::fs::File::create(&out)
         .map_err(|e| CasError::InvalidInput(format!("create {}: {e}", out.display())))?;
-    let (store, parent_layers) =
-        memserve::open_memory_layers_with_parents(&store, &parent_stores)?;
-    join_firecracker_layered(&store, &mhash, &out, &parent_layers)
+    let layers = memserve::open_memory_layers_read_only(&store, &parent_stores)?;
+    let (store, parent_layers) = layers
+        .split_first()
+        .expect("read-only layered open returns the primary");
+    join_firecracker_layered(store, &mhash, &out, parent_layers)
 }
 
 /// What fc_resolve produced: the validated manifest, the shared chunk
@@ -2609,15 +2619,16 @@ fn manifest_head_cmd(args: &[String]) -> Result<()> {
     }
     if positional.len() != 2 {
         return Err(CasError::InvalidInput(
-            "memsnap manifest-head: want <manifest-hex> <store-root> [--parent-store <dir>]"
-                .into(),
+            "memsnap manifest-head: want <manifest-hex> <store-root> [--parent-store <dir>]".into(),
         ));
     }
     let mhash = hex_to_hash_strict(&positional[0])
         .ok_or_else(|| CasError::InvalidInput("memsnap: invalid manifest hash hex".into()))?;
-    let (store, parent_layers) =
-        memserve::open_memory_layers_with_parents(Path::new(&positional[1]), &parent_stores)?;
-    let head = memserve::manifest_head_layered(&store, &parent_layers, &mhash)?;
+    let layers = memserve::open_memory_layers_read_only(Path::new(&positional[1]), &parent_stores)?;
+    let (store, parent_layers) = layers
+        .split_first()
+        .expect("read-only layered open returns the primary");
+    let head = memserve::manifest_head_layered(store, parent_layers, &mhash)?;
     println!(
         "{}",
         serde_json::json!({

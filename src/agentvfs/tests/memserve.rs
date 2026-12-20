@@ -307,7 +307,7 @@ fn inject_register_uffd_into_spawned_child() {
         .expect("spawn helper");
     let pid = child.id() as i32;
 
-    // wait for the helper's READY line (libtest prints a prelude first)
+    // Match the final token: libtest may prefix the helper's READY with the test name.
     let mut out = child.stdout.take().unwrap();
     let mut got_ready = false;
     for _ in 0..16 {
@@ -320,7 +320,7 @@ fn inject_register_uffd_into_spawned_child() {
             }
             line.push(byte[0] as char);
         }
-        if line.trim() == "READY" {
+        if line.split_whitespace().last() == Some("READY") {
             got_ready = true;
             break;
         }

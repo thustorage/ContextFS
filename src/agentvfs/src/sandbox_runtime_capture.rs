@@ -66,15 +66,16 @@ use serde::{Deserialize, Serialize};
 use crate::dax_dirty::decode_hex_words;
 use crate::hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash};
 use crate::memserve;
-use crate::pack_store::MemStore;
 use crate::memsnap::{
-    verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
-    MANIFEST_VERSION_FC_SPARSE, MTAIL_TAG, PAGE_SIZE,
+    verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC, MANIFEST_VERSION_FC_SPARSE,
+    MTAIL_TAG, PAGE_SIZE,
 };
 use crate::memsnap_fc::{dirty_log_present_set, LiveRegion, LiveRegionVa};
 use crate::memsnap_prefault::{
+    decide_swap_proof, read_guest_smaps_swap, read_swap_evidence, GuestSwapEvidence, SwapEvidence,
     SwapProof, DEFAULT_PREFAULT_MAX_MIB, PREFAULT_MAX_MIB_ENV, PREFAULT_SWAP_FLOOR_MIB_ENV,
 };
+use crate::pack_store::MemStore;
 use crate::sandbox_runtime::{
     evaluate_root_guard, CaptureWindow, CapturedArtifactRef, DirtyMode, FcProcessIdentity,
     OperationId, PauseContext, ResumeFence, RootGuardVerdict, RootProofInterval, RootProofPhase,
@@ -2523,11 +2524,73 @@ fn parse_prefault_proof_marker(stderr: &str) -> Option<SwapProofKind> {
     }
 }
 
-/// Run the parented-Diff pre-fault census (`memsnap prefault-plan`) with the
-/// identity-bound memfd / maps / pagemap / smaps brokered as inherited fds.
+fn clean_prefault_outcome(
+    proof: SwapProof,
+    global: SwapEvidence,
+    guest: Option<GuestSwapEvidence>,
+    floor_mib: u64,
+    started: Instant,
+    stderr_log: Option<&Path>,
+) -> Result<PrefaultPlanOutcome, CaptureError> {
+    let detail = match (proof, guest) {
+        (SwapProof::CleanGlobal, _) => format!(
+            "PREFAULT-PLAN {} swap-used={}KiB swap-total={}KiB floor={floor_mib}MiB \
+             ({PREFAULT_SWAP_FLOOR_MIB_ENV}) — Runtime in-process global proof; census not required",
+            proof.marker(),
+            global.used_kib(),
+            global.total_kib,
+        ),
+        (SwapProof::CleanGuest, Some(guest)) => format!(
+            "PREFAULT-PLAN {} swap-used={}KiB guest-swap={}KiB guest-vmas={} \
+             floor={floor_mib}MiB ({PREFAULT_SWAP_FLOOR_MIB_ENV}) — Runtime in-process guest proof; census not required",
+            proof.marker(),
+            global.used_kib(),
+            guest.swap_kib,
+            guest.vmas,
+        ),
+        _ => {
+            return Err(CaptureError::PrefaultUnsafe {
+                detail: "internal clean-prefault outcome lacks its required proof scope".into(),
+            })
+        }
+    };
+    if let Some(path) = stderr_log {
+        let mut tail = BoundedTail::new(MAX_CAPTURE_STDERR_BYTES);
+        tail.push(detail.as_bytes());
+        write_bounded_log(path, &tail);
+    }
+    let outcome = PrefaultPlanOutcome {
+        plan: PrefaultPlanV1 { ranges: Vec::new() },
+        proof: Some(proof.into()),
+        stderr_tail: detail,
+        elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+    };
+    outcome.validate_proof_rules()?;
+    Ok(outcome)
+}
+
+/// Run the complete parented-Diff pre-fault census (`memsnap prefault-plan`)
+/// with identity-bound memfd / maps / pagemap / smaps inherited by the child.
 /// Any failure is fail-closed `PrefaultUnsafe`; the process group is killed
 /// and reaped on timeout or error.
 pub fn run_prefault_plan(request: &PrefaultRequest) -> Result<PrefaultPlanOutcome, CaptureError> {
+    run_prefault_plan_impl(request, false)
+}
+
+/// Reuse the CLI's global/guest swap-clean proof in-process. A sufficient
+/// proof returns the same sanctioned empty plan without spawning the census;
+/// otherwise this falls through to [`run_prefault_plan`]'s complete child
+/// census and size gate.
+pub fn run_prefault_plan_with_clean_proof(
+    request: &PrefaultRequest,
+) -> Result<PrefaultPlanOutcome, CaptureError> {
+    run_prefault_plan_impl(request, true)
+}
+
+fn run_prefault_plan_impl(
+    request: &PrefaultRequest,
+    allow_in_process_proof: bool,
+) -> Result<PrefaultPlanOutcome, CaptureError> {
     if !request.identity.is_valid() {
         return Err(invalid("prefault requires a valid FC identity"));
     }
@@ -2560,10 +2623,52 @@ pub fn run_prefault_plan(request: &PrefaultRequest) -> Result<PrefaultPlanOutcom
     }
     let started = Instant::now();
     let map_prefault = |detail: String| CaptureError::PrefaultUnsafe { detail };
+    let mut proc = if allow_in_process_proof {
+        let global = read_swap_evidence(Path::new("/proc"))
+            .map_err(|error| map_prefault(format!("read global swap proof: {error}")))?;
+        let mut proof = decide_swap_proof(&global, None, request.options.swap_floor_mib);
+        if proof == SwapProof::CleanGlobal {
+            require_running(&request.identity).map_err(|error| {
+                map_prefault(format!("verify clean-proof FC identity: {error}"))
+            })?;
+            return clean_prefault_outcome(
+                proof,
+                global,
+                None,
+                request.options.swap_floor_mib,
+                started,
+                request.stderr_log.as_deref(),
+            );
+        }
+        let mut proc = BrokeredProcFds::broker(&request.identity)
+            .map_err(|error| map_prefault(format!("broker proc fds: {error}")))?;
+        proc.rewind_smaps()
+            .map_err(|error| map_prefault(error.to_string()))?;
+        let guest_proof = read_guest_smaps_swap(proc.smaps_mut(), request.mem_size)
+            .map_err(|error| map_prefault(format!("read guest swap proof: {error}")))?;
+        proof = decide_swap_proof(&global, Some(&guest_proof), request.options.swap_floor_mib);
+        if matches!(proof, SwapProof::CleanGlobal | SwapProof::CleanGuest) {
+            require_running(&request.identity).map_err(|error| {
+                map_prefault(format!("verify clean-proof FC identity: {error}"))
+            })?;
+            return clean_prefault_outcome(
+                proof,
+                global,
+                Some(guest_proof),
+                request.options.swap_floor_mib,
+                started,
+                request.stderr_log.as_deref(),
+            );
+        }
+        proc
+    } else {
+        BrokeredProcFds::broker(&request.identity)
+            .map_err(|error| map_prefault(format!("broker proc fds: {error}")))?
+    };
+
+    // Without a clean in-process result, preserve the complete child census and size gate.
     let mut guest = BrokeredGuestMem::broker(&request.identity, request.mem_size)
         .map_err(|error| map_prefault(format!("broker guest_mem: {error}")))?;
-    let mut proc = BrokeredProcFds::broker(&request.identity)
-        .map_err(|error| map_prefault(format!("broker proc fds: {error}")))?;
     guest
         .rewind_maps()
         .map_err(|error| map_prefault(error.to_string()))?;

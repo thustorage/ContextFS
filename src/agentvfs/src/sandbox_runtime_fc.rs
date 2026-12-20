@@ -36,7 +36,8 @@
 //!
 //! - host → guest (serial FIFO lines): `DRAIN <seq>` and
 //!   `GO <seq> - lin:inplace<seq>`; a fork returns with the child guest at
-//!   its checkpoint quiesce wait and the caller writes the release GO line;
+//!   its checkpoint quiesce wait and the Runtime guest controller writes the
+//!   release GO line;
 //! - guest → host (`guest.log` lines): `FC1_GUEST_READY` at boot,
 //!   `RBDRAIN_SYNCED seq=<seq> ...` after `sync`, `GO_ACK seq=<seq>` after
 //!   accepting GO, and `RBDRAIN_WATCHDOG fired=1` if the GO never arrives.
@@ -97,8 +98,8 @@ use crate::sandbox_runtime::{
 };
 use crate::sandbox_runtime_capture::{
     apply_prefault_outcome, capture_diff_live, capture_root_live, fetch_guest_dirty_log,
-    monotonic_now_ns, run_prefault_plan, validate_landed_manifest_layered, CaptureError,
-    CaptureTimeouts, CapturedArtifactMeta, DeferredLiveCapture, DiffCaptureRequest,
+    monotonic_now_ns, run_prefault_plan_with_clean_proof, validate_landed_manifest_layered,
+    CaptureError, CaptureTimeouts, CapturedArtifactMeta, DeferredLiveCapture, DiffCaptureRequest,
     DiffManifestShape, DirtyUnionLog, ManifestExpectation, ManifestShape, PrefaultOptions,
     PrefaultRequest, ResumeGate, RootCaptureError, VerifiedRootCapture, MAX_VMSTATE_BYTES,
 };
@@ -1285,12 +1286,25 @@ fn read_quiesce_sidecar(
 
 const CHECKPOINT_QUIESCE_SEQ: u64 = 700_000_001;
 
-fn capture_stderr_log_path(config: &RuntimeConfigV1, op_id: &str, seq: u64) -> PathBuf {
+fn operation_stderr_log_path(
+    config: &RuntimeConfigV1,
+    kind: &str,
+    op_id: &str,
+    seq: u64,
+) -> PathBuf {
     let digest = blake3::hash(op_id.as_bytes()).to_hex();
     config.sandbox_dir.join(format!(
-        "capture-{}-{seq}.stderr.log",
+        "{kind}-{}-{seq}.stderr.log",
         &digest.as_str()[..16]
     ))
+}
+
+fn capture_stderr_log_path(config: &RuntimeConfigV1, op_id: &str, seq: u64) -> PathBuf {
+    operation_stderr_log_path(config, "capture", op_id, seq)
+}
+
+fn prefault_stderr_log_path(config: &RuntimeConfigV1, op_id: &str, seq: u64) -> PathBuf {
+    operation_stderr_log_path(config, "prefault", op_id, seq)
 }
 
 /// Build the `memsnap serve --firecracker` [`ProcessSpec`] for a restore:
@@ -2267,51 +2281,13 @@ fn classify_pending_recovery_artifact(
     }
 }
 
-fn manifest_depth_from_store(
-    store_root: &Path,
-    parent_layers: &[PathBuf],
-    manifest: &Hash,
-) -> Result<(Hash, u32), RuntimeError> {
-    let version = store_root.join("version");
-    if !version.is_file() {
-        return Err(invalid(format!(
-            "store {} has no version file",
-            store_root.display()
-        )));
-    }
-    let layers = open_memory_layers_read_only_cfg(store_root, parent_layers).map_err(|error| {
-        invalid(format!(
-            "open memory store {} for manifest {}: {error}",
-            store_root.display(),
-            hash_to_hex(manifest)
-        ))
-    })?;
-    let head = layered_manifest_head(&layers, manifest).map_err(|error| {
-        invalid(format!(
-            "manifest head {}: {error}",
-            hash_to_hex(manifest)
-        ))
-    })?;
-    if !head.is_fc() {
-        return Err(invalid("manifest head is not a firecracker snapshot"));
-    }
-    if head.block_count != 1 {
-        return Err(invalid("manifest head is not the single-block FC shape"));
-    }
-    Ok((head.fs_root, head.depth))
-}
-
 fn verify_vmstate_tail(
     vmstate: &Path,
     expected_tail: &Hash,
     max_bytes: u64,
 ) -> Result<(), RuntimeError> {
-    let metadata = fs::metadata(vmstate).map_err(|error| {
-        invalid(format!(
-            "stat vmstate {}: {error}",
-            vmstate.display()
-        ))
-    })?;
+    let metadata = fs::metadata(vmstate)
+        .map_err(|error| invalid(format!("stat vmstate {}: {error}", vmstate.display())))?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(invalid(format!(
             "vmstate {} is missing or empty",
@@ -3114,6 +3090,10 @@ impl SandboxRuntime {
 
     fn drain_guest(&mut self, seq: u64, timeout_ms: u64) -> Result<(), RuntimeError> {
         self.write_guest_line(&format!("DRAIN {seq}"), timeout_ms.min(5_000))?;
+        self.wait_guest_drain(seq, timeout_ms)
+    }
+
+    fn wait_guest_drain(&mut self, seq: u64, timeout_ms: u64) -> Result<(), RuntimeError> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
         loop {
             self.ensure_firecracker_alive()?;
@@ -4885,18 +4865,16 @@ fn run_live_checkpoint(
             }
         } else {
             let base = memory_base.expect("non-root has memory base");
-            let (_parent_fs_root, parent_depth) =
-                manifest_depth_from_store(&config.store, &parent_layers, &base.manifest)?;
+            // The committed memory base already supplies the flatten-policy
+            // depth. capture_diff_live revalidates the actual parent head and
+            // derives the new manifest depth before spawning the capture.
+            let parent_depth = base.depth;
             let mut dirty_log = None;
             if dirty_mode == DirtyMode::Union {
                 let fetch_started = Instant::now();
                 progress.dirty_fetch = FetchState::Issued;
                 observer.dirty_fetch_updated(FetchState::Issued);
-                match fetch_guest_dirty_log(
-                    &fc_api,
-                    mem_size,
-                    capture_timeouts.dirty_fetch_ms,
-                ) {
+                match fetch_guest_dirty_log(&fc_api, mem_size, capture_timeouts.dirty_fetch_ms) {
                     Ok(log) => {
                         dirty_log = Some(log);
                         timings.dirty_fetch_us = elapsed_us(fetch_started);
@@ -4922,7 +4900,7 @@ fn run_live_checkpoint(
             }
             if config.mem.prefault == Some(PrefaultMode::Required) {
                 let pf_started = Instant::now();
-                let outcome = run_prefault_plan(&PrefaultRequest {
+                let outcome = run_prefault_plan_with_clean_proof(&PrefaultRequest {
                     operation_id: call.op_id.clone(),
                     identity: fc_identity,
                     mem_size,
@@ -4933,7 +4911,7 @@ fn run_live_checkpoint(
                     work_dir: work_dir.clone(),
                     timeouts: capture_timeouts,
                     options: PrefaultOptions::default(),
-                    stderr_log: Some(capture_stderr_log_path(
+                    stderr_log: Some(prefault_stderr_log_path(
                         config,
                         call.op_id.as_str(),
                         pause_seq,
@@ -8842,6 +8820,16 @@ impl SandboxBackend for FirecrackerBackend {
         call: &BackendCall<'_>,
         target: &CheckpointRef,
     ) -> Result<BackendRollbackOutcome, RuntimeError> {
+        self.rollback_guest(call, target, 0, None)
+    }
+
+    fn rollback_guest(
+        &self,
+        call: &BackendCall<'_>,
+        target: &CheckpointRef,
+        guest_seq: u64,
+        resume_step: Option<u64>,
+    ) -> Result<BackendRollbackOutcome, RuntimeError> {
         let config = call.config;
         validate_backend_config(config)?;
         target.validate()?;
@@ -8947,17 +8935,25 @@ impl SandboxBackend for FirecrackerBackend {
         let operation_timeout = config.timeouts.operation_ms;
         let quiesce_timeout = config.timeouts.quiesce_ms;
         let total_started = Instant::now();
-        runtime.rollback_seq = runtime.rollback_seq.wrapping_add(1).max(1);
-        let seq = runtime.rollback_seq;
+        let seq = if guest_seq == 0 {
+            runtime.rollback_seq = runtime.rollback_seq.wrapping_add(1).max(1);
+            runtime.rollback_seq
+        } else {
+            guest_seq
+        };
         let drain_started = Instant::now();
-        runtime.drain_guest(seq, quiesce_timeout)?;
+        if guest_seq == 0 {
+            runtime.drain_guest(seq, quiesce_timeout)?;
+        } else {
+            runtime.wait_guest_drain(seq, quiesce_timeout)?;
+        }
         let drain_us = elapsed_us(drain_started);
         let commit_hex = hash_to_hex(&target.commit);
         let fs_started = Instant::now();
         let rollback_result = (|| -> Result<(), RuntimeError> {
             let body = json!({
                 "root": commit_hex,
-                "include_delta": false,
+                "include_delta": !config.mem.is_live_deferred(),
                 "include_rb_pack": false,
             })
             .to_string();
@@ -8987,6 +8983,16 @@ impl SandboxBackend for FirecrackerBackend {
                     "rollback response branch {branch} != mounted branch {}",
                     config.branch
                 )));
+            }
+            if !config.mem.is_live_deferred()
+                && value
+                    .get("delta")
+                    .and_then(Value::as_object)
+                    .and_then(|delta| delta.get("ops"))
+                    .and_then(Value::as_array)
+                    .is_none()
+            {
+                return Err(invalid("fs_only rollback response is missing delta.ops"));
             }
             let status = fetch_nydusd_status(
                 &paths.nydusd_api_socket,
@@ -9030,7 +9036,17 @@ impl SandboxBackend for FirecrackerBackend {
             return Err(error);
         }
         let resume_started = Instant::now();
-        runtime.go_guest(seq, quiesce_timeout)?;
+        if guest_seq == 0 {
+            runtime.go_guest(seq, quiesce_timeout)?;
+        } else {
+            let resume = resume_step
+                .map(|step| step.to_string())
+                .unwrap_or_else(|| "-".into());
+            runtime.write_guest_line(
+                &format!("GO {seq} {resume} lin:inplace{seq}"),
+                quiesce_timeout.min(5_000),
+            )?;
+        }
         let resume_us = elapsed_us(resume_started);
         let total_us = elapsed_us(total_started);
         let resume_token =

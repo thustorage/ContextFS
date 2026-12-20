@@ -1063,10 +1063,15 @@ impl<'a> LayeredMemoryReader<'a> {
     }
 }
 
-/// Open a store's memory half and every FS parent layer, nearest-first.
-/// Directory-layout stores have no memory half and return `None`.
-pub fn open_memory_layers(store: &crate::object_store::ObjectStore) -> Result<Option<Vec<MemStore>>> {
-    if !store.root().join(crate::pack_store::DATA_PACK_FILE).exists() {
+fn open_memory_layers_with_primary_mode(
+    store: &crate::object_store::ObjectStore,
+    writable_primary: bool,
+) -> Result<Option<Vec<MemStore>>> {
+    if !store
+        .root()
+        .join(crate::pack_store::DATA_PACK_FILE)
+        .exists()
+    {
         return Ok(None);
     }
     let mut roots = vec![store.root().to_path_buf()];
@@ -1076,10 +1081,32 @@ pub fn open_memory_layers(store: &crate::object_store::ObjectStore) -> Result<Op
         cursor = parent.transfer_parent();
     }
     let mut layers = Vec::with_capacity(roots.len());
-    for root in &roots {
-        layers.push(MemStore::open(root)?);
+    for (index, root) in roots.iter().enumerate() {
+        if writable_primary && index == 0 {
+            layers.push(MemStore::open(root)?);
+        } else {
+            layers.push(MemStore::open_read_only(root)?);
+        }
     }
     Ok(Some(layers))
+}
+
+/// Open a store's memory half and every FS parent layer read-only,
+/// nearest-first. Directory-layout stores have no memory half and return
+/// `None`.
+pub fn open_memory_layers(
+    store: &crate::object_store::ObjectStore,
+) -> Result<Option<Vec<MemStore>>> {
+    open_memory_layers_with_primary_mode(store, false)
+}
+
+/// Open the primary memory half once for runtime publication: the same handle
+/// verifies the closure and later records/commits the anchor. Parent layers
+/// remain read-only.
+pub(crate) fn open_memory_layers_for_publication(
+    store: &crate::object_store::ObjectStore,
+) -> Result<Option<Vec<MemStore>>> {
+    open_memory_layers_with_primary_mode(store, true)
 }
 
 impl MemoryRecordReader for LayeredMemoryReader<'_> {
@@ -3807,6 +3834,37 @@ impl RangeSource for CurlSource {
 
     fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.curl(path, Some((offset, len)))
+    }
+}
+
+#[cfg(test)]
+mod layer_open_tests {
+    use super::*;
+
+    #[test]
+    fn readers_are_read_only_and_publication_reuses_only_a_writable_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = crate::object_store::ObjectStore::new_pack(dir.path());
+        objects.init_layout().unwrap();
+        let mut memory = MemStore::open(dir.path()).unwrap();
+        memory.write_record(b"chunk", b"page").unwrap();
+        memory.commit().unwrap();
+        drop(memory);
+        let orphan = dir.path().join(format!("{}.tmp.4194304.7", crate::pack_store::MEM_IDX_FILE));
+        std::fs::write(&orphan, b"orphan").unwrap();
+
+        let layers = open_memory_layers(&objects).unwrap().unwrap();
+        assert!(!layers.is_empty());
+        assert!(layers.iter().all(MemStore::is_read_only));
+        assert!(orphan.exists(), "readers must not sweep writer temporary files");
+        drop(layers);
+
+        let layers = open_memory_layers_for_publication(&objects)
+            .unwrap()
+            .unwrap();
+        assert!(!layers[0].is_read_only());
+        assert!(layers[1..].iter().all(MemStore::is_read_only));
+        assert!(!orphan.exists(), "the publication primary keeps writer-open semantics");
     }
 }
 

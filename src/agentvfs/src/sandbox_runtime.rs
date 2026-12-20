@@ -33,6 +33,8 @@ use crate::commit::RuntimeCompat;
 use crate::hash::Hash;
 use crate::memsnap_prefault::{parse_guest_smaps_swap, parse_swap_evidence};
 
+#[path = "sandbox_runtime_guest.rs"]
+pub mod sandbox_runtime_guest;
 #[path = "sandbox_runtime_service.rs"]
 pub mod sandbox_runtime_service;
 
@@ -566,9 +568,7 @@ impl RuntimeConfigV1 {
             "kill_escalation.kill_grace_ms",
             self.kill_escalation.kill_grace_ms,
         )?;
-        if self.pool.fc_warm as usize
-            > crate::sandbox_runtime_pool::MAX_WARM_POOL_CAPACITY
-        {
+        if self.pool.fc_warm as usize > crate::sandbox_runtime_pool::MAX_WARM_POOL_CAPACITY {
             return Err(ConfigError::InvalidField {
                 field: "pool.fc_warm".into(),
                 reason: format!(
@@ -1547,6 +1547,7 @@ pub enum OperationKind {
     Stop,
     Kill,
     Recover,
+    GuestRun,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1832,6 +1833,12 @@ pub enum OperationBody {
         target: CheckpointRef,
         mode: ResumeMode,
     },
+    GuestRollback {
+        target: CheckpointRef,
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_step: Option<u64>,
+    },
     Restore {
         target: CheckpointRef,
     },
@@ -1842,6 +1849,9 @@ pub enum OperationBody {
     Stop,
     Kill,
     Recover,
+    GuestRun {
+        options: Box<sandbox_runtime_guest::GuestRunOptions>,
+    },
 }
 
 impl OperationBody {
@@ -1852,12 +1862,15 @@ impl OperationBody {
             OperationBody::Status => OperationKind::Status,
             OperationBody::Checkpoint => OperationKind::Checkpoint,
             OperationBody::Land { .. } | OperationBody::ForceLand { .. } => OperationKind::Land,
-            OperationBody::Rollback { .. } => OperationKind::Rollback,
+            OperationBody::Rollback { .. } | OperationBody::GuestRollback { .. } => {
+                OperationKind::Rollback
+            }
             OperationBody::Restore { .. } => OperationKind::Restore,
             OperationBody::Fork { .. } => OperationKind::Fork,
             OperationBody::Stop => OperationKind::Stop,
             OperationBody::Kill => OperationKind::Kill,
             OperationBody::Recover => OperationKind::Recover,
+            OperationBody::GuestRun { .. } => OperationKind::GuestRun,
         }
     }
 }
@@ -1890,6 +1903,16 @@ fn validate_operation_body(body: &OperationBody) -> Result<(), RuntimeError> {
         OperationBody::Rollback { target, .. } | OperationBody::Restore { target } => {
             validate_checkpoint_ref(target)
         }
+        OperationBody::GuestRollback { target, seq, .. } => {
+            validate_checkpoint_ref(target)?;
+            if *seq == 0 {
+                return Err(RuntimeError::InvalidRequest {
+                    reason: "guest rollback seq must be non-zero".into(),
+                });
+            }
+            Ok(())
+        }
+        OperationBody::GuestRun { options } => options.validate(),
         OperationBody::Fork { parent, children } => {
             validate_checkpoint_ref(parent)?;
             if children.is_empty() {
@@ -2358,6 +2381,10 @@ pub fn plan_operation(
                 SandboxState::CapturedPending
             }
         }
+        (OperationBody::GuestRollback { target, .. }, SandboxState::Running) => {
+            require_committed(ctx, target, kind)?;
+            SandboxState::Restoring
+        }
         (OperationBody::Rollback { target, mode }, SandboxState::Running) => {
             if ctx.capture_mode == CaptureMode::FsOnly && *mode == ResumeMode::Restore {
                 return Err(RuntimeError::NotImplemented {
@@ -2374,7 +2401,7 @@ pub fn plan_operation(
             }
             SandboxState::Restoring
         }
-        (OperationBody::Rollback { .. }, state) => {
+        (OperationBody::Rollback { .. } | OperationBody::GuestRollback { .. }, state) => {
             return Err(invalid_state(
                 state,
                 kind,
@@ -2483,7 +2510,7 @@ pub fn plan_operation(
                 "recover requires Failed or Stopped state",
             ));
         }
-        (OperationBody::Status, state) => state,
+        (OperationBody::Status | OperationBody::GuestRun { .. }, state) => state,
         (OperationBody::Create { .. }, state) => {
             return Err(invalid_state(state, kind, "create requires Created state"));
         }
@@ -2955,6 +2982,7 @@ pub enum Receipt {
     Restore(RestoreReceipt),
     Fork(ForkReceipt),
     Recovery(RecoveryReport),
+    GuestRun(Box<sandbox_runtime_guest::GuestRunReceipt>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3501,11 +3529,9 @@ fn pending_recovery_outcome(
                     artifact: artifact.clone(),
                 }
             }
-            Some(PendingArtifactState::Lost) => {
-                PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
+            Some(PendingArtifactState::Lost) => PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
                     reason: PendingLossReason::Lost,
-                }
-            }
+            },
             Some(PendingArtifactState::MissingArtifact) | None => {
                 PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
                     reason: PendingLossReason::MissingArtifact,

@@ -25,6 +25,7 @@
 #   GATE14_ARMS="arm,..."        subset (default: all 6)
 #   GATE14_SHAPES="s,..."        subset (default: linear,fanout,reset)
 #   GATE14_SKIP_REGRESSION=1     skip phase 0 (cargo test -p agentvfs + gate9d)
+#   GATE14_FROZEN=DIR            external frozen trajectory directory
 #   GATE14_SKIP_RUN=1            assertions only, over an existing OUT tree
 #
 # Phase 0 regression: cargo test -p agentvfs (hard); gate9d (the FC machinery
@@ -48,6 +49,7 @@ read_matrix() { python3 -c "import json; m=json.load(open('$MATRIX')); print($1)
 RUNS="${GATE14_RUNS:-$(read_matrix "m['runs']['counted']")}"
 VERIF="${GATE14_VERIF:-$(read_matrix "m['runs']['verification']")}"
 HARNESS="$REPO/benchmarks/agent-state/harness.py"
+FROZEN="${GATE14_FROZEN:-$REPO/benchmarks/trajectory-gen/frozen}"
 mkdir -p "$OUT"
 LOG="$OUT/gate14.log"
 : > "$LOG"
@@ -102,7 +104,7 @@ if [ "${GATE14_SKIP_RUN:-0}" != 1 ]; then
       # the harness's internal workload-completion deadlines follow the
       # cell budget (multi-hour trajectories — the requests side-matrix)
       if AGENTSTATE_WAIT_DONE_TIMEOUT_S="$to" timeout "$to" python3 "$HARNESS" --adapter "$arm" --instance "$iid" --shape "$shape" \
-           --out-dir "$OUT/$tag" >>"$LOG" 2>&1; then
+           --frozen "$FROZEN" --out-dir "$OUT/$tag" >>"$LOG" 2>&1; then
         cell_rcs=$((cell_rcs+1))
       else
         say "CELL-FAIL [$tag] $iid $arm $shape rc=$?"

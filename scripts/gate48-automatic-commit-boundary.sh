@@ -3,6 +3,7 @@
 set -euo pipefail
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 OUT=${OUT:-$ROOT/out/gate48-automatic-commit-boundary}
+REPO_BIN=${AGENTVFS_REPO_BIN:-$ROOT/target/debug/agentvfs-repo}
 mkdir -p "$OUT"
 LOG=$OUT/gate48.log
 : >"$LOG"
@@ -25,16 +26,18 @@ run protocol_hardening cargo test -p agentvfs --locked --test protocol_hardening
 run authority_process cargo test -p agentvfs --locked --test authority_process
 run boundary_sdk env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/sdk/python" \
   python3 -m unittest discover -s "$ROOT/sdk/python/tests" -p 'test_boundary.py' -v
-run boundary_dogfood env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$ROOT/target/debug/agentvfs-repo" \
+run boundary_dogfood env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$REPO_BIN" \
   PYTHONPATH="$ROOT/sdk/python" python3 "$ROOT/sdk/python/boundary_dogfood.py"
-run quiesce_stress env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$ROOT/target/debug/agentvfs-repo" \
+run quiesce_stress env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$REPO_BIN" \
   PYTHONPATH="$ROOT/sdk/python" bash -c 'for iteration in $(seq 1 10); do
     python3 "$1" || exit 1
   done' _ "$ROOT/sdk/python/boundary_dogfood.py"
-run python_sdk env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$ROOT/target/debug/agentvfs-repo" \
+run python_sdk env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$REPO_BIN" \
   PYTHONPATH="$ROOT/sdk/python" python3 -m unittest discover -s "$ROOT/sdk/python/tests" -p 'test_*.py' -v
-run rust_full cargo test -p agentvfs --locked
-run clippy cargo clippy --workspace --locked -- -D warnings
+if [[ ${GATE48_SKIP_RUST_FULL:-0} != 1 ]]; then
+  run rust_full cargo test -p agentvfs --locked
+  run clippy cargo clippy --workspace --locked -- -D warnings
+fi
 say "SCOPE: legacy-compatible Turn plus session turn/tool-call and idle quiesce boundaries;"
 say "SCOPE: authority Host/API sessions, drift continuation, kill -9 recovery, and 10 dogfood repeats."
 say "SCOPE: no silent CAS rebase, no new sandbox checkpoint protocol, no RAM merge."

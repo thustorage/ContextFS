@@ -3,6 +3,7 @@
 set -euo pipefail
 ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 OUT=${OUT:-$ROOT/out/gate47-protocol-hardening}
+REPO_BIN=${AGENTVFS_REPO_BIN:-$ROOT/target/debug/agentvfs-repo}
 mkdir -p "$OUT"
 LOG=$OUT/gate47.log
 : >"$LOG"
@@ -30,7 +31,7 @@ run authority_process cargo test -p agentvfs --locked --test authority_process
 run concurrent_recovery bash -c 'for iteration in $(seq 1 25); do
   cargo test -p agentvfs --locked --test control commit_rollback_concurrent_consistent -- --exact || exit 1
 done'
-run python_sdk env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$ROOT/target/debug/agentvfs-repo" \
+run python_sdk env PYTHONDONTWRITEBYTECODE=1 AGENTVFS_REPO_BIN="$REPO_BIN" \
   PYTHONPATH="$ROOT/sdk/python" python3 -m unittest discover -s "$ROOT/sdk/python/tests" -p 'test_*.py' -v
 run rust_full cargo test -p agentvfs --locked
 run clippy cargo clippy --workspace --locked -- -D warnings

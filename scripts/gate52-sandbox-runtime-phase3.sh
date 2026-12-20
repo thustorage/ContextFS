@@ -5191,8 +5191,10 @@ def main():
         stale_after_burst = [target for target in fds_after_burst.values()
                              if (target.startswith(str(base)) or target.startswith(str(short)))
                              and not os.path.exists(target)]
+        # A previous control connection may close between the two samples.
+        # Fail only on descriptor growth; stopped/stale descriptors are checked below.
         ev.check("status_burst_no_fd_growth",
-                 len(fds_after_burst) == len(fds_before_burst)
+                 len(fds_after_burst) <= len(fds_before_burst)
                  and len(fds_after_burst) == len(fds_after_stop),
                  f"before={len(fds_before_burst)} after={len(fds_after_burst)} stop={len(fds_after_stop)}")
         ev.check("status_burst_no_stale_fds", not stale_after_burst, stale_after_burst)
@@ -9780,6 +9782,25 @@ for run in range(1, runs + 1):
             req_rows = []
         else:
             req_rows = [json.loads(l) for l in reqs.read_text().splitlines() if l.strip()]
+        # Phase 5 carries the same transaction receipts inside guest_run.
+        # Expand them for the established checks; Phase 4 top-level requests
+        # are unchanged, and failed guest events are not treated as success.
+        for outer in list(req_rows):
+            if outer.get("request", {}).get("body", {}).get("kind") != "guest_run":
+                continue
+            guest = outer.get("response", {}).get("receipt", {})
+            for event in guest.get("events", []):
+                rec = event.get("receipt") or {}
+                kind = rec.get("kind")
+                if kind not in ("checkpoint", "restore", "fork"):
+                    continue
+                body = {"kind": kind}
+                if kind == "fork":
+                    body["parent"] = rec.get("parent_checkpoint", {})
+                    body["children"] = rec.get("children", [])
+                req_rows.append({"request": {"body": body},
+                                 "response": {"status": "ok" if not event.get("error") else "error",
+                                              "receipt": rec}})
         body_kinds = [r.get("request", {}).get("body", {}).get("kind") for r in req_rows]
         if "create" not in body_kinds or "start" not in body_kinds or "checkpoint" not in body_kinds:
             errors.append(f"{tag}/{shape}: runtime request transcript missing create/start/checkpoint: {body_kinds}")
@@ -10033,7 +10054,13 @@ stage_legacy() {
       mkdir -p "$g12_root"
       local lname
       for lname in blobs workbench boot-workbench.rafs boot.rafs vmlinuz irfs2 rootfs irfs.cpio.gz; do
-        [[ -e $LEGACY_P0/$lname ]] && ln -s "$LEGACY_P0/$lname" "$g12_root/$lname"
+        if [[ $lname == rootfs ]]; then
+          # The fixture builder creates a 10x copy and an ext4 image in place;
+          # a symlink here would copy the link and then mutate the shared P0.
+          cp -a --reflink=auto "$LEGACY_P0/$lname" "$g12_root/$lname"
+        elif [[ -e $LEGACY_P0/$lname ]]; then
+          ln -s "$LEGACY_P0/$lname" "$g12_root/$lname"
+        fi
       done
       local g12_modes=${PHASE3_GATE12_MODES:-run1,run2,run3,verify}
       local g12_log="$LOGS/legacy-gate12.log"

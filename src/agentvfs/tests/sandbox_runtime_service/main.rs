@@ -3,6 +3,7 @@ mod common;
 mod config;
 mod constraints;
 mod fork;
+mod guest;
 mod health;
 mod lifecycle;
 mod live;

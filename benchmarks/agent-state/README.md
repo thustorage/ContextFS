@@ -11,15 +11,17 @@ Home of the R3 evaluation's replay harness (parent spec
 - `replay_driver.py` — the in-sandbox driver. Replays
   think/exec/write/edit deterministically (network-off; pip/apt resolve
   from `mirror/` via `PIP_NO_INDEX`/`PIP_FIND_LINKS`/`HF_DATASETS_OFFLINE`).
-  Posts `atverb-<seq>.json` at verbs (quiescent point) and waits for
-  `go-<seq>.json`. rollback rewinds its pc to `resume_step` and replays.
+  Uses serial `ATVERB`/`GO` lines for FC and `atverb-<seq>.json` /
+  `go-<seq>.json` files for the other adapters. rollback rewinds its pc to
+  `resume_step` and replays.
   Probes: `atomicity-write` (deterministic bytes, fd held open across the
   checkpoint) / `atomicity-verify` (held-fd read == fresh-open == expected,
   Gate 6 shape). Logs `run/steps-log.csv`.
 - `harness.py` — runs one (adapter, instance, shape) cell: annotate →
-  adapter.prepare → start driver → watcher services verbs → `perop.csv`
-  (baseline, instance, shape, seq, verb, latency_us,
-  store_bytes_delta, rss_bytes_delta, status).
+  adapter.prepare → start driver → Rust Runtime `guest_run` for agentvfs-FC,
+  or the compatibility watcher for legacy adapters → `perop.csv` (baseline,
+  instance, shape, seq, verb, latency_us, store_bytes_delta, rss_bytes_delta,
+  status). `AGENTVFS_RUNTIME=legacy` selects the old Python FC orchestration.
 - `mirror/` — R6 offline package mirror (`build-mirror.sh`, re-runnable).
 - Adapters (one verb set: `prepare / start_driver / at_verb / wait_done /
   teardown`):

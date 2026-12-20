@@ -23,8 +23,9 @@
 //! semantics; Phase 3 adds fork into pre-created Preparing child sandboxes
 //! (family or per-child memsnap serve, layered child stores, per-child
 //! failure isolation), per-sandbox warm-pool acceptance, and rebuildable
-//! persisted parent-store layer chains across restarts. No async runtime,
-//! new database, or per-sandbox supervisor thread is introduced.
+//! persisted parent-store layer chains across restarts. Phase 5 adds bounded
+//! guest dispatch on the same fixed workers, with stop/shutdown cancellation.
+//! No async runtime, new database, or per-sandbox supervisor thread is introduced.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -43,18 +44,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit::RuntimeCompat;
 use crate::hash::{hash_to_hex, object_hash, Hash};
+use crate::sandbox_runtime::sandbox_runtime_guest::{
+    run_guest, GuestControlPlane, GuestRunOptions,
+};
 use crate::sandbox_runtime::{
-    complete_publish, plan_operation, reconcile_recovery, CaptureMode, CasTruth,
-    CheckpointReceipt, CheckpointRef, CheckpointTimings, CheckpointWatermark, ChildForkOutcome,
-    ChildForkResult, CleanupContext, CleanupPolicy, DerivedSockets, DirtyMode, FamilyServeIdentity,
-    FetchState, ForkReceipt, LifecycleReceipt, OperationBody,
-    OperationContext,
-    OperationId, OperationKind, OperationPlan, PendingArtifactState, PendingCapture,
-    PendingCheckpointRecord, PendingManifestShape, PendingRecoveryOutcome, PendingState,
-    PublishedCheckpoint, Receipt, RecordedOperation,
-    RecoveryTimings, ResumeMode, ResumeToken, RestoreReceipt, RollbackReceipt, RuntimeCacheState,
-    RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxState,
-    StatusReceipt,
+    complete_publish, plan_operation, reconcile_recovery, CaptureMode, CasTruth, CheckpointReceipt,
+    CheckpointRef, CheckpointTimings, CheckpointWatermark, ChildForkOutcome, ChildForkResult,
+    CleanupContext, CleanupPolicy, DerivedSockets, DirtyMode, FamilyServeIdentity, FetchState,
+    ForkReceipt, LifecycleReceipt, OperationBody, OperationContext, OperationId, OperationKind,
+    OperationPlan, PendingArtifactState, PendingCapture, PendingCheckpointRecord,
+    PendingManifestShape, PendingRecoveryOutcome, PendingState, PublishedCheckpoint, Receipt,
+    RecordedOperation, RecoveryTimings, RestoreReceipt, ResumeMode, ResumeToken, RollbackReceipt,
+    RuntimeCacheState, RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse,
+    SandboxHandle, SandboxState, StatusReceipt,
 };
 use crate::sandbox_runtime_process::{
     clear_stale_socket, probe_unix_socket, validate_socket_path, ProcessError, ProcessRecord,
@@ -221,8 +223,7 @@ pub struct BackendRestoreOutcome {
 /// so a pre-fetch failure can return to Running while a post-fetch failure
 /// keeps the pending artifact or requires stop/restore.
 pub trait LiveTransactionObserver {
-    fn pending_updated(&mut self, record: &PendingCheckpointRecord)
-        -> Result<(), RuntimeError>;
+    fn pending_updated(&mut self, record: &PendingCheckpointRecord) -> Result<(), RuntimeError>;
     fn pending_cleared(&mut self) -> Result<(), RuntimeError>;
     fn dirty_fetch_updated(&mut self, state: FetchState);
     fn resume_fence(&mut self, resumed: bool);
@@ -322,6 +323,16 @@ pub trait SandboxBackend: Send + Sync {
         call: &BackendCall<'_>,
         target: &CheckpointRef,
     ) -> Result<BackendRollbackOutcome, RuntimeError>;
+    fn rollback_guest(
+        &self,
+        call: &BackendCall<'_>,
+        target: &CheckpointRef,
+        seq: u64,
+        resume_step: Option<u64>,
+    ) -> Result<BackendRollbackOutcome, RuntimeError> {
+        let _ = (seq, resume_step);
+        self.rollback_inplace(call, target)
+    }
     fn stop(&self, call: &BackendCall<'_>) -> Result<BackendStopOutcome, RuntimeError>;
     fn kill(&self, call: &BackendCall<'_>) -> Result<BackendStopOutcome, RuntimeError>;
     fn recover(
@@ -538,9 +549,7 @@ impl SandboxBackend for MockBackend {
         } else {
             FetchState::NotIssued
         };
-        let make = |state: PendingState,
-                    vm_paused: bool,
-                    capture_retained: bool| {
+        let make = |state: PendingState, vm_paused: bool, capture_retained: bool| {
             PendingCheckpointRecord {
                 operation_id: bc.op_id.clone(),
                 is_root: call.memory_base.is_none(),
@@ -626,7 +635,11 @@ impl SandboxBackend for MockBackend {
             1,
             "{\"arch\":\"x86_64\",\"config\":{\"mem_size_mib\":512,\"vcpu_count\":1}}",
         );
-        let seed = format!("mock-land:{}:{}", call.op_id, hash_to_hex(&pending.manifest));
+        let seed = format!(
+            "mock-land:{}:{}",
+            call.op_id,
+            hash_to_hex(&pending.manifest)
+        );
         let commit = object_hash(b"mock-live-commit", seed.as_bytes());
         let mut state = lock_unpoisoned(&self.state);
         state
@@ -784,7 +797,9 @@ impl SandboxInner {
     }
 
     fn pending_capture(&self) -> Option<PendingCapture> {
-        self.pending.as_ref().map(PendingCheckpointRecord::to_pending_capture)
+        self.pending
+            .as_ref()
+            .map(PendingCheckpointRecord::to_pending_capture)
     }
 }
 
@@ -858,14 +873,10 @@ fn validate_fork_child_config(
 ) -> Result<Vec<PathBuf>, RuntimeError> {
     let invalid = |reason: String| RuntimeError::InvalidRequest { reason };
     if child_config.mem.capture != CaptureMode::LiveDeferred {
-        return Err(invalid(
-            "fork child requires capture=live_deferred".into(),
-        ));
+        return Err(invalid("fork child requires capture=live_deferred".into()));
     }
     if child_config.firecracker.is_none() {
-        return Err(invalid(
-            "fork child requires firecracker settings".into(),
-        ));
+        return Err(invalid("fork child requires firecracker settings".into()));
     }
     if child_config.branch != parent_config.branch {
         return Err(invalid(format!(
@@ -880,9 +891,7 @@ fn validate_fork_child_config(
             parent_config.store.display()
         )));
     }
-    if child_config.store == parent_config.store
-        || parent_layers.contains(&child_config.store)
-    {
+    if child_config.store == parent_config.store || parent_layers.contains(&child_config.store) {
         return Err(invalid(format!(
             "fork child store {} must be a distinct child-local store, not the parent store or parent layer",
             child_config.store.display()
@@ -1340,11 +1349,30 @@ pub struct RuntimeService {
     backend: Arc<dyn SandboxBackend>,
     lease: RuntimeLease,
     sandboxes: Mutex<BTreeMap<SandboxKey, Arc<SandboxSlot>>>,
+    guest_runs: Mutex<BTreeMap<SandboxKey, Arc<AtomicBool>>>,
+    guest_finished: Mutex<BTreeSet<SandboxKey>>,
 }
 
 impl Drop for RuntimeService {
     fn drop(&mut self) {
         self.backend.shutdown();
+    }
+}
+
+struct GuestRunGuard<'a> {
+    active: &'a Mutex<BTreeMap<SandboxKey, Arc<AtomicBool>>>,
+    key: SandboxKey,
+}
+
+impl Drop for GuestRunGuard<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.active).remove(&self.key);
+    }
+}
+
+impl GuestControlPlane for RuntimeService {
+    fn guest_invoke(&self, request: RuntimeRequest) -> Result<Receipt, RuntimeError> {
+        self.process_request(&request)
     }
 }
 
@@ -1466,6 +1494,8 @@ impl RuntimeService {
             backend: config.backend,
             lease,
             sandboxes: Mutex::new(sandboxes),
+            guest_runs: Mutex::new(BTreeMap::new()),
+            guest_finished: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -1562,8 +1592,89 @@ impl RuntimeService {
         }
     }
 
+    fn guest_run_request(
+        &self,
+        request: &RuntimeRequest,
+        options: &GuestRunOptions,
+    ) -> Result<Receipt, RuntimeError> {
+        let key = (
+            request.sandbox.sandbox_id.as_str().to_string(),
+            request.sandbox.generation,
+        );
+        let config = {
+            let table = lock_unpoisoned(&self.sandboxes);
+            let slot = table.get(&key).ok_or_else(|| RuntimeError::InvalidState {
+                state: SandboxState::Created,
+                operation: OperationKind::GuestRun,
+                reason: "unknown sandbox handle; create the sandbox first".into(),
+            })?;
+            let inner = lock_unpoisoned(&slot.inner);
+            if inner.state != SandboxState::Running {
+                return Err(RuntimeError::InvalidState {
+                    state: inner.state,
+                    operation: OperationKind::GuestRun,
+                    reason: "guest_run requires Running state".into(),
+                });
+            }
+            inner
+                .config
+                .clone()
+                .ok_or_else(|| RuntimeError::InvalidState {
+                    state: inner.state,
+                    operation: OperationKind::GuestRun,
+                    reason: "sandbox has no configuration".into(),
+                })?
+        };
+        if lock_unpoisoned(&self.guest_finished).contains(&key) {
+            return Err(RuntimeError::InvalidState {
+                state: SandboxState::Running,
+                operation: OperationKind::GuestRun,
+                reason: "guest_run is one-shot per Runtime service generation".into(),
+            });
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        {
+            let mut active = lock_unpoisoned(&self.guest_runs);
+            if active.contains_key(&key) {
+                return Err(RuntimeError::Busy {
+                    state: SandboxState::Running,
+                });
+            }
+            active.insert(key.clone(), Arc::clone(&shutdown));
+        }
+        let _guard = GuestRunGuard {
+            active: &self.guest_runs,
+            key: key.clone(),
+        };
+        let result = run_guest(
+            self,
+            request,
+            config,
+            options.clone(),
+            Arc::clone(&shutdown),
+        );
+        lock_unpoisoned(&self.guest_finished).insert(key);
+        let receipt = result?;
+        Ok(Receipt::GuestRun(Box::new(receipt)))
+    }
+
+    fn cancel_guest_run(&self, key: &SandboxKey) {
+        if let Some(shutdown) = lock_unpoisoned(&self.guest_runs).get(key) {
+            shutdown.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn cancel_all_guest_runs(&self) {
+        for shutdown in lock_unpoisoned(&self.guest_runs).values() {
+            shutdown.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn process_request(&self, request: &RuntimeRequest) -> Result<Receipt, RuntimeError> {
         request.validate()?;
+        if let OperationBody::GuestRun { options } = &request.body {
+            return self.guest_run_request(request, options);
+        }
         self.reject_phase2_not_implemented(request)?;
         let kind = request.body.kind();
         let parent_key = (
@@ -1592,8 +1703,7 @@ impl RuntimeService {
                 if let Some(slot) = table.get(key) {
                     key_to_index.insert(key.clone(), slots.len());
                     slots.push(Arc::clone(slot));
-                } else if *key == parent_key
-                    && matches!(request.body, OperationBody::Create { .. })
+                } else if *key == parent_key && matches!(request.body, OperationBody::Create { .. })
                 {
                     let slot_dir = slot_dir_for(&self.state_dir, &request.sandbox);
                     let slot = Arc::new(SandboxSlot::new(request.sandbox.clone(), slot_dir));
@@ -1611,8 +1721,7 @@ impl RuntimeService {
                 }
             }
         }
-        let mut op_guards: Vec<std::sync::MutexGuard<'_, ()>> =
-            Vec::with_capacity(slots.len());
+        let mut op_guards: Vec<std::sync::MutexGuard<'_, ()>> = Vec::with_capacity(slots.len());
         for locked_slot in &slots {
             match locked_slot.op_lock.try_lock() {
                 Ok(guard) => op_guards.push(guard),
@@ -1674,6 +1783,9 @@ impl RuntimeService {
                 ),
             });
         }
+        if matches!(request.body, OperationBody::Stop | OperationBody::Kill) {
+            self.cancel_guest_run(&parent_key);
+        }
         match &request.body {
             OperationBody::Status => self.status_request(&slot, request),
             OperationBody::Create { config } => {
@@ -1693,7 +1805,21 @@ impl RuntimeService {
             OperationBody::Rollback {
                 target,
                 mode: ResumeMode::Inplace,
-            } => self.apply_rollback_inplace(&slot, request, target, transition.to, &recorded),
+            } => {
+                self.apply_rollback_inplace(&slot, request, target, transition.to, &recorded, None)
+            }
+            OperationBody::GuestRollback {
+                target,
+                seq,
+                resume_step,
+            } => self.apply_rollback_inplace(
+                &slot,
+                request,
+                target,
+                transition.to,
+                &recorded,
+                Some((*seq, *resume_step)),
+            ),
             OperationBody::Rollback {
                 target,
                 mode: ResumeMode::Restore,
@@ -1726,6 +1852,9 @@ impl RuntimeService {
                 &slots,
                 &key_to_index,
             ),
+            OperationBody::GuestRun { .. } => {
+                unreachable!("guest_run is handled before the operation lock")
+            }
         }
     }
 
@@ -2026,6 +2155,7 @@ impl RuntimeService {
         target: &CheckpointRef,
         intermediate: SandboxState,
         recorded: &[RecordedOperation],
+        guest_release: Option<(u64, Option<u64>)>,
     ) -> Result<Receipt, RuntimeError> {
         let before = lock_unpoisoned(&slot.inner).clone();
         {
@@ -2042,7 +2172,11 @@ impl RuntimeService {
             committed_checkpoints: &before.committed_checkpoints,
             parent_store_layers: &before.parent_store_layers,
         };
-        let outcome = match self.backend.rollback_inplace(&call, target) {
+        let outcome = match if let Some((seq, resume_step)) = guest_release {
+            self.backend.rollback_guest(&call, target, seq, resume_step)
+        } else {
+            self.backend.rollback_inplace(&call, target)
+        } {
             Ok(outcome) => outcome,
             Err(error) => {
                 mark_failed(slot);
@@ -2214,9 +2348,7 @@ impl RuntimeService {
             }
             PendingRecoveryOutcome::Retryable { .. } => {
                 if let Some(pending) = next_pending.as_mut() {
-                    if outcome.pending_artifact
-                        == Some(PendingArtifactState::LiveRetainedCapture)
-                    {
+                    if outcome.pending_artifact == Some(PendingArtifactState::LiveRetainedCapture) {
                         // The generation and its retained capture are still
                         // live: preserve the VM/guest release state so a
                         // same-id Land retry completes the fence before
@@ -2289,12 +2421,13 @@ impl RuntimeService {
     ) -> Result<Receipt, RuntimeError> {
         let before = lock_unpoisoned(&slot.inner).clone();
         let (config, paths) = self.config_and_paths(slot, OperationKind::Fork)?;
-        let parent_manifest = parent_checkpoint.manifest.ok_or_else(|| {
-            RuntimeError::InvalidState {
+        let parent_manifest =
+            parent_checkpoint
+                .manifest
+                .ok_or_else(|| RuntimeError::InvalidState {
                 state: before.state,
                 operation: OperationKind::Fork,
                 reason: "fork parent checkpoint has no landed memory manifest".into(),
-            }
         })?;
         let parent_layers = effective_parent_store_layers(&config, &before.parent_store_layers);
         let mut child_indices: Vec<usize> = Vec::with_capacity(child_handles.len());
@@ -2379,7 +2512,8 @@ impl RuntimeService {
                     .map_err(|error| RuntimeError::InvalidRequest {
                         reason: error.to_string(),
                     })?;
-            let child_paths = SandboxPaths::from_config(&child_slot.slot_dir, &child_config, sockets);
+            let child_paths =
+                SandboxPaths::from_config(&child_slot.slot_dir, &child_config, sockets);
             let chain = validate_fork_child_config(
                 &config,
                 &parent_layers,
@@ -2643,10 +2777,7 @@ impl RuntimeService {
     ) -> Result<Receipt, RuntimeError> {
         let before = lock_unpoisoned(&slot.inner).clone();
         let Some(pending_record) = before.pending.clone() else {
-            return Err(mark_live_failed_state(
-                slot,
-                before,
-            ));
+            return Err(mark_live_failed_state(slot, before));
         };
         if pending_record.operation_id != request.op_id
             || pending_record.artifact_ref() != *artifact
@@ -2654,7 +2785,8 @@ impl RuntimeService {
             return Err(RuntimeError::InvalidState {
                 state: before.state,
                 operation: OperationKind::Land,
-                reason: "land request does not match the retained pending operation/artifact".into(),
+                reason: "land request does not match the retained pending operation/artifact"
+                    .into(),
             });
         }
         {
@@ -2702,16 +2834,14 @@ impl RuntimeService {
             return Err(RuntimeError::InvalidState {
                 state: SandboxState::CapturedPending,
                 operation: kind,
-                reason: "live checkpoint backend did not report a landed pending artifact"
-                    .into(),
+                reason: "live checkpoint backend did not report a landed pending artifact".into(),
             });
         };
         if pending_record.state != PendingState::Landed {
             return Err(RuntimeError::InvalidState {
                 state: SandboxState::CapturedPending,
                 operation: kind,
-                reason: "live publication requires the captured artifact to be landed first"
-                    .into(),
+                reason: "live publication requires the captured artifact to be landed first".into(),
             });
         }
         if pending_record.operation_id != request.op_id
@@ -2726,10 +2856,7 @@ impl RuntimeService {
                     .into(),
             });
         }
-        if outcome.commit.is_zero()
-            || outcome.tree_root.is_zero()
-            || outcome.manifest.is_zero()
-        {
+        if outcome.commit.is_zero() || outcome.tree_root.is_zero() || outcome.manifest.is_zero() {
             return Err(RuntimeError::InvalidRequest {
                 reason: "published live checkpoint commit, tree, and manifest must be non-zero"
                     .into(),
@@ -2782,10 +2909,7 @@ impl RuntimeService {
         };
         let receipt = Receipt::Checkpoint(checkpoint_receipt.clone());
         let mut next = before.clone();
-        next.state = if matches!(
-            before.state,
-            SandboxState::Stopped | SandboxState::Failed
-        ) {
+        next.state = if matches!(before.state, SandboxState::Stopped | SandboxState::Failed) {
             SandboxState::Stopped
         } else {
             SandboxState::Running
@@ -2840,8 +2964,7 @@ impl RuntimeService {
     ) -> RuntimeError {
         if observer.pending.is_some() {
             let mut inner = lock_unpoisoned(&slot.inner);
-            if inner.state != SandboxState::CapturedPending
-                && inner.state != SandboxState::Stopped
+            if inner.state != SandboxState::CapturedPending && inner.state != SandboxState::Stopped
             {
                 inner.state = SandboxState::CapturedPending;
                 let _ = persist_slot(slot, &inner);
@@ -2883,8 +3006,7 @@ impl RuntimeService {
                     let _ = persist_slot(slot, &inner);
                 }
             }
-            CleanupPolicy::BestEffortResumeFence
-            | CleanupPolicy::DiscardRootCaptureResumeFence => {
+            CleanupPolicy::BestEffortResumeFence | CleanupPolicy::DiscardRootCaptureResumeFence => {
                 if observer.resume_fence == Some(true) {
                     let mut inner = lock_unpoisoned(&slot.inner);
                     *inner = before.clone();
@@ -3066,10 +3188,7 @@ impl<'a> ServiceLiveObserver<'a> {
 }
 
 impl LiveTransactionObserver for ServiceLiveObserver<'_> {
-    fn pending_updated(
-        &mut self,
-        record: &PendingCheckpointRecord,
-    ) -> Result<(), RuntimeError> {
+    fn pending_updated(&mut self, record: &PendingCheckpointRecord) -> Result<(), RuntimeError> {
         record.validate()?;
         let mut inner = lock_unpoisoned(&self.slot.inner);
         if inner.state != SandboxState::Stopped {
@@ -3231,6 +3350,7 @@ struct Job {
 struct WorkerPool {
     tx: Option<SyncSender<Job>>,
     handles: Vec<JoinHandle<()>>,
+    service: Arc<RuntimeService>,
 }
 
 impl WorkerPool {
@@ -3280,6 +3400,7 @@ impl WorkerPool {
         Ok(Self {
             tx: Some(tx),
             handles,
+            service,
         })
     }
 
@@ -3288,6 +3409,7 @@ impl WorkerPool {
     }
 
     fn shutdown(&mut self) {
+        self.service.cancel_all_guest_runs();
         self.tx.take();
         for handle in self.handles.drain(..) {
             let _ = handle.join();

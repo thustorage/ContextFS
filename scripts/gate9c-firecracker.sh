@@ -1839,7 +1839,9 @@ fi
 # =================================================================================
 log "regression r1: cargo test -p agentvfs (full)"
 r1_total=0
-if ( cd "$ROOT" && cargo test -p agentvfs ) > "$OUT/r1-cargo-test-agentvfs.log" 2>&1; then
+# Shell-launched VM phases can leave descriptors 10–13 inherited; the broker
+# tests install their own exact fd bindings and require those slots to be free.
+if ( cd "$ROOT" && cargo test -p agentvfs 10>&- 11>&- 12>&- 13>&- ) > "$OUT/r1-cargo-test-agentvfs.log" 2>&1; then
   # sum passed counts across ALL test targets (lib + integration + doc-tests);
   # require a nonzero total so a filter mistake cannot pass vacuously
   r1_total=$(grep -oE 'test result: ok\. [0-9]+ passed' "$OUT/r1-cargo-test-agentvfs.log" \

@@ -4905,6 +4905,21 @@ fn pack_idx_merge_due(index_len: usize, idx_meta_end: u64, meta_end: u64) -> boo
         || meta_end.saturating_sub(idx_meta_end) >= pack_idx_merge_lag(index_len)
 }
 
+/// A table-less memory store otherwise rescans and validates the whole pack
+/// on every open until the lag crosses 4 MiB. Establish its first table once
+/// within the historical 65_536-entry band (at most ~2.75 MiB); an adopted
+/// table always stays on the p67 lag above, and larger cold stores wait for
+/// that lag rather than paying an unbounded store-sized rewrite. An adopted
+/// base with a MAGIC_LEN sibling-coverage watermark is not table-less.
+const MEM_IDX_INITIAL_TABLE_MAX: usize = 65_536;
+
+fn mem_idx_initial_table_due(index_len: usize, idx_meta_end: u64, base_len: usize) -> bool {
+    idx_meta_end == MAGIC_LEN
+        && base_len == 0
+        && index_len > PACK_IDX_MERGE_SMALL
+        && index_len <= MEM_IDX_INITIAL_TABLE_MAX
+}
+
 /// Phase 9a: the mem.pack half of a store — writer/reader for CAS-shaped
 /// memory snapshots. Opens the store WITHOUT truncating anything: the FS
 /// daemon may be live and appending to data.pack/meta.log, so a torn tail
@@ -5321,7 +5336,8 @@ impl MemStore {
     /// envelopes behind an unresolvable FS record. An IndexMem envelope
     /// visible after recovery therefore always names fsynced mem bytes (the
     /// data-before-metadata rule, extended to the second data file).
-    /// Also the merge point — on the p66 cadence (pack_idx_merge_due):
+    /// Also the merge point — on the p66 cadence (pack_idx_merge_due), with
+    /// the bounded table-less exception (mem_idx_initial_table_due):
     /// commits that skip the merge leave the on-disk table stale BY DESIGN;
     /// its recorded watermarks bound the next open's re-harvest into the
     /// delta to exactly the envelopes they fsynced.
@@ -5376,7 +5392,12 @@ impl MemStore {
         };
         // Best-effort, after the fsyncs, on the cadence: a lost or skipped
         // merge costs one tail rescan at the next open, never correctness.
-        if pack_idx_merge_due(self.index.total_len(), self.idx_meta_end, stamp)
+        // The bounded initial-table exception avoids repeating a full-pack
+        // rescan on every open of a table-less medium-sized memory store.
+        let index_len = self.index.total_len();
+        let (_, base_len) = self.index.tier_sizes();
+        if (pack_idx_merge_due(index_len, self.idx_meta_end, stamp)
+            || mem_idx_initial_table_due(index_len, self.idx_meta_end, base_len))
             && self
                 .index
                 .merge(&self.root, IdxKind::Mem, self.mem_len, stamp)
@@ -6157,6 +6178,149 @@ mod tests {
         );
         assert!(pack_idx_merge_lag(crossover as usize + 1) > PACK_IDX_MERGE_LAG_FLOOR);
         assert_eq!(pack_idx_merge_lag(6_000_000), 16_500_000);
+    }
+
+    #[test]
+    fn mem_idx_initial_table_due_truth_table() {
+        assert!(!mem_idx_initial_table_due(PACK_IDX_MERGE_SMALL, MAGIC_LEN, 0));
+        assert!(mem_idx_initial_table_due(
+            PACK_IDX_MERGE_SMALL + 1,
+            MAGIC_LEN,
+            0
+        ));
+        assert!(mem_idx_initial_table_due(
+            MEM_IDX_INITIAL_TABLE_MAX,
+            MAGIC_LEN,
+            0
+        ));
+        assert!(!mem_idx_initial_table_due(
+            MEM_IDX_INITIAL_TABLE_MAX + 1,
+            MAGIC_LEN,
+            0
+        ));
+        for index_len in [PACK_IDX_MERGE_SMALL + 1, MEM_IDX_INITIAL_TABLE_MAX] {
+            assert!(!mem_idx_initial_table_due(index_len, MAGIC_LEN + 1, 0));
+            assert!(!mem_idx_initial_table_due(index_len, 1_000_000, 0));
+            assert!(!mem_idx_initial_table_due(index_len, MAGIC_LEN, 17));
+        }
+    }
+
+    fn write_small_records(store: &mut MemStore, range: std::ops::Range<usize>) -> Vec<Hash> {
+        let bodies: Vec<[u8; 8]> = range.map(|i| (i as u64).to_le_bytes()).collect();
+        let hashes: Vec<Hash> = bodies
+            .iter()
+            .map(|body| object_hash(b"chunk", body))
+            .collect();
+        let mut batch = store.mem_batch_appender();
+        for (body, hash) in bodies.iter().zip(&hashes) {
+            batch.push_record(b"chunk", body, *hash).unwrap();
+        }
+        batch.finish().unwrap();
+        hashes
+    }
+
+    #[test]
+    fn mem_commit_builds_initial_idx_once_and_preserves_tabled_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+        let count = PACK_IDX_MERGE_SMALL + 1_024;
+        let mut writer = MemStore::open(dir.path()).unwrap();
+        let hashes = write_small_records(&mut writer, 0..count);
+        writer.commit().unwrap();
+        assert_eq!(writer.index.tier_sizes(), (0, count));
+        assert!(writer.idx_meta_end > MAGIC_LEN);
+        let first_stamp = writer.idx_meta_end;
+        let first_table = std::fs::read(dir.path().join(MEM_IDX_FILE)).unwrap();
+
+        let added = write_small_records(&mut writer, count..count + 1)[0];
+        writer.commit().unwrap();
+        assert_eq!(writer.idx_meta_end, first_stamp);
+        assert_eq!(writer.index.tier_sizes(), (1, count));
+        assert_eq!(
+            std::fs::read(dir.path().join(MEM_IDX_FILE)).unwrap(),
+            first_table
+        );
+        drop(writer);
+
+        let reopened = MemStore::open_read_only(dir.path()).unwrap();
+        assert_eq!(reopened.index.tier_sizes(), (1, count));
+        assert_eq!(
+            reopened.read_record(b"chunk", &hashes[0]).unwrap(),
+            0u64.to_le_bytes()
+        );
+        assert_eq!(
+            reopened.read_record(b"chunk", &added).unwrap(),
+            (count as u64).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn mem_commit_recovers_missing_or_torn_initial_idx() {
+        for torn in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+            let count = PACK_IDX_MERGE_SMALL + 16;
+            let hashes = {
+                let mut writer = MemStore::open(dir.path()).unwrap();
+                let hashes = write_small_records(&mut writer, 0..count);
+                writer.commit().unwrap();
+                hashes
+            };
+            if torn {
+                std::fs::write(dir.path().join(MEM_IDX_FILE), b"torn").unwrap();
+            } else {
+                std::fs::remove_file(dir.path().join(MEM_IDX_FILE)).unwrap();
+            }
+
+            let mut writer = MemStore::open(dir.path()).unwrap();
+            assert_eq!(writer.index.tier_sizes(), (count, 0));
+            assert_eq!(writer.idx_meta_end, MAGIC_LEN);
+            let added = write_small_records(&mut writer, count..count + 1)[0];
+            writer.commit().unwrap();
+            assert_eq!(writer.index.tier_sizes(), (0, count + 1));
+            assert!(writer.idx_meta_end > MAGIC_LEN);
+            for (hash, body) in [
+                (&hashes[0], 0u64.to_le_bytes()),
+                (&added, (count as u64).to_le_bytes()),
+            ] {
+                assert_eq!(writer.read_record(b"chunk", hash).unwrap(), body);
+            }
+        }
+    }
+
+    #[test]
+    fn mem_commit_above_initial_cap_still_waits_for_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("version"), b"2\n").unwrap();
+        let count = MEM_IDX_INITIAL_TABLE_MAX + 1;
+        let mut writer = MemStore::open(dir.path()).unwrap();
+        let mut hashes = write_small_records(&mut writer, 0..count);
+        writer.commit().unwrap();
+        assert!(!dir.path().join(MEM_IDX_FILE).exists());
+        assert_eq!(writer.idx_meta_end, MAGIC_LEN);
+
+        // The established lag cadence advances a table-less store's harvest
+        // watermark at open (one commit per memsnap invocation).
+        let mut writer = MemStore::open(dir.path()).unwrap();
+        assert_eq!(writer.index.tier_sizes(), (count, 0));
+        let target = MAGIC_LEN + pack_idx_merge_lag(count);
+        let meta_len = writer.meta.metadata().unwrap().len();
+        let envelope_len = encode_index_mem_record(&hashes[0], 0, 0).len() as u64;
+        let additional = (target.saturating_sub(meta_len) / envelope_len + 1) as usize;
+        hashes.extend(write_small_records(&mut writer, count..count + additional));
+        writer.commit().unwrap();
+        assert!(dir.path().join(MEM_IDX_FILE).exists());
+        assert_eq!(writer.index.tier_sizes(), (0, hashes.len()));
+        assert_eq!(
+            writer.read_record(b"chunk", &hashes[0]).unwrap(),
+            0u64.to_le_bytes()
+        );
+        assert_eq!(
+            writer
+                .read_record(b"chunk", hashes.last().unwrap())
+                .unwrap(),
+            ((hashes.len() - 1) as u64).to_le_bytes()
+        );
     }
 
     /// p71: the open-time tmp sweep removes crash orphans — the legacy

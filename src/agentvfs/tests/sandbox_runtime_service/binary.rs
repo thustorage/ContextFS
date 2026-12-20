@@ -582,3 +582,109 @@ fn fork_cli_emits_typed_request_and_prints_receipt() {
     assert_eq!(value["receipt"]["children"][0]["outcome"]["status"], json!("loaded"));
     assert_eq!(value["receipt"]["family_serve"]["serve_id"], json!("family-abc"));
 }
+
+
+#[test]
+fn guest_run_one_shot_cli_returns_receipt_and_writes_go() {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let _guard = serial_guard();
+    let dir = TestDir::new("guest-cli");
+    let config = fs_only_config(&dir);
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, serde_json::to_string(&config).unwrap()).unwrap();
+    let socket = dir.join("guest.sock");
+    let mut child = Command::new(BIN)
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(dir.join("state"))
+        .args(["--workers", "2", "--backend", "mock"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn runtime server");
+    assert!(wait_until(Duration::from_secs(5), || {
+        probe_unix_socket(&socket).ok() == Some(SocketProbe::Live)
+    }));
+    let config_arg = config_path.to_string_lossy().to_string();
+    let (_, created) = client_json(
+        &socket,
+        &[
+            "create", "--sandbox-id", "sb-guest-cli", "--generation", "1", "--op-id",
+            "guest-cli-create", "--config", &config_arg,
+        ],
+    );
+    assert_eq!(created["status"], json!("ok"));
+    let (_, started) = client_json(
+        &socket,
+        &[
+            "start", "--sandbox-id", "sb-guest-cli", "--generation", "1", "--op-id",
+            "guest-cli-start",
+        ],
+    );
+    assert_eq!(started["status"], json!("ok"));
+    std::fs::create_dir_all(&config.sandbox_dir).unwrap();
+    std::fs::write(
+        config.sandbox_dir.join("guest.log"),
+        concat!(
+            "ATVERB 1 checkpoint {\"seq\":1,\"verb\":\"checkpoint\",\"label\":\"c1\"}\n",
+            "ASRUN_DONE rc=0\n"
+        ),
+    )
+    .unwrap();
+    let fifo = config.sandbox_dir.join("fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let mut fifo_reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let (code, response) = client_json(
+        &socket,
+        &[
+            "guest-run",
+            "--sandbox-id",
+            "sb-guest-cli",
+            "--generation",
+            "1",
+            "--op-id",
+            "guest-cli-run",
+            "--done-timeout-ms",
+            "2000",
+            "--max-events",
+            "8",
+            "--fork-lengths",
+            "{\"f1\":4}",
+            "--measure-store-bytes",
+            "true",
+        ],
+    );
+    assert_eq!(code, 0, "guest-run response: {response}");
+    assert_eq!(response["receipt"]["kind"], json!("guest_run"));
+    assert_eq!(response["receipt"]["done"], json!(true));
+    assert_eq!(response["receipt"]["events"][0]["responded"], json!(true));
+    assert_eq!(
+        response["receipt"]["events"][0]["store_bytes_total"],
+        json!(0)
+    );
+    let mut go = [0u8; 32];
+    let count = fifo_reader.read(&mut go).expect("read guest GO");
+    assert_eq!(&go[..count], b"GO 1 -\n");
+    let (code, _) = client_json(
+        &socket,
+        &[
+            "stop", "--sandbox-id", "sb-guest-cli", "--generation", "1", "--op-id",
+            "guest-cli-stop",
+        ],
+    );
+    assert_eq!(code, 0);
+    child.kill().expect("kill runtime server");
+    child.wait().expect("reap runtime server");
+}

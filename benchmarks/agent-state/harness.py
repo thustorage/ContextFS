@@ -5,8 +5,8 @@ Flow:
   1. annotate the frozen trajectory per shape
   2. adapter.prepare(): bring up the sandbox (container/VM) with the
      canonical rootfs, the mirror, and the driver mounted
-  3. start the replay driver inside; a watcher thread services
-     atverb-<seq>.json files via adapter.at_verb() and posts go-<seq>.json
+  3. start the replay driver inside; Runtime-backed FC delegates guest verbs
+     to Rust, while legacy adapters use the compatibility watcher
   4. collect the driver's steps-log + adapter verb metrics into perop.csv
 
 NullAdapter: no state capture — proves the harness loop and produces the
@@ -172,10 +172,18 @@ ADAPTERS = {"null": NullAdapter, "git-criu": GitCriuAdapter,
             "ab-agentvfs-fc": AbFcAdapter,
             "ab-agentenv-fc": AbAgentenvAdapter}
 
-# Explicit opt-in hook (gate51/gate52): select the Runtime-backed
-# live_deferred adapter for agentvfs-fc (linear/reset/fanout). Default harness
-# behavior and every other arm stay unchanged unless this env var is set to "1".
-if os.environ.get("AGENTSTATE_RUNTIME_ADAPTER") == "1":
+# Phase 5: Rust owns the default FC lifecycle and guest channel. Legacy
+# file/block compatibility arms explicitly select the old Python adapter;
+# AGENTSTATE_RUNTIME_ADAPTER remains a gate51/52 compatibility alias.
+_runtime_mode = os.environ.get("AGENTVFS_RUNTIME", "rust")
+_legacy_fc = (_runtime_mode == "legacy" or
+              os.environ.get("AGENTSTATE_RUNTIME_ADAPTER") == "0" or
+              os.environ.get("AGENTVFS_FC_RESTORE") == "file" or
+              os.environ.get("AGENTVFS_FC_BLOCK", "0").lower()
+              in ("1", "true", "on"))
+if _runtime_mode not in ("rust", "legacy"):
+    raise RuntimeError("AGENTVFS_RUNTIME must be rust or legacy")
+if not _legacy_fc:
     from adapters_runtime import RuntimeFcAdapter
     ADAPTERS["agentvfs-fc"] = RuntimeFcAdapter
 
@@ -462,17 +470,20 @@ def _cumulative_join_store(out_dir):
     os.environ["AS_CUMULATIVE_STORE"] = root
 
 
-def _cumulative_row(adapter, seq, verb):
+def _cumulative_row(adapter, seq, verb, sample=None):
     """Append one cumulative.csv sample: total bytes of the arm's store
     path(s), plus the fs-vs-memory split when the arm defines one (empty
     columns + the arm's note otherwise). Off the verb path (called after
-    respond)."""
+    respond). Runtime callers pass their event-time receipt sample."""
     out_dir = adapter.cfg["run_dir"].parent
     paths = adapter.cumulative_store_paths()
-    total = sum(du_bytes(p) for p in paths)
+    total = sum(du_bytes(p) for p in paths) if sample is None else sample["total"]
     fs = mem = ""
     note = "no store paths" if not paths else ""
-    if paths:
+    if sample is not None:
+        fs, mem = sample["fs"], sample["mem"]
+        note = adapter.cumulative_store_split()[2]
+    elif paths:
         f, m, n = adapter.cumulative_store_split()
         fs = "" if f is None else f
         mem = "" if m is None else m
@@ -744,18 +755,33 @@ def main():
     try:
         adapter.prepare()
         adapter.start_driver()
-        stop = threading.Event()
-        journal = (_WatchJournal(Path(run_dir) / "phase0-watch.jsonl")
-                   if phase0_enabled() else None)
-        watcher = threading.Thread(
-            target=watch_verbs,
-            args=(adapter, run_dir, metrics, stop, journal), daemon=True)
-        watcher.start()
-        try:
-            adapter.wait_done()
-        except RuntimeError as e:
-            cell_error = str(e)
-        _stop_watch_verbs(watcher, stop, journal)
+        if getattr(adapter, "runtime_drives_guest", False):
+            try:
+                adapter.wait_done()
+            except RuntimeError as e:
+                cell_error = str(e)
+            metrics.extend(adapter.drain_metrics())
+            if cumulative_enabled():
+                for metric in metrics:
+                    sample = None
+                    if metric.get("store_bytes_total") is not None:
+                        sample = {"total": metric["store_bytes_total"],
+                                  "fs": metric.get("fs_store_bytes") or 0,
+                                  "mem": metric.get("mem_store_bytes") or 0}
+                    _cumulative_row(adapter, metric["seq"], metric["verb"], sample)
+        else:
+            stop = threading.Event()
+            journal = (_WatchJournal(Path(run_dir) / "phase0-watch.jsonl")
+                       if phase0_enabled() else None)
+            watcher = threading.Thread(
+                target=watch_verbs,
+                args=(adapter, run_dir, metrics, stop, journal), daemon=True)
+            watcher.start()
+            try:
+                adapter.wait_done()
+            except RuntimeError as e:
+                cell_error = str(e)
+            _stop_watch_verbs(watcher, stop, journal)
     finally:
         adapter.teardown()
     if cumulative_enabled():

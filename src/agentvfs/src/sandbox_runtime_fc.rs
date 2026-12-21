@@ -2743,6 +2743,21 @@ impl FamilyRuntime {
         lock_unpoisoned(&self.state).refs.contains_key(key)
     }
 
+    fn add_ref(&self, key: RuntimeKey, socket: PathBuf) -> Result<(), RuntimeError> {
+        let mut state = lock_unpoisoned(&self.state);
+        if state.shutdown {
+            return Err(invalid("cannot attach a child to a stopped family"));
+        }
+        if state.refs.insert(key, socket).is_some() {
+            return Err(invalid("duplicate child reference in family"));
+        }
+        Ok(())
+    }
+
+    fn serve_handle(&self) -> ProcessHandle {
+        lock_unpoisoned(&self.state).serve.handle()
+    }
+
     fn held_owner_paths(&self) -> Vec<PathBuf> {
         lock_unpoisoned(&self.state)
             .held_pins
@@ -2887,6 +2902,14 @@ enum PrecreatedChild {
     Legacy(Option<LifetimeTargetPins>),
 }
 
+struct ExecutionParentTemplate {
+    state_dir: PathBuf,
+    vmstate: PathBuf,
+    quiesce: Option<PathBuf>,
+    checkpoint: LandedForkCheckpoint,
+    family: Option<(Arc<FamilyRuntime>, ChildSocketPair)>,
+}
+
 struct ForkChildAttempt {
     result: Result<ForkChildLoad, RuntimeError>,
     load_us: u64,
@@ -2919,6 +2942,9 @@ struct StorageSeed {
     prewarm_pairs: Vec<ChildSocketPair>,
     prewarm_ready: bool,
     prewarm_cleanup_uncertain: bool,
+    execution_family: Option<Arc<FamilyRuntime>>,
+    vmstate: PathBuf,
+    quiesce: Option<PathBuf>,
 }
 
 impl Drop for StorageSeed {
@@ -3157,6 +3183,11 @@ impl StorageSeed {
             prewarm_pairs,
             prewarm_ready,
             prewarm_cleanup_uncertain,
+            execution_family: None,
+            vmstate: canonical_vmstate_path(config, &record.manifest),
+            quiesce: quiesce_sidecar_path(config, &record.manifest).exists().then(|| {
+                quiesce_sidecar_path(config, &record.manifest)
+            }),
         })
     }
 
@@ -3206,6 +3237,42 @@ impl StorageSeed {
         self.prewarm_pairs.clear();
         Some((family, pairs))
     }
+
+    fn claim_execution_family(
+        &mut self,
+        config: &RuntimeConfigV1,
+        parent_layers: &[PathBuf],
+        checkpoint: &CheckpointRef,
+    ) -> Option<(Arc<FamilyRuntime>, ChildSocketPair)> {
+        if config.fork_serve != ForkServeMode::Family
+            || parent_layers.len() != self.parent_layers.len() + 1
+            || parent_layers[1..] != self.parent_layers
+            || self.template.checkpoint().checkpoint().commit != checkpoint.commit
+            || self.template.checkpoint().checkpoint().manifest != checkpoint.manifest
+            || self.template.checkpoint().checkpoint().generation != checkpoint.generation
+            || !self.pins.as_ref().is_some_and(LifetimeTargetPins::is_intact)
+            || self.prewarm_pairs.is_empty()
+        {
+            return None;
+        }
+        if self.execution_family.is_none() {
+            if !self.prewarm_ready
+                || !self.prewarm_family.as_mut()?.is_running().ok()?
+            {
+                return None;
+            }
+            let serve = self.prewarm_family.take()?;
+            self.prewarm_ready = false;
+            self.execution_family = Some(Arc::new(FamilyRuntime::new(serve, BTreeMap::new())));
+        }
+        let family = self.execution_family.as_ref()?.clone();
+        if !family.is_running() {
+            self.execution_family = None;
+            return None;
+        }
+        let pair = self.prewarm_pairs.remove(0);
+        Some((family, pair))
+    }
 }
 
 struct SeedBuild {
@@ -3231,6 +3298,7 @@ struct SandboxRuntime {
     fifo: Option<File>,
     guest_reader: GuestLogReader,
     started: bool,
+    snapshot_loaded: bool,
     rollback_seq: u64,
     capture_seq: u64,
     vm_paused: bool,
@@ -3307,6 +3375,7 @@ impl SandboxRuntime {
             fifo: None,
             guest_reader: GuestLogReader::new(guest_log.clone()),
             started: false,
+            snapshot_loaded: false,
             rollback_seq: 0,
             capture_seq: 0,
             vm_paused: false,
@@ -7952,6 +8021,118 @@ impl FirecrackerBackend {
         }
     }
 
+    fn execution_template_for_child(
+        &self,
+        config: &RuntimeConfigV1,
+        parent_layers: &[PathBuf],
+        target: &CheckpointRef,
+    ) -> Option<ExecutionParentTemplate> {
+        let direct = config.parent_store.as_ref()?;
+        if parent_layers.is_empty() {
+            return None;
+        }
+        let candidates: Vec<RuntimeCell> =
+            lock_unpoisoned(&self.runtimes).values().cloned().collect();
+        for cell in candidates {
+            let mut runtime = lock_unpoisoned(&cell);
+            let pending_matches = runtime.seed_build.as_ref().is_some_and(|build| {
+                build.checkpoint == *target
+                    && build.store == *direct
+                    && build.parent_layers == parent_layers[1..]
+            });
+            if pending_matches {
+                runtime.join_seed_build();
+            }
+            let Some(seed) = runtime.storage_seed.as_mut() else {
+                continue;
+            };
+            let checkpoint = seed.template.checkpoint().clone();
+            if seed.store != *direct
+                || seed.parent_layers != parent_layers[1..]
+                || checkpoint.checkpoint().commit != target.commit
+                || checkpoint.checkpoint().manifest != target.manifest
+                || checkpoint.checkpoint().generation != target.generation
+                || !seed.pins.as_ref().is_some_and(LifetimeTargetPins::is_intact)
+            {
+                continue;
+            }
+            let family = if config.fork_serve == ForkServeMode::Family {
+                seed.claim_execution_family(config, parent_layers, target)
+            } else {
+                None
+            };
+            return Some(ExecutionParentTemplate {
+                state_dir: seed.state_dir.clone(),
+                vmstate: seed.vmstate.clone(),
+                quiesce: seed.quiesce.clone(),
+                checkpoint: checkpoint.clone(),
+                family,
+            });
+        }
+        None
+    }
+
+    fn release_execution_family_record(
+        &self,
+        child: &ForkChildCall,
+        family: &Arc<FamilyRuntime>,
+    ) -> Result<(), RuntimeError> {
+        match family.release_child(&Self::key(&child.handle)) {
+            Ok(last) => {
+                remove_process_record(
+                    &child.paths.state_dir,
+                    "serve",
+                    family.process_identity(),
+                )?;
+                if last {
+                    self.unregister_family(family);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn attach_execution_family(
+        &self,
+        parent_state_dir: &Path,
+        child: &ForkChildCall,
+        family: Arc<FamilyRuntime>,
+        seed_pair: ChildSocketPair,
+    ) -> Result<ChildSocketPair, RuntimeError> {
+        let canonical = ChildSocketPair::for_socket_dir(&child.config.socket_dir)?;
+        let result = (|| {
+            Self::link_prewarmed_family_sockets(
+                std::slice::from_ref(&seed_pair),
+                std::slice::from_ref(child),
+                std::slice::from_ref(&canonical),
+            )?;
+            persist_family_serve_for_children(
+                std::slice::from_ref(child),
+                std::slice::from_ref(&canonical),
+                family.serve_handle(),
+                &family.identity().serve_id,
+                family.log_path(),
+            )?;
+            family.add_ref(Self::key(&child.handle), canonical.front.clone())?;
+            self.register_family(&family);
+            remove_process_record(
+                parent_state_dir,
+                SEED_SERVE_PROCESS_KEY,
+                family.process_identity(),
+            )?;
+            Ok(canonical.clone())
+        })();
+        if let Err(error) = result {
+            let _ = remove_socket_file(&canonical.front);
+            let _ = remove_socket_file(&canonical.backend);
+            self.release_execution_family_record(child, &family)?;
+            self.retire_unreferenced_families()?;
+            return Err(error);
+        }
+        Ok(canonical)
+    }
+
     fn link_prewarmed_family_sockets(
         seed_pairs: &[ChildSocketPair],
         children: &[ForkChildCall],
@@ -8075,6 +8256,7 @@ impl FirecrackerBackend {
         memsnap_binary: &Path,
         child_pins: Option<LifetimeTargetPins>,
         execution_runtime: Option<Box<SandboxRuntime>>,
+        preload_only: bool,
     ) -> Result<ForkChildLoad, RuntimeError> {
         let total_started = Instant::now();
         let mut timings = ForkChildTimings::default();
@@ -8140,7 +8322,9 @@ impl FirecrackerBackend {
             SandboxRuntime::from_prepared(prepared)
         };
         runtime.target_pins = pending_pins.take();
-        runtime.execution_intent = None;
+        if !preload_only {
+            runtime.execution_intent = None;
+        }
         if !reused_execution {
             if let Err(error) = Self::link_fork_guest_media(&runtime, &media) {
                 cleanup_failed_fork_child(self, &mut runtime, child, family, &media, kill_grace_ms);
@@ -8162,6 +8346,7 @@ impl FirecrackerBackend {
             let fc_handle = runtime
                 .firecracker
                 .ok_or_else(|| invalid("prepared firecracker process missing"))?;
+            if !runtime.snapshot_loaded {
             let serve_started = Instant::now();
             if family_mode {
                 let Some(family) = family else {
@@ -8389,30 +8574,37 @@ impl FirecrackerBackend {
             }
 
             timings.repin_us = elapsed_us(repin_started);
+            runtime.snapshot_loaded = true;
+            }
             runtime.guest_reader = GuestLogReader::new(runtime.guest_log.clone());
             runtime.guest_reader.skip_to_end();
-            let resume_started = Instant::now();
-            fc_call_empty(
-                &runtime.fc_api_socket,
-                "PATCH",
-                "/vm",
-                Some(&json!({"state": "Resumed"})),
-                operation_timeout,
-                "firecracker-fork-resume",
-            )?;
-            if let Some(exit) = runtime
-                .supervisor
-                .reap(fc_handle)
-                .map_err(RuntimeError::from)?
-            {
-                return Err(RuntimeError::ChildExited {
-                    child: u64::from(fc_handle.identity.pid),
-                    status: exit.status_code(),
-                });
+            if !preload_only {
+                let resume_started = Instant::now();
+                fc_call_empty(
+                    &runtime.fc_api_socket,
+                    "PATCH",
+                    "/vm",
+                    Some(&json!({"state": "Resumed"})),
+                    operation_timeout,
+                    "firecracker-fork-resume",
+                )?;
+                if let Some(exit) = runtime
+                    .supervisor
+                    .reap(fc_handle)
+                    .map_err(RuntimeError::from)?
+                {
+                    return Err(RuntimeError::ChildExited {
+                        child: u64::from(fc_handle.identity.pid),
+                        status: exit.status_code(),
+                    });
+                }
+                timings.resume_us = elapsed_us(resume_started);
+                runtime.started = true;
+                runtime.vm_paused = false;
+            } else {
+                runtime.started = false;
+                runtime.vm_paused = true;
             }
-            timings.resume_us = elapsed_us(resume_started);
-            runtime.started = true;
-            runtime.vm_paused = false;
             runtime.capture_seq = 0;
             runtime.memory_base = Some(CheckpointMemoryBase {
                 manifest,
@@ -8630,6 +8822,17 @@ impl FirecrackerBackend {
 
         // Preflight every pre-created child runtime and open any warm pool
         // before touching any child or spawning the family serve.
+        let execution_count = children
+            .iter()
+            .filter(|child| child.config.execution_seed.is_some())
+            .count();
+        if execution_count != 0 && execution_count != children.len() {
+            return Err(invalid(
+                "a single fork cannot mix execution-seed and legacy children",
+            ));
+        }
+        let mut preloaded_count = 0usize;
+        let mut preclaimed_family: Option<Arc<FamilyRuntime>> = None;
         for child in children {
             let Some(cell) = self.runtime(&child.handle) else {
                 return Err(invalid(format!(
@@ -8670,7 +8873,33 @@ impl FirecrackerBackend {
                         )));
                     }
                 }
-                if runtime.execution_intent.is_some() {
+                if runtime.snapshot_loaded {
+                    preloaded_count += 1;
+                    if family_mode {
+                        let Some(family) = runtime.family.as_ref() else {
+                            return Err(invalid(format!(
+                                "fork child {} is preloaded without a family",
+                                child.handle.sandbox_id.as_str()
+                            )));
+                        };
+                        if !family.is_running() {
+                            return Err(invalid(format!(
+                                "fork child {} preloaded family is not running",
+                                child.handle.sandbox_id.as_str()
+                            )));
+                        }
+                        if let Some(existing) = &preclaimed_family {
+                            if existing.identity().serve_id != family.identity().serve_id {
+                                return Err(invalid(
+                                    "execution children preloaded different family identities",
+                                ));
+                            }
+                        } else {
+                            preclaimed_family = Some(Arc::clone(family));
+                        }
+                    }
+                }
+                if runtime.execution_intent.is_some() && !runtime.snapshot_loaded {
                     let socket = runtime.family_serve_socket.take();
                     runtime.family.take().map(|family| (family, socket))
                 } else {
@@ -8704,13 +8933,20 @@ impl FirecrackerBackend {
             }
         }
 
+        let use_preclaimed = family_mode && preloaded_count == children.len();
+        if family_mode && preloaded_count != 0 && preloaded_count != children.len() {
+            return Err(invalid(
+                "execution preload is incomplete; refusing to resume preloaded children",
+            ));
+        }
+
         let memsnap_binary = resolve_memsnap_binary(config)?;
         let child_pairs: Vec<ChildSocketPair> = children
             .iter()
             .map(|child| ChildSocketPair::for_socket_dir(&child.config.socket_dir))
             .collect::<Result<_, _>>()?;
 
-        let family_prep: Option<(ForkFamilyPlan, FamilyServeConfig)> = if family_mode {
+        let family_prep: Option<(ForkFamilyPlan, FamilyServeConfig)> = if family_mode && !use_preclaimed {
             let child_handles: Vec<SandboxHandle> =
                 children.iter().map(|child| child.handle.clone()).collect();
             let committed = vec![parent_checkpoint.clone()];
@@ -8778,13 +9014,21 @@ impl FirecrackerBackend {
 
         timings.pins_us = elapsed_us(pins_started);
         let family_started = Instant::now();
-        let prewarmed = self.runtime(call.handle).and_then(|cell| {
-            let mut runtime = lock_unpoisoned(&cell);
-            runtime.storage_seed.as_mut().and_then(|seed| {
-                seed.take_prewarmed_family(config, &parent_layers, parent_checkpoint, children.len())
+        let prewarmed = if use_preclaimed {
+            None
+        } else {
+            self.runtime(call.handle).and_then(|cell| {
+                let mut runtime = lock_unpoisoned(&cell);
+                runtime.storage_seed.as_mut().and_then(|seed| {
+                    seed.take_prewarmed_family(config, &parent_layers, parent_checkpoint, children.len())
+                })
             })
-        });
-        let mut family_arc: Option<Arc<FamilyRuntime>> = None;
+        };
+        let mut family_arc: Option<Arc<FamilyRuntime>> = if use_preclaimed {
+            preclaimed_family
+        } else {
+            None
+        };
         if let Some((serve, pairs)) = prewarmed {
             match Self::link_prewarmed_family_sockets(&pairs, children, &child_pairs) {
                 Ok(()) => {
@@ -8929,6 +9173,7 @@ impl FirecrackerBackend {
                             &memsnap_binary,
                             child_pins_for_index,
                             lock_unpoisoned(&execution_runtimes[index]).take(),
+                            false,
                         );
                         let timings = result
                             .as_ref()
@@ -9330,25 +9575,103 @@ impl SandboxBackend for FirecrackerBackend {
             let mut runtime = SandboxRuntime::from_prepared(prepared);
             runtime.execution_intent = Some(target.clone());
             runtime.target_pins = Some(pins);
+            let mut preload_in_progress = false;
+            let mut preload_family = None;
+            let mut execution_runtime = Some(Box::new(runtime));
             let prepared_result = (|| {
-                Self::link_fork_guest_media(&runtime, &media)?;
+                Self::link_fork_guest_media(
+                    execution_runtime.as_ref().expect("execution runtime present"),
+                    &media,
+                )?;
                 write_nydusd_config_with_options(
                     config,
                     &media.nydusd_config,
-                    Some(&runtime.fc_api_socket),
+                    Some(&execution_runtime.as_ref().expect("execution runtime present").fc_api_socket),
                     &parent_layers,
                 )?;
                 let (spawn_us, ready_us) = self.spawn_restore_nydusd(
                     call.handle,
                     config,
                     paths,
-                    &mut runtime,
+                    execution_runtime.as_mut().expect("execution runtime present"),
                     &serve_socket_paths(paths).1,
                     target.commit,
                 )?;
                 timings.nydusd_spawn_us = spawn_us;
                 timings.nydusd_ready_us = ready_us;
-                let (processes_running, processes) = runtime.process_records(paths)?;
+                if let Some(template) =
+                    self.execution_template_for_child(config, &parent_layers, &target)
+                {
+                    if config.fork_serve != ForkServeMode::Family || template.family.is_some() {
+                        let (family, child_pair) = match template.family {
+                            Some((family, seed_pair)) => {
+                                let pair = self.attach_execution_family(
+                                    &template.state_dir,
+                                    &ForkChildCall {
+                                        handle: call.handle.clone(),
+                                        config: config.clone(),
+                                        paths: paths.clone(),
+                                        parent_store_layers: parent_layers.clone(),
+                                    },
+                                    Arc::clone(&family),
+                                    seed_pair,
+                                )?;
+                                execution_runtime
+                                    .as_mut()
+                                    .expect("execution runtime present")
+                                    .family = Some(Arc::clone(&family));
+                                execution_runtime
+                                    .as_mut()
+                                    .expect("execution runtime present")
+                                    .family_serve_socket = Some(pair.front.clone());
+                                (Some(family), pair)
+                            }
+                            None => (
+                                None,
+                                ChildSocketPair::for_socket_dir(&config.socket_dir)?,
+                            ),
+                        };
+                        if let Some(family) = &family {
+                            preload_family = Some(Arc::clone(family));
+                        }
+                        verify_vmstate_tail(
+                            &template.vmstate,
+                            &template.checkpoint.tail_hash(),
+                            MAX_VMSTATE_BYTES,
+                        )?;
+                        let memsnap_binary = resolve_memsnap_binary(config)?;
+                        preload_in_progress = true;
+                        execution_runtime = Some(Box::new(
+                            self.load_fork_child(
+                                &template.vmstate,
+                                &template
+                                    .quiesce
+                                    .clone()
+                                    .unwrap_or_else(|| template.vmstate.with_extension("absent")),
+                                &template.checkpoint,
+                                &ForkChildCall {
+                                    handle: call.handle.clone(),
+                                    config: config.clone(),
+                                    paths: paths.clone(),
+                                    parent_store_layers: parent_layers.clone(),
+                                },
+                                preload_family.as_ref(),
+                                config.fork_serve == ForkServeMode::Family,
+                                &child_pair,
+                                &memsnap_binary,
+                                None,
+                                execution_runtime.take(),
+                                true,
+                            )?
+                            .runtime,
+                        ));
+                        preload_in_progress = false;
+                    }
+                }
+                let (processes_running, processes) = execution_runtime
+                    .as_mut()
+                    .expect("execution runtime present")
+                    .process_records(paths)?;
                 if !processes_running {
                     return Err(invalid("execution seed intent is not intact after creation"));
                 }
@@ -9357,20 +9680,40 @@ impl SandboxBackend for FirecrackerBackend {
             let processes = match prepared_result {
                 Ok(processes) => processes,
                 Err(error) => {
-                    self.cleanup_uninstalled_live_runtime(
-                        call.handle,
-                        &mut runtime,
-                        config,
-                        paths,
-                        &media,
-                        config.kill_escalation.kill_grace_ms,
-                    );
+                    if !preload_in_progress {
+                        if let Some(mut runtime) = execution_runtime {
+                            self.cleanup_uninstalled_live_runtime(
+                                call.handle,
+                                &mut runtime,
+                                config,
+                                paths,
+                                &media,
+                                config.kill_escalation.kill_grace_ms,
+                            );
+                        }
+                    }
+                    if let Some(family) = preload_family {
+                        let child = ForkChildCall {
+                            handle: call.handle.clone(),
+                            config: config.clone(),
+                            paths: paths.clone(),
+                            parent_store_layers: parent_layers.clone(),
+                        };
+                        if let Err(release_error) =
+                            self.release_execution_family_record(&child, &family)
+                        {
+                            eprintln!(
+                                "agentvfs: execution preload family release failed: {release_error}"
+                            );
+                        }
+                    }
                     self.close_pool(call.handle);
                     return Err(error);
                 }
             };
             timings.total_us = elapsed_us(total_started).max(1);
-            self.insert_runtime(call.handle, runtime);
+            let runtime = execution_runtime.expect("execution runtime must be returned");
+            self.insert_runtime(call.handle, *runtime);
             return Ok(BackendCreateOutcome { processes, timings });
         }
         let spec = nydusd_process_spec(config, paths)?;

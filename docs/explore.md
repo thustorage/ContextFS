@@ -760,6 +760,24 @@ A is the previous execution seed (SHA-256 prefix `b83adb210`), B is the restore-
 
 B's backend samples are 41.446–87.623 ms, with family claim (20.297 ms) and snapshot load (19.869 ms) now dominating. Create deliberately rises because daemon preparation moved there; the combined Create+backend measurement still improves. Cold startup is effectively unchanged (-1.13%), and PSS does not establish a density improvement despite fewer FC processes. This is not a 20 ms fork or shared-guest-RAM implementation. The earlier `abba-fork-hotpath-prereview-20261221T125054Z` experiment is excluded from the final result. Evidence and hashes: `/mnt/disk/pando-startup-fork-timing/abba-fork-hotpath-final-20261221T125054Z/`.
 
+**Phase 6 family/snapshot preload and ABBA record (2026-12-21).** Execution Create now also claims the prewarmed family and preloads the snapshot in the paused state. Each child receives a unique canonical UFFD pair and a registered family reference before snapshot load. When all children have the same preloaded family, fork skips family creation and only resumes them; partial preload is rejected rather than resuming children on a different memory backend. `snapshot_loaded` suppresses duplicate snapshot/status work. Create handles missing memsnap, invalid vmstate, preload failure, and partial Create/Fork failures by releasing the child family ref and removing its shared serve record without killing siblings. Process health retains the original group-reap semantics, and the real external-SIGKILL recovery test passes. Full checks: FC **61 passed/0 failed/4 ignored**, family **23/23**, service **62/62**, Python adapter **6/6**, targeted preload/health/memsnap regressions, clippy, and matched builds pass.
+
+A is the committed restore-ready baseline (SHA-256 prefix `fde80956`), B is the family/snapshot preload candidate. Both use the same nydusd/memsnap/Firecracker, `FC_POOL=1`, serial A1/B1/B2/A2 four-child fanout, and 50 ms full-process PSS. All runs passed 6/6 steps, clean RC and zero leaked processes. Create uses batch `create_wall_us`, so family/snapshot work moved into Create remains included in the total.
+
+| Median metric | A: restore-ready | B: family/snapshot preload | Delta |
+|---|---:|---:|---:|
+| Pre-create wall | 126.359 ms | 161.480 ms | +27.79% |
+| Fork backend | 41.527 ms | 1.146 ms | -97.24% |
+| Pre-create + fork backend | 171.618 ms | 162.581 ms | -5.27% |
+| Parallel child load | 21.204 ms | 0.663 ms | -96.87% |
+| Family claim | 19.535 ms | 0 ms | -100% |
+| Snapshot load | 18.185 ms | 0 ms | -100% |
+| Fork wall including child suffixes | 3016.628 ms | 3151.674 ms | +4.48% |
+| Checkpoint + pre-create + backend | 3527.468 ms | 3591.218 ms | +1.81% |
+| Full-tree peak PSS | 5606.67 MiB | 5695.74 MiB | +1.59% |
+
+Every B backend sample is 1.021–1.254 ms, while A ranges 38.871–105.247 ms. This establishes a resume-only fork backend, but not an end-to-end win: preloading raises Create, total checkpoint+fork is 1.81% slower, and child-suffix wall is 4.48% slower in this workload. Startup and PSS do not show a meaningful improvement. The earlier `abba-preload-fork-prereview-20261221T135442Z` experiment is excluded from the final result. Evidence and hashes: `/mnt/disk/pando-startup-fork-timing/abba-preload-fork-final-20261221T135442Z/`.
+
 ### 18.7 Compatibility, observability, and guardrails
 
 **Compatibility contract to preserve.** nydusd virtio-fs CLI/HTTP routes, JSON fields, status shapes, `agentvfs checkpoint branch=... root=... objects=...` log lines, `AGENTVFS_MEMSERVE_SOCK` semantics, and SIGTERM/SIGUSR1 behavior; Firecracker API paths, UFFD bare-JSON + `SCM_RIGHTS` handshake, vhost-user-fs protocol features and device-state blobs; memsnap CLI flags/output lines (`captured`, `landed`, `SERVED_PEER`, `SERVED_CHILD`, manifest-head, split/serve arguments); authority line JSON/CLI/SDK and store layouts (`data.pack`, `mem.pack`, `meta.log`, `writer.lock`, store formats 2–5, AVC1–4, AVPA/AVPB, PublishIntent v1). Unknown/foreign versions fail closed before ref publication. Phase 5 makes `AGENTVFS_RUNTIME=rust` the default FC caller; `AGENTVFS_RUNTIME=legacy` and legacy file/QEMU/sync/block configs retain the old Python adapter for regression, not Runtime v1 coverage. Existing Runtime request shapes remain compatible; `guest_run` and its CLI are additive, while gate52 validates either top-level or guest-nested transaction receipts. gate9d grep dependencies need compatible lines or a reviewed gate update.

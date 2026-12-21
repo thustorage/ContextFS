@@ -1112,6 +1112,40 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
     for pin in &execution_pins {
         assert!(pin_live_locked(pin));
     }
+    let memsnap_failure = handle("sb-memsnap-fail", 1);
+    let mut memsnap_failure_cfg = child_config(&parent_config, dir.path(), 8, 0);
+    memsnap_failure_cfg.execution_seed = Some(root_target.clone());
+    let previous_memsnap = std::env::var_os("AGENTVFS_MEMSNAP_BIN");
+    let memsnap_path = real_memsnap_binary();
+    let memsnap_backup = memsnap_path.with_extension("backup");
+    fs::rename(&memsnap_path, &memsnap_backup).expect("stash memsnap for failure injection");
+    std::env::remove_var("AGENTVFS_MEMSNAP_BIN");
+    let memsnap_error = expect_error(service.handle_request(request(
+        "execution-memsnap-fail-create",
+        &memsnap_failure,
+        OperationBody::Create {
+            config: Box::new(memsnap_failure_cfg.clone()),
+        },
+    )));
+    fs::rename(&memsnap_backup, &memsnap_path).expect("restore memsnap after failure injection");
+    match previous_memsnap {
+        Some(value) => std::env::set_var("AGENTVFS_MEMSNAP_BIN", value),
+        None => std::env::remove_var("AGENTVFS_MEMSNAP_BIN"),
+    }
+    assert!(matches!(memsnap_error, RuntimeError::InvalidRequest { .. }));
+    let failed_nydusd = state_process_value_identity(&state_dir, "sb-memsnap-fail", "nydusd")
+        .expect("memsnap failure must retain the nydusd identity");
+    assert!(
+        state_process_value_identity(&state_dir, "sb-memsnap-fail", "serve").is_none(),
+        "failed child must not retain shared family serve ownership"
+    );
+    assert!(
+        !child_nydusd_pins(&parent_config.store.join("pins"))
+            .iter()
+            .any(|path| path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&failed_nydusd.pid.to_string())))
+    );
+    stop_sandbox(&service, "execution-memsnap-fail-stop", &memsnap_failure);
     let intent_status = expect_status(expect_ok(service.handle_request(request(
         "c0-intent-status",
         &child0,
@@ -1233,19 +1267,32 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
     let unhealthy_fc = state_process_value_identity(&state_dir, "sb-unhealthy", "firecracker")
         .expect("execution firecracker identity");
     kill_pid(unhealthy_fc.pid, libc::SIGKILL);
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(
+            observe_process(&unhealthy_fc),
+            Ok(ProcessObservation::Zombie { .. } | ProcessObservation::Gone)
+        )
+    }));
+    let mut unhealthy_status = None;
+    for attempt in 0..100 {
+        unhealthy_status = Some(expect_status(expect_ok(service.handle_request(request(
+            &format!("execution-unhealthy-status-{attempt}"),
+            &unhealthy,
+            OperationBody::Status,
+        )))));
+        if unhealthy_status.as_ref().unwrap().state == SandboxState::Failed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(unhealthy_status.unwrap().state, SandboxState::Failed);
     let unhealthy_error = expect_error(service.handle_request(fork_request(
         "execution-unhealthy-fork",
         &parent,
         &root_target,
         &[unhealthy.clone()],
     )));
-    assert!(matches!(unhealthy_error, RuntimeError::InvalidRequest { .. }));
-    let unhealthy_status = expect_status(expect_ok(service.handle_request(request(
-        "execution-unhealthy-status",
-        &unhealthy,
-        OperationBody::Status,
-    ))));
-    assert_eq!(unhealthy_status.state, SandboxState::Failed);
+    assert!(matches!(unhealthy_error, RuntimeError::InvalidState { .. }));
     stop_sandbox(&service, "execution-unhealthy-stop", &unhealthy);
     for (index, result) in fork.children.iter().enumerate() {
         assert_eq!(
@@ -1265,6 +1312,10 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
             result.outcome
         );
         assert!(result.load_us > 0);
+        assert_eq!(
+            result.timings.snapshot_load_us, 0,
+            "snapshot must be loaded during execution Create, not fork"
+        );
     }
     dir.log(format!(
         "root fork family={} timings_us={} loads={:?}",

@@ -9,16 +9,17 @@ use agentvfs::commit::RuntimeCompat;
 use agentvfs::hash::{hash_to_hex, object_hash, Hash};
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{
     BackendCall, BackendCheckpointOutcome, BackendCreateOutcome, BackendForkChildOutcome,
-    BackendForkOutcome, BackendLiveCheckpointOutcome, BackendRecoverOutcome,
-    BackendRestoreOutcome, BackendRollbackOutcome, BackendStartOutcome, BackendStatusOutcome,
-    BackendStopOutcome, ForkChildCall, LiveCheckpointCall, LiveTransactionObserver, SandboxBackend,
+    BackendForkOutcome, BackendLiveCheckpointOutcome, BackendRecoverOutcome, BackendRestoreOutcome,
+    BackendRollbackOutcome, BackendStartOutcome, BackendStatusOutcome, BackendStopOutcome,
+    ForkChildCall, LiveCheckpointCall, LiveTransactionObserver, SandboxBackend,
 };
 use agentvfs::sandbox_runtime::{
     parse_v1_config_value, CasTruth, CheckpointRef, CheckpointTimings, DirtyMode, FetchState,
-    LifecycleReceipt, OperationBody, OperationId, PendingArtifactState, PendingCheckpointRecord,
-    PendingManifestShape, PendingState, PublishedCheckpoint, Receipt, RecoveryTimings, ResumeToken,
-    RootProofPhase, RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle,
-    SandboxId, StoreConsistent, SwapProofFailure, RUNTIME_PROTOCOL_VERSION,
+    ForkChildTimings, ForkTimings, LifecycleReceipt, LifecycleTimings, OperationBody, OperationId,
+    PendingArtifactState, PendingCheckpointRecord, PendingManifestShape, PendingState,
+    PublishedCheckpoint, Receipt, RecoveryTimings, ResumeToken, RootProofPhase, RuntimeConfigV1,
+    RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxId, StoreConsistent,
+    SwapProofFailure, RUNTIME_PROTOCOL_VERSION,
 };
 use agentvfs::sandbox_runtime_process::{process_identity, ProcessRecord};
 use serde_json::json;
@@ -603,6 +604,13 @@ impl SandboxBackend for TestBackend {
         self.enter(CallKind::Create, call, None)?;
         Ok(BackendCreateOutcome {
             processes: self.processes(),
+            timings: LifecycleTimings {
+                setup_us: 1,
+                nydusd_spawn_us: 2,
+                nydusd_ready_us: 3,
+                total_us: 6,
+                ..LifecycleTimings::default()
+            },
         })
     }
 
@@ -610,6 +618,17 @@ impl SandboxBackend for TestBackend {
         self.enter(CallKind::Start, call, None)?;
         Ok(BackendStartOutcome {
             processes: self.processes(),
+            timings: LifecycleTimings {
+                fc_spawn_us: 7,
+                fc_api_ready_us: 8,
+                machine_config_us: 9,
+                boot_source_us: 10,
+                fs_attach_us: 11,
+                instance_start_us: 12,
+                guest_ready_us: 13,
+                total_us: 70,
+                ..LifecycleTimings::default()
+            },
         })
     }
 
@@ -811,8 +830,7 @@ impl SandboxBackend for TestBackend {
             }
             Some(LiveInjection::LandFailed) => {
                 observer.dirty_fetch_updated(dirty_fetch);
-                let mut record =
-                    make_record(PendingState::Lost, false, dirty_fetch, false, false);
+                let mut record = make_record(PendingState::Lost, false, dirty_fetch, false, false);
                 record.detail = Some("injected land failure".into());
                 observer.pending_updated(&record)?;
                 return Err(RuntimeError::LandFailed {
@@ -821,14 +839,11 @@ impl SandboxBackend for TestBackend {
             }
             Some(LiveInjection::PublishConflict) => {
                 observer.dirty_fetch_updated(dirty_fetch);
-                let captured =
-                    make_record(PendingState::Captured, true, dirty_fetch, false, true);
+                let captured = make_record(PendingState::Captured, true, dirty_fetch, false, true);
                 observer.pending_updated(&captured)?;
-                let resumed =
-                    make_record(PendingState::Captured, false, dirty_fetch, false, true);
+                let resumed = make_record(PendingState::Captured, false, dirty_fetch, false, true);
                 observer.pending_updated(&resumed)?;
-                let landed =
-                    make_record(PendingState::Landed, false, dirty_fetch, false, false);
+                let landed = make_record(PendingState::Landed, false, dirty_fetch, false, false);
                 observer.pending_updated(&landed)?;
                 return Err(RuntimeError::PublishConflict {
                     expected_old,
@@ -1046,9 +1061,11 @@ impl SandboxBackend for TestBackend {
     ) -> Result<BackendForkOutcome, RuntimeError> {
         self.enter(CallKind::Fork, call, None)?;
         let state = lock(&self.state);
-        let manifest = parent.manifest.ok_or_else(|| RuntimeError::InvalidRequest {
-            reason: "fork test backend requires a parent manifest".into(),
-        })?;
+        let manifest = parent
+            .manifest
+            .ok_or_else(|| RuntimeError::InvalidRequest {
+                reason: "fork test backend requires a parent manifest".into(),
+            })?;
         let mut outcomes = Vec::with_capacity(children.len());
         for (index, child) in children.iter().enumerate() {
             let configured = state
@@ -1064,24 +1081,37 @@ impl SandboxBackend for TestBackend {
                 },
             };
             let processes = match &outcome {
-                agentvfs::sandbox_runtime::ChildForkOutcome::Loaded { .. } => state.processes.clone(),
+                agentvfs::sandbox_runtime::ChildForkOutcome::Loaded { .. } => {
+                    state.processes.clone()
+                }
                 agentvfs::sandbox_runtime::ChildForkOutcome::Failed { .. } => Vec::new(),
             };
             outcomes.push(BackendForkChildOutcome {
                 handle: child.handle.clone(),
                 outcome,
                 load_us: 10,
+                timings: ForkChildTimings {
+                    vmstate_us: 1,
+                    fc_prepare_us: 2,
+                    nydusd_us: 3,
+                    snapshot_load_us: 2,
+                    repin_us: 1,
+                    resume_us: 1,
+                    total_us: 10,
+                    ..ForkChildTimings::default()
+                },
                 processes,
             });
         }
-        let family_serve = if call.config.fork_serve == agentvfs::sandbox_runtime::ForkServeMode::Family {
-            Some(agentvfs::sandbox_runtime::FamilyServeIdentity {
-                serve_id: format!("family-test-{}", call.op_id.as_str()),
-                manifest,
-            })
-        } else {
-            None
-        };
+        let family_serve =
+            if call.config.fork_serve == agentvfs::sandbox_runtime::ForkServeMode::Family {
+                Some(agentvfs::sandbox_runtime::FamilyServeIdentity {
+                    serve_id: format!("family-test-{}", call.op_id.as_str()),
+                    manifest,
+                })
+            } else {
+                None
+            };
         Ok(BackendForkOutcome {
             children: outcomes,
             family_serve,
@@ -1089,6 +1119,16 @@ impl SandboxBackend for TestBackend {
             manifest_depth: 0,
             runtime_compat: test_live_compat(call.config),
             timings_us: 42,
+            timings: ForkTimings {
+                validate_us: 1,
+                pins_us: 2,
+                family_us: 3,
+                stop_precreated_us: 4,
+                load_us: 5,
+                seed_wait_us: 7,
+                seed_build_us: 8,
+                total_us: 42,
+            },
             parent_processes: state.processes.clone(),
         })
     }

@@ -76,6 +76,8 @@ use crate::sandbox_runtime::{
 pub const PROCESS_STATE_FORMAT_VERSION: u32 = 1;
 /// Default file name for the rebuildable process-state cache.
 pub const PROCESS_STATE_FILE: &str = "process-state.json";
+/// Process key used for a storage seed's reserved family serve.
+pub const SEED_SERVE_PROCESS_KEY: &str = "seed_serve";
 /// Default file name for the non-blocking runtime writer lease.
 pub const RUNTIME_LEASE_FILE: &str = "runtime.lease";
 /// Upper bound on a process-state record read from disk.
@@ -2705,6 +2707,11 @@ impl ProcessStateRecord {
     }
 }
 
+#[derive(Debug)]
+pub struct ProcessStateLock {
+    _file: File,
+}
+
 /// Atomic process-state cache store (`tmp → fsync → rename → dir fsync`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessStateStore {
@@ -2724,9 +2731,42 @@ impl ProcessStateStore {
         &self.path
     }
 
+    pub fn lock(&self) -> Result<ProcessStateLock, ProcessError> {
+        let dir = self.path.parent().ok_or_else(|| ProcessError::StateIo {
+            path: self.path.display().to_string(),
+            reason: "state path has no parent directory".into(),
+        })?;
+        fs::create_dir_all(dir).map_err(|error| ProcessError::StateIo {
+            path: self.path.display().to_string(),
+            reason: format!("create parent: {error}"),
+        })?;
+        let path = dir.join("process-state.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| ProcessError::StateIo {
+                path: path.display().to_string(),
+                reason: format!("open state lock: {error}"),
+            })?;
+        file.lock().map_err(|error| ProcessError::StateIo {
+            path: path.display().to_string(),
+            reason: format!("lock state: {error}"),
+        })?;
+        Ok(ProcessStateLock { _file: file })
+    }
+
     /// Atomically replace the state record. A crash leaves the previous
     /// record or the complete new record, never a truncated body.
     pub fn write(&self, record: &ProcessStateRecord) -> Result<(), ProcessError> {
+        let _guard = self.lock()?;
+        self.write_locked(record)
+    }
+
+    pub(crate) fn write_locked(&self, record: &ProcessStateRecord) -> Result<(), ProcessError> {
         record.validate()?;
         let mut bytes = serde_json::to_vec(record).map_err(|error| ProcessError::StateIo {
             path: self.path.display().to_string(),

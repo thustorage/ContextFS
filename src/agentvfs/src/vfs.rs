@@ -100,7 +100,7 @@ use serde::{Deserialize, Serialize};
 use crate::attrs::{attrs_shared, read_attrs_block, read_inode_id, write_attrs_block, AttrsBlock, XATTR_SHARED};
 use crate::commit::COMMIT_TAG;
 use crate::error::CasError;
-use crate::hash::{hash_to_hex, Hash, ZERO_HASH};
+use crate::hash::{hash_to_hex, hex_to_hash_strict, Hash, ZERO_HASH};
 use crate::inode_table::{Backing, DirCacheDelta, DirSnapEntry, InodeTable, Node, NodeKey};
 use crate::object_store::{ObjectStore, CHUNK_SIZE};
 use crate::tree_serialize::{
@@ -6269,7 +6269,19 @@ impl AgentVfs {
                 ),
             ));
         }
-        if let Some(commit) = state.commit {
+        let state_commit = match std::env::var("AGENTVFS_RUNTIME_COMMIT") {
+            Ok(hex) => Some(hex_to_hash_strict(&hex).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid runtime commit override")
+            })?),
+            Err(std::env::VarError::NotPresent) => state.commit,
+            Err(error) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("agentvfs: read runtime commit override: {error}"),
+                ))
+            }
+        };
+        if let Some(commit) = state_commit {
             let commit_root = self.store.tree_root_for_ref(&commit).map_err(map_cas)?;
             if commit_root != state.root {
                 return Err(io::Error::new(
@@ -6285,7 +6297,7 @@ impl AgentVfs {
         }
         let mut control = self.control_lock();
         let expected = self.store.read_ref(&state.branch).map_err(map_cas)?;
-        let target = state.commit.unwrap_or(state.root);
+        let target = state_commit.unwrap_or(state.root);
         crate::retention::retain_ref_history(&self.store, &state.branch, expected).map_err(map_cas)?;
         if !self
             .store

@@ -39,6 +39,8 @@ ROLE_ALIASES = {
     "memserve": "memsnap",
     "server": "server",
     "control_server": "server",
+    "agentvfs-sandbox": "server",
+    "agentvfs-sandbo": "server",
     "uvm-ublk-daemon": "uvm-ublk-daemon",
     "uvm-ublk-daemo": "uvm-ublk-daemon",
     "ublk": "uvm-ublk-daemon",

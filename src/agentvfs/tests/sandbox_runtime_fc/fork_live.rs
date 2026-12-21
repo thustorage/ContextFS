@@ -1073,8 +1073,10 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
     // Pre-create two live_deferred children with typed Create requests.
     let child0 = handle("sb-c0", 1);
     let child1 = handle("sb-c1", 1);
-    let child0_cfg = child_config(&parent_config, dir.path(), 0, 0);
-    let child1_cfg = child_config(&parent_config, dir.path(), 1, 0);
+    let mut child0_cfg = child_config(&parent_config, dir.path(), 0, 0);
+    child0_cfg.execution_seed = Some(root_target.clone());
+    let mut child1_cfg = child_config(&parent_config, dir.path(), 1, 0);
+    child1_cfg.execution_seed = Some(root_target.clone());
     expect_lifecycle(expect_ok(service.handle_request(request(
         "c0-create",
         &child0,
@@ -1090,6 +1092,117 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
         },
     ))));
 
+    for (id, cfg) in [("sb-c0", &child0_cfg), ("sb-c1", &child1_cfg)] {
+        let identity = state_process_value_identity(&state_dir, id, "nydusd")
+            .expect("restore-ready execution nydusd identity");
+        assert!(matches!(
+            observe_process(&identity),
+            Ok(ProcessObservation::Running { .. })
+        ));
+        assert!(cfg.store.join("version").is_file());
+        assert!(cfg.sandbox_dir.join("target-pins").is_dir());
+    }
+    let mut execution_pins = runtime_pin_files(&parent_config.store.join("pins"));
+    execution_pins.retain(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("runtime-execution-"))
+    });
+    assert_eq!(execution_pins.len(), 2);
+    for pin in &execution_pins {
+        assert!(pin_live_locked(pin));
+    }
+    let intent_status = expect_status(expect_ok(service.handle_request(request(
+        "c0-intent-status",
+        &child0,
+        OperationBody::Status,
+    ))));
+    assert_eq!(intent_status.state, SandboxState::Preparing);
+    let rejected = handle("sb-start-reject", 1);
+    let mut rejected_cfg = child_config(&parent_config, dir.path(), 3, 0);
+    rejected_cfg.execution_seed = Some(root_target.clone());
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "execution-start-reject-create",
+        &rejected,
+        OperationBody::Create {
+            config: Box::new(rejected_cfg),
+        },
+    ))));
+    let start_error = expect_error(service.handle_request(request(
+        "execution-start-reject",
+        &rejected,
+        OperationBody::Start,
+    )));
+    assert!(matches!(start_error, RuntimeError::NotImplemented { .. }));
+    let rejected_status = expect_status(expect_ok(service.handle_request(request(
+        "execution-start-reject-status",
+        &rejected,
+        OperationBody::Status,
+    ))));
+    assert_eq!(rejected_status.state, SandboxState::Preparing);
+    stop_sandbox(&service, "execution-start-reject-stop", &rejected);
+    for (name, index, warm) in [("cold", 4, 0), ("pool", 5, 1)] {
+        let failed = handle(&format!("sb-prepare-fail-{name}"), 1);
+        let mut failed_cfg = child_config(&parent_config, dir.path(), index, 0);
+        failed_cfg.execution_seed = Some(root_target.clone());
+        failed_cfg.pool.fc_warm = warm;
+        let bad_fc = dir.path().join(format!("bad-fc-{name}"));
+        fs::write(&bad_fc, "#!/bin/sh\nexit 1\n").expect("write bad fc");
+        fs::set_permissions(&bad_fc, fs::Permissions::from_mode(0o755)).unwrap();
+        failed_cfg.firecracker.as_mut().unwrap().binary = bad_fc;
+        let error = expect_error(service.handle_request(request(
+            &format!("execution-prepare-fail-{name}"),
+            &failed,
+            OperationBody::Create {
+                config: Box::new(failed_cfg.clone()),
+            },
+        )));
+        assert!(matches!(error, RuntimeError::ChildExited { .. } | RuntimeError::Timeout { .. }));
+        assert!(!failed_cfg.sandbox_dir.join("fifo").exists());
+        assert!(!failed_cfg.socket_dir.join("pool").exists());
+        stop_sandbox(&service, &format!("execution-prepare-fail-{name}-stop"), &failed);
+    }
+    let nydusd_failure = handle("sb-nydusd-fail", 1);
+    let mut nydusd_failure_cfg = child_config(&parent_config, dir.path(), 6, 0);
+    nydusd_failure_cfg.execution_seed = Some(root_target.clone());
+    nydusd_failure_cfg.timeouts.ready_ms = 1_000;
+    let killer = dir.join("kill-nydusd.sh");
+    let real_nydusd = serde_json::to_string(&parent_config.nydusd.binary.to_string_lossy().as_ref())
+        .expect("quote real nydusd");
+    fs::write(
+        &killer,
+        format!("#!/bin/sh\n(sleep 0.005; kill -KILL $$) &\nexec {real_nydusd} \"$@\"\n"),
+    )
+    .expect("write nydusd killer");
+    fs::set_permissions(&killer, fs::Permissions::from_mode(0o755)).unwrap();
+    nydusd_failure_cfg.nydusd.binary = killer;
+    let error = expect_error(service.handle_request(request(
+        "execution-nydusd-fail",
+        &nydusd_failure,
+        OperationBody::Create {
+            config: Box::new(nydusd_failure_cfg),
+        },
+    )));
+    assert!(
+        matches!(
+            error,
+            RuntimeError::ChildExited { .. }
+                | RuntimeError::Timeout { .. }
+                | RuntimeError::InvalidRequest { .. }
+        ),
+        "unexpected nydusd failure: {error:?}"
+    );
+    let failed_nydusd = state_process_value_identity(&state_dir, "sb-nydusd-fail", "nydusd")
+        .expect("failed nydusd identity must remain recoverable");
+    assert!(
+        !child_nydusd_pins(&parent_config.store.join("pins"))
+            .iter()
+            .any(|path| path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&failed_nydusd.pid.to_string()))),
+        "failed Create must remove the dead nydusd direct pin"
+    );
+    stop_sandbox(&service, "execution-nydusd-fail-stop", &nydusd_failure);
+    let prepared_nydusd = process_record_identity(&state_dir, "sb-c0", "nydusd");
     let fork = expect_fork(expect_ok(service.handle_request(fork_request(
         "p-fork-root",
         &parent,
@@ -1102,6 +1215,38 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
     assert_eq!(fork.children.len(), 2);
     let family_identity = fork.family_serve.clone().expect("family serve identity");
     assert_eq!(family_identity.manifest, root_manifest);
+    assert_eq!(
+        process_record_identity(&state_dir, "sb-c0", "nydusd"),
+        prepared_nydusd,
+        "fork must reuse the restore-ready execution nydusd"
+    );
+    let unhealthy = handle("sb-unhealthy", 1);
+    let mut unhealthy_cfg = child_config(&parent_config, dir.path(), 7, 0);
+    unhealthy_cfg.execution_seed = Some(root_target.clone());
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "execution-unhealthy-create",
+        &unhealthy,
+        OperationBody::Create {
+            config: Box::new(unhealthy_cfg),
+        },
+    ))));
+    let unhealthy_fc = state_process_value_identity(&state_dir, "sb-unhealthy", "firecracker")
+        .expect("execution firecracker identity");
+    kill_pid(unhealthy_fc.pid, libc::SIGKILL);
+    let unhealthy_error = expect_error(service.handle_request(fork_request(
+        "execution-unhealthy-fork",
+        &parent,
+        &root_target,
+        &[unhealthy.clone()],
+    )));
+    assert!(matches!(unhealthy_error, RuntimeError::InvalidRequest { .. }));
+    let unhealthy_status = expect_status(expect_ok(service.handle_request(request(
+        "execution-unhealthy-status",
+        &unhealthy,
+        OperationBody::Status,
+    ))));
+    assert_eq!(unhealthy_status.state, SandboxState::Failed);
+    stop_sandbox(&service, "execution-unhealthy-stop", &unhealthy);
     for (index, result) in fork.children.iter().enumerate() {
         assert_eq!(
             result.handle,
@@ -1143,9 +1288,17 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
         OperationBody::Status,
     ))));
     assert_eq!(parent_status.state, SandboxState::Running);
+    assert!(
+        !crate::common::state_processes(&state_dir)
+            .iter()
+            .any(|record| record.key == "seed_serve"),
+        "claimed family must have child ownership without a parent seed alias"
+    );
 
     // Child local vmstate/quiesce materialization and pins.
     for cfg in [&child0_cfg, &child1_cfg] {
+        assert!(cfg.socket_dir.join("srv.sock").exists());
+        assert!(cfg.socket_dir.join("srvb.sock").exists());
         let local_vmstate = canonical_vmstate_path(cfg, &root_manifest);
         assert!(local_vmstate.is_file(), "child local vmstate missing");
         let sidecar = cfg.sandbox_dir.join(format!(
@@ -1166,6 +1319,12 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
         pin_live_locked(&parent_pin),
         "child nydusd pin must be live-locked"
     );
+    for pin in &execution_pins {
+        assert!(
+            pin_live_locked(pin),
+            "execution intent pin must remain live after ownership transfer"
+        );
+    }
 
     // Caller owns GO: release both children, verify parent RAM/FS content.
     let (c0_fifo, c0_log, _) = fc_guest_paths(&state_dir, "sb-c0");
@@ -1428,7 +1587,8 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
     let diff_target = child_checkpoint_ref(diff_commit, diff_manifest, 1);
     let diff_quiesce = read_quiesce_sidecar(&parent_config, &diff_manifest);
     let child2 = handle("sb-c2", 1);
-    let child2_cfg = child_config(&parent_config, dir.path(), 2, 0);
+    let mut child2_cfg = child_config(&parent_config, dir.path(), 2, 0);
+    child2_cfg.execution_seed = Some(diff_target.clone());
     expect_lifecycle(expect_ok(service.handle_request(request(
         "c2-create",
         &child2,
@@ -2312,7 +2472,8 @@ fn real_kvm_live_fork_child_nested_layers() {
     let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
 
     let mid = handle("sb-mid", 1);
-    let mid_cfg = child_config(&parent_config, dir.path(), 0, 0);
+    let mut mid_cfg = child_config(&parent_config, dir.path(), 0, 0);
+    mid_cfg.execution_seed = Some(root_target.clone());
     expect_lifecycle(expect_ok(service.handle_request(request(
         "mid-create",
         &mid,
@@ -2362,6 +2523,7 @@ fn real_kvm_live_fork_child_nested_layers() {
     // [mid store, parent store] for validation, serve and nydusd config.
     let mut leaf_cfg = child_config(&parent_config, dir.path(), 1, 0);
     leaf_cfg.parent_store = Some(mid_cfg.store.clone());
+    leaf_cfg.execution_seed = Some(mid_target.clone());
     leaf_cfg.validate().expect("grandchild config validates");
     let leaf = handle("sb-leaf", 1);
     expect_lifecycle(expect_ok(service.handle_request(request(
@@ -3402,7 +3564,7 @@ fn write_slow_memsnap_wrapper(dir: &Path, real_memsnap: &Path) -> PathBuf {
         serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote path")
     };
     let script = format!(
-        "#!/usr/bin/env python3\nimport os, sys, time\nREAL={}\nSENTINEL={}\nSTARTED={}\nargs=sys.argv[1:]\nif os.path.exists(SENTINEL):\n    with open(STARTED, 'w') as handle:\n        handle.write(str(os.getpid()))\n    time.sleep(30)\nos.execv(REAL, [REAL] + args)\n",
+        "#!/usr/bin/env python3\nimport os, sys, time\nREAL={}\nSENTINEL={}\nSTARTED={}\nargs=sys.argv[1:]\nif os.path.exists(SENTINEL) and any(arg.endswith('/c0s/srv.sock') for arg in args):\n    with open(STARTED, 'w') as handle:\n        handle.write(str(os.getpid()))\n    time.sleep(30)\nos.execv(REAL, [REAL] + args)\n",
         quote(real_memsnap),
         quote(&sentinel),
         quote(&started)
@@ -3874,7 +4036,7 @@ fn fork_pre_ready_family_helper() {
     };
     let initrd = base.join("initramfs.cpio.gz");
     let bootstrap = base.join("boot.rafs");
-    let parent_config = build_parent_config_at(
+    let mut parent_config = build_parent_config_at(
         &env,
         &base,
         &initrd,
@@ -3883,6 +4045,7 @@ fn fork_pre_ready_family_helper() {
         ForkServeMode::Family,
         3_000,
     );
+    parent_config.timeouts.ready_ms = 60_000;
     let state_dir = base.join("state");
     let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
         load_test_parent(&env, &ForkDir { path: PathBuf::from("/nonexistent-fork-helper-dir"), transcript: Vec::new() }, &parent_config, &state_dir);
@@ -3913,6 +4076,29 @@ fn fork_pre_ready_family_helper() {
     let tmp = base.join("pre-ready-family-ready.tmp");
     fs::write(&tmp, serde_json::to_vec(&ready).unwrap()).expect("write ready tmp");
     fs::rename(&tmp, base.join("pre-ready-family-ready.json")).expect("publish ready");
+    expect_restore(expect_ok(service.handle_request(request(
+        "pre-ready-family-restore",
+        &parent,
+        OperationBody::Restore {
+            target: root_target.clone(),
+        },
+    ))));
+    let warmup = handle("sb-warmup", 1);
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "pre-ready-family-warmup-create",
+        &warmup,
+        OperationBody::Create {
+            config: Box::new(child_config(&parent_config, &base, 1, 0)),
+        },
+    ))));
+    fork_children(
+        &service,
+        "pre-ready-family-warmup-fork",
+        &parent,
+        &root_target,
+        &[warmup.clone()],
+    );
+    stop_sandbox(&service, "pre-ready-family-warmup-stop", &warmup);
     fs::write(base.join(SLOW_MEM_HELPER_SENTINEL), b"1").expect("enable slow memsnap");
     let result = service.handle_request(fork_request(
         "pre-ready-family-fork",

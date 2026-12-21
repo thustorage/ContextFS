@@ -38,7 +38,7 @@ use crate::commit::{RuntimeCompat, COMMIT_TAG};
 use crate::hash::{hash_to_hex, Hash};
 use crate::memserve;
 use crate::memsnap::{
-    verify_memory_closure, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
+    verify_memory_closure, ManifestHead, MANIFEST_MAX_DEPTH, MANIFEST_VERSION_FC,
     MANIFEST_VERSION_FC_SPARSE, PAGE_SIZE,
 };
 use crate::object_store::ObjectStore;
@@ -142,6 +142,13 @@ pub enum ForkCheckpointShape {
 /// checkpoint (root or Diff). Constructed only by
 /// [`validate_landed_fork_checkpoint`]; fields are read through accessors so
 /// callers cannot fabricate a plan around an unverified manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkCheckpointProof {
+    CompleteClosure,
+    Publication,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LandedForkCheckpoint {
     checkpoint: CheckpointRef,
@@ -155,6 +162,7 @@ pub struct LandedForkCheckpoint {
     mem_size: u64,
     closure_records: usize,
     runtime_compat: RuntimeCompat,
+    proof: ForkCheckpointProof,
 }
 
 impl LandedForkCheckpoint {
@@ -208,8 +216,70 @@ impl LandedForkCheckpoint {
         self.closure_records
     }
 
+    pub fn proof(&self) -> ForkCheckpointProof {
+        self.proof
+    }
+
     pub fn runtime_compat(&self) -> &RuntimeCompat {
         &self.runtime_compat
+    }
+
+    /// Construct proof from a publication that has already verified the
+    /// complete memory closure, rather than reopening and revalidating it.
+    pub fn from_published(
+        checkpoint: CheckpointRef,
+        tree: Hash,
+        head: ManifestHead,
+        runtime_compat: RuntimeCompat,
+    ) -> Result<Self, RuntimeError> {
+        if !head.is_fc() || head.block_count != 1 || head.page_count == 0 {
+            return Err(invalid(
+                "published fork manifest is not a single-block FC manifest",
+            ));
+        }
+        if head.depth > MAX_PARENT_CHAIN_DEPTH {
+            return Err(invalid(
+                "published fork manifest exceeds the parent-chain bound",
+            ));
+        }
+        let shape = match head.version {
+            MANIFEST_VERSION_FC if head.depth == 0 && head.parent.is_none() => {
+                ForkCheckpointShape::Dense
+            }
+            MANIFEST_VERSION_FC_SPARSE if head.depth > 0 => {
+                let parent = head
+                    .parent
+                    .ok_or_else(|| invalid("published sparse fork manifest has no parent"))?;
+                if parent.is_zero() {
+                    return Err(invalid("published sparse fork manifest has a zero parent"));
+                }
+                ForkCheckpointShape::Sparse { parent }
+            }
+            _ => return Err(invalid("published fork manifest has inconsistent shape")),
+        };
+        if tree != head.fs_root {
+            return Err(invalid("published fork checkpoint tree/manifest mismatch"));
+        }
+        let mem_size = head
+            .page_count
+            .checked_mul(PAGE_SIZE)
+            .ok_or_else(|| invalid("published fork manifest page space overflows"))?;
+        let validated = Self {
+            checkpoint,
+            tree: head.fs_root,
+            manifest_version: head.version,
+            manifest_depth: head.depth,
+            shape,
+            fs_root: head.fs_root,
+            tail_hash: head.tail_hash,
+            page_count: head.page_count,
+            mem_size,
+            closure_records: 0,
+            runtime_compat,
+            proof: ForkCheckpointProof::Publication,
+        };
+        validated.validate()?;
+        Ok(validated)
     }
 
     /// Self-consistency check for a validated checkpoint token.
@@ -279,7 +349,7 @@ impl LandedForkCheckpoint {
                 }
             }
         }
-        if self.closure_records == 0 {
+        if self.closure_records == 0 && self.proof == ForkCheckpointProof::CompleteClosure {
             return Err(invalid("fork manifest closure record count is zero"));
         }
         Ok(())
@@ -298,7 +368,12 @@ impl LandedForkCheckpoint {
         store: &Path,
         parent_stores: &[PathBuf],
     ) -> Result<(), RuntimeError> {
-        let current = validate_landed_fork_checkpoint_layered(store, parent_stores, &self.checkpoint)?;
+        let mut current =
+            validate_landed_fork_checkpoint_layered(store, parent_stores, &self.checkpoint)?;
+        if self.proof == ForkCheckpointProof::Publication {
+            current.proof = ForkCheckpointProof::Publication;
+            current.closure_records = 0;
+        }
         if current != *self {
             return Err(invalid(format!(
                 "fork manifest identity mismatch in store {}: planned manifest {} (depth {}, fs_root {}) vs store manifest {} (depth {}, fs_root {})",
@@ -326,14 +401,10 @@ fn open_memory_layers_for_validation(
     let canonical = |path: &Path| -> Result<PathBuf, RuntimeError> {
         match fs::canonicalize(path) {
             Ok(resolved) => Ok(resolved),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::path::absolute(path).map_err(|error| {
-                    invalid(format!(
-                        "resolve memory layer {}: {error}",
-                        path.display()
-                    ))
-                })
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::path::absolute(path)
+                .map_err(|error| {
+                    invalid(format!("resolve memory layer {}: {error}", path.display()))
+                }),
             Err(error) => Err(invalid(format!(
                 "resolve memory layer {}: {error}",
                 path.display()
@@ -404,9 +475,7 @@ fn open_object_store_read_only_layered(
             ))
         });
     }
-    let deepest = parent_stores
-        .last()
-        .expect("non-empty parent layers");
+    let deepest = parent_stores.last().expect("non-empty parent layers");
     let mut parent = ObjectStore::new_pack_read_only(deepest).map_err(|error| {
         invalid(format!(
             "open fork parent layer read-only {}: {error}",
@@ -444,6 +513,216 @@ pub fn validate_landed_fork_checkpoint(
     validate_landed_fork_checkpoint_layered(store, &[], checkpoint)
 }
 
+/// Validated checkpoint and the read-only storage opened to validate it.
+/// Keeping these handles alive makes the template suitable for later seeded
+/// fork paths without reopening the same lower layers.
+pub struct ForkTemplate {
+    checkpoint: LandedForkCheckpoint,
+    _objects: Option<ObjectStore>,
+    _memory_layers: Option<Vec<MemStore>>,
+}
+
+impl ForkTemplate {
+    pub fn from_published(
+        checkpoint: CheckpointRef,
+        tree: Hash,
+        head: ManifestHead,
+        runtime_compat: RuntimeCompat,
+    ) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            checkpoint: LandedForkCheckpoint::from_published(
+                checkpoint,
+                tree,
+                head,
+                runtime_compat,
+            )?,
+            _objects: None,
+            _memory_layers: None,
+        })
+    }
+
+    pub fn checkpoint(&self) -> &LandedForkCheckpoint {
+        &self.checkpoint
+    }
+
+    /// Open the primary store and nearest-first read-only parent layers,
+    /// then validate the commit chain, manifest head and complete memory closure.
+    pub fn open(
+        store: &Path,
+        parent_stores: &[PathBuf],
+        checkpoint: &CheckpointRef,
+    ) -> Result<Self, RuntimeError> {
+        checkpoint.validate()?;
+        check_store_path(store, "fork parent store")?;
+        let Some(manifest) = checkpoint.manifest else {
+            return Err(invalid(
+                "fork parent checkpoint requires a landed memory manifest",
+            ));
+        };
+        if manifest.is_zero() {
+            return Err(invalid("fork parent manifest must be non-zero"));
+        }
+        if !store.join("version").is_file() {
+            return Err(invalid(format!(
+                "fork parent store {} has no version file",
+                store.display()
+            )));
+        }
+
+        let objects = open_object_store_read_only_layered(store, parent_stores)?;
+        let tag = objects.object_tag(&checkpoint.commit).map_err(|error| {
+            invalid(format!(
+                "fork parent commit {}: {error}",
+                hash_to_hex(&checkpoint.commit)
+            ))
+        })?;
+        if tag.as_slice() != COMMIT_TAG {
+            return Err(invalid(format!(
+                "fork parent {} is not a commit object",
+                hash_to_hex(&checkpoint.commit)
+            )));
+        }
+        let commit = objects.read_commit(&checkpoint.commit).map_err(|error| {
+            invalid(format!(
+                "read fork parent commit {}: {error}",
+                hash_to_hex(&checkpoint.commit)
+            ))
+        })?;
+        if commit.runtime_snapshot_ref != Some(manifest) {
+            return Err(invalid(format!(
+                "fork parent commit {} runtime_snapshot_ref {:?} does not equal manifest {}",
+                hash_to_hex(&checkpoint.commit),
+                commit.runtime_snapshot_ref.map(|h| hash_to_hex(&h)),
+                hash_to_hex(&manifest)
+            )));
+        }
+        let runtime_compat = commit.runtime_compat.clone().ok_or_else(|| {
+            invalid(format!(
+                "fork parent commit {} has no runtime compat",
+                hash_to_hex(&checkpoint.commit)
+            ))
+        })?;
+        if runtime_compat.vmm != "firecracker" {
+            return Err(invalid(format!(
+                "fork parent commit {} runtime compat vmm {:?} is not firecracker",
+                hash_to_hex(&checkpoint.commit),
+                runtime_compat.vmm
+            )));
+        }
+
+        let layers = open_memory_layers_for_validation(store, parent_stores)?;
+        let head = memserve::manifest_head_layered(&layers[0], &layers[1..], &manifest).map_err(
+            |error| {
+                invalid(format!(
+                    "fork parent manifest head {}: {error}",
+                    hash_to_hex(&manifest)
+                ))
+            },
+        )?;
+        if !head.is_fc() || head.block_count != 1 || head.page_count == 0 {
+            return Err(invalid(format!(
+            "fork parent manifest {} is not a non-empty single-block Firecracker manifest (version {}, blocks {}, pages {})",
+            hash_to_hex(&manifest),
+            head.version,
+            head.block_count,
+            head.page_count
+        )));
+        }
+        if head.depth > MAX_PARENT_CHAIN_DEPTH {
+            return Err(invalid(format!(
+                "fork parent manifest depth {} exceeds {MAX_PARENT_CHAIN_DEPTH}",
+                head.depth
+            )));
+        }
+        let shape = match head.version {
+            MANIFEST_VERSION_FC => {
+                if head.depth != 0 || head.parent.is_some() {
+                    return Err(invalid(format!(
+                        "dense FC fork manifest {} carries depth {} / parent {:?}",
+                        hash_to_hex(&manifest),
+                        head.depth,
+                        head.parent.map(|h| hash_to_hex(&h))
+                    )));
+                }
+                ForkCheckpointShape::Dense
+            }
+            MANIFEST_VERSION_FC_SPARSE => {
+                let Some(parent) = head.parent else {
+                    return Err(invalid(format!(
+                        "sparse fork manifest {} has no parent",
+                        hash_to_hex(&manifest)
+                    )));
+                };
+                if head.depth == 0 || parent.is_zero() {
+                    return Err(invalid(format!(
+                        "sparse fork manifest {} has invalid depth {} / parent {}",
+                        hash_to_hex(&manifest),
+                        head.depth,
+                        hash_to_hex(&parent)
+                    )));
+                }
+                ForkCheckpointShape::Sparse { parent }
+            }
+            other => {
+                return Err(invalid(format!(
+                    "fork parent manifest {} is not a Firecracker manifest (version {other})",
+                    hash_to_hex(&manifest)
+                )))
+            }
+        };
+        if head.fs_root != commit.tree {
+            return Err(invalid(format!(
+                "fork manifest fs_root {} != commit tree {}",
+                hash_to_hex(&head.fs_root),
+                hash_to_hex(&commit.tree)
+            )));
+        }
+        let mem_size = head
+            .page_count
+            .checked_mul(PAGE_SIZE)
+            .ok_or_else(|| invalid("fork manifest page space overflows"))?;
+        if runtime_compat.mem_bytes != mem_size {
+            return Err(invalid(format!(
+                "fork runtime compat mem_bytes {} != manifest page space {}",
+                runtime_compat.mem_bytes, mem_size
+            )));
+        }
+        let reader =
+            memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
+                invalid(format!(
+                    "fork parent manifest closure layers {}: {error}",
+                    hash_to_hex(&manifest)
+                ))
+            })?;
+        let closure_records = verify_memory_closure(&reader, &[manifest]).map_err(|error| {
+            invalid(format!(
+                "fork parent manifest closure {}: {error}",
+                hash_to_hex(&manifest)
+            ))
+        })?;
+        let validated = LandedForkCheckpoint {
+            checkpoint: checkpoint.clone(),
+            tree: commit.tree,
+            manifest_version: head.version,
+            manifest_depth: head.depth,
+            shape,
+            fs_root: head.fs_root,
+            tail_hash: head.tail_hash,
+            page_count: head.page_count,
+            mem_size,
+            closure_records,
+            runtime_compat,
+            proof: ForkCheckpointProof::CompleteClosure,
+        };
+        validated.validate()?;
+        Ok(Self {
+            checkpoint: validated,
+            _objects: Some(objects),
+            _memory_layers: Some(layers),
+        })
+    }
+}
+
 /// Layered form of [`validate_landed_fork_checkpoint`]: the primary store
 /// plus nearest-first read-only parent layers resolve the commit chain,
 /// manifest head and complete memory closure (nested fork chains allowed).
@@ -452,168 +731,7 @@ pub fn validate_landed_fork_checkpoint_layered(
     parent_stores: &[PathBuf],
     checkpoint: &CheckpointRef,
 ) -> Result<LandedForkCheckpoint, RuntimeError> {
-    checkpoint.validate()?;
-    check_store_path(store, "fork parent store")?;
-    let Some(manifest) = checkpoint.manifest else {
-        return Err(invalid(
-            "fork parent checkpoint requires a landed memory manifest",
-        ));
-    };
-    if manifest.is_zero() {
-        return Err(invalid("fork parent manifest must be non-zero"));
-    }
-    if !store.join("version").is_file() {
-        return Err(invalid(format!(
-            "fork parent store {} has no version file",
-            store.display()
-        )));
-    }
-
-    let objects = open_object_store_read_only_layered(store, parent_stores)?;
-    let tag = objects.object_tag(&checkpoint.commit).map_err(|error| {
-        invalid(format!(
-            "fork parent commit {}: {error}",
-            hash_to_hex(&checkpoint.commit)
-        ))
-    })?;
-    if tag.as_slice() != COMMIT_TAG {
-        return Err(invalid(format!(
-            "fork parent {} is not a commit object",
-            hash_to_hex(&checkpoint.commit)
-        )));
-    }
-    let commit = objects.read_commit(&checkpoint.commit).map_err(|error| {
-        invalid(format!(
-            "read fork parent commit {}: {error}",
-            hash_to_hex(&checkpoint.commit)
-        ))
-    })?;
-    if commit.runtime_snapshot_ref != Some(manifest) {
-        return Err(invalid(format!(
-            "fork parent commit {} runtime_snapshot_ref {:?} does not equal manifest {}",
-            hash_to_hex(&checkpoint.commit),
-            commit.runtime_snapshot_ref.map(|h| hash_to_hex(&h)),
-            hash_to_hex(&manifest)
-        )));
-    }
-    let runtime_compat = commit.runtime_compat.clone().ok_or_else(|| {
-        invalid(format!(
-            "fork parent commit {} has no runtime compat",
-            hash_to_hex(&checkpoint.commit)
-        ))
-    })?;
-    if runtime_compat.vmm != "firecracker" {
-        return Err(invalid(format!(
-            "fork parent commit {} runtime compat vmm {:?} is not firecracker",
-            hash_to_hex(&checkpoint.commit),
-            runtime_compat.vmm
-        )));
-    }
-
-    let layers = open_memory_layers_for_validation(store, parent_stores)?;
-    let head = memserve::manifest_head_layered(&layers[0], &layers[1..], &manifest).map_err(
-        |error| {
-            invalid(format!(
-                "fork parent manifest head {}: {error}",
-                hash_to_hex(&manifest)
-            ))
-        },
-    )?;
-    if !head.is_fc() || head.block_count != 1 || head.page_count == 0 {
-        return Err(invalid(format!(
-            "fork parent manifest {} is not a non-empty single-block Firecracker manifest (version {}, blocks {}, pages {})",
-            hash_to_hex(&manifest),
-            head.version,
-            head.block_count,
-            head.page_count
-        )));
-    }
-    if head.depth > MAX_PARENT_CHAIN_DEPTH {
-        return Err(invalid(format!(
-            "fork parent manifest depth {} exceeds {MAX_PARENT_CHAIN_DEPTH}",
-            head.depth
-        )));
-    }
-    let shape = match head.version {
-        MANIFEST_VERSION_FC => {
-            if head.depth != 0 || head.parent.is_some() {
-                return Err(invalid(format!(
-                    "dense FC fork manifest {} carries depth {} / parent {:?}",
-                    hash_to_hex(&manifest),
-                    head.depth,
-                    head.parent.map(|h| hash_to_hex(&h))
-                )));
-            }
-            ForkCheckpointShape::Dense
-        }
-        MANIFEST_VERSION_FC_SPARSE => {
-            let Some(parent) = head.parent else {
-                return Err(invalid(format!(
-                    "sparse fork manifest {} has no parent",
-                    hash_to_hex(&manifest)
-                )));
-            };
-            if head.depth == 0 || parent.is_zero() {
-                return Err(invalid(format!(
-                    "sparse fork manifest {} has invalid depth {} / parent {}",
-                    hash_to_hex(&manifest),
-                    head.depth,
-                    hash_to_hex(&parent)
-                )));
-            }
-            ForkCheckpointShape::Sparse { parent }
-        }
-        other => {
-            return Err(invalid(format!(
-                "fork parent manifest {} is not a Firecracker manifest (version {other})",
-                hash_to_hex(&manifest)
-            )))
-        }
-    };
-    if head.fs_root != commit.tree {
-        return Err(invalid(format!(
-            "fork manifest fs_root {} != commit tree {}",
-            hash_to_hex(&head.fs_root),
-            hash_to_hex(&commit.tree)
-        )));
-    }
-    let mem_size = head
-        .page_count
-        .checked_mul(PAGE_SIZE)
-        .ok_or_else(|| invalid("fork manifest page space overflows"))?;
-    if runtime_compat.mem_bytes != mem_size {
-        return Err(invalid(format!(
-            "fork runtime compat mem_bytes {} != manifest page space {}",
-            runtime_compat.mem_bytes, mem_size
-        )));
-    }
-    let reader = memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
-        invalid(format!(
-            "fork parent manifest closure layers {}: {error}",
-            hash_to_hex(&manifest)
-        ))
-    })?;
-    let closure_records = verify_memory_closure(&reader, &[manifest]).map_err(|error| {
-        invalid(format!(
-            "fork parent manifest closure {}: {error}",
-            hash_to_hex(&manifest)
-        ))
-    })?;
-    let validated = LandedForkCheckpoint {
-        checkpoint: checkpoint.clone(),
-        tree: commit.tree,
-        manifest_version: head.version,
-        manifest_depth: head.depth,
-        shape,
-        fs_root: head.fs_root,
-        tail_hash: head.tail_hash,
-        page_count: head.page_count,
-        mem_size,
-        closure_records,
-        runtime_compat,
-    };
-    validated.validate()?;
-    Ok(validated)
+    Ok(ForkTemplate::open(store, parent_stores, checkpoint)?.checkpoint)
 }
 
 // ---------------------------------------------------------------------------
@@ -912,6 +1030,7 @@ impl ForkFamilyPlan {
                 handle: child.handle.clone(),
                 outcome: outcomes[index].to_receipt_outcome()?,
                 load_us: load_us[index],
+                timings: crate::sandbox_runtime::ForkChildTimings::default(),
             });
         }
         let receipt = ForkReceipt {
@@ -922,6 +1041,7 @@ impl ForkFamilyPlan {
             children,
             family_serve: Some(self.identity.clone()),
             timings_us,
+            timings: crate::sandbox_runtime::ForkTimings::default(),
         };
         receipt.validate()?;
         Ok(receipt)
@@ -1702,10 +1822,38 @@ impl MemsnapFamilyServe {
     where
         F: FnOnce(ProcessHandle) -> Result<(), RuntimeError>,
     {
+        Self::spawn_with_post_spawn_inner(plan, config, post_spawn, true)
+    }
+
+    /// Spawn after the caller has validated the exact checkpoint against the
+    /// same store chain in the current operation. Standalone callers must use
+    /// `spawn` or `spawn_with_post_spawn`, which revalidate before spawning.
+    pub fn spawn_with_post_spawn_prevalidated<F>(
+        plan: &ForkFamilyPlan,
+        config: FamilyServeConfig,
+        post_spawn: F,
+    ) -> Result<Self, Box<FamilyServeSpawnFailure>>
+    where
+        F: FnOnce(ProcessHandle) -> Result<(), RuntimeError>,
+    {
+        Self::spawn_with_post_spawn_inner(plan, config, post_spawn, false)
+    }
+
+    fn spawn_with_post_spawn_inner<F>(
+        plan: &ForkFamilyPlan,
+        config: FamilyServeConfig,
+        post_spawn: F,
+        revalidate: bool,
+    ) -> Result<Self, Box<FamilyServeSpawnFailure>>
+    where
+        F: FnOnce(ProcessHandle) -> Result<(), RuntimeError>,
+    {
         plan.validate()?;
         config.validate()?;
-        plan.checkpoint
-            .validate_against_store_layered(&plan.store, &plan.parent_stores)?;
+        if revalidate {
+            plan.checkpoint
+                .validate_against_store_layered(&plan.store, &plan.parent_stores)?;
+        }
 
         let socket_paths = plan.socket_paths();
         let mut created_dirs: Vec<PathBuf> = Vec::new();

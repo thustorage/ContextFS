@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{RuntimeService, RuntimeServiceConfig};
 use agentvfs::sandbox_runtime::{
-    CheckpointRef, ChildForkOutcome, FirecrackerSettings, ForkReceipt, ForkServeMode,
-    OperationBody, PendingState, Receipt, ResumeToken, RuntimeConfigV1, RuntimeError, SandboxState,
+    CheckpointRef, ChildForkOutcome, FirecrackerSettings, ForkChildTimings, ForkReceipt,
+    ForkServeMode, ForkTimings, OperationBody, PendingState, Receipt, ResumeToken, RuntimeConfigV1,
+    RuntimeError, SandboxState,
 };
 use serde_json::{json, Value};
 
@@ -378,6 +379,32 @@ fn fork_updates_child_slots_receipt_idempotency_and_busy() {
         }
     );
     assert_eq!(fork_receipt.children[0].load_us, 10);
+    assert_eq!(
+        fork_receipt.children[0].timings,
+        ForkChildTimings {
+            vmstate_us: 1,
+            fc_prepare_us: 2,
+            nydusd_us: 3,
+            snapshot_load_us: 2,
+            repin_us: 1,
+            resume_us: 1,
+            total_us: 10,
+            ..ForkChildTimings::default()
+        }
+    );
+    assert_eq!(
+        fork_receipt.timings,
+        ForkTimings {
+            validate_us: 1,
+            pins_us: 2,
+            family_us: 3,
+            stop_precreated_us: 4,
+            load_us: 5,
+            seed_wait_us: 7,
+            seed_build_us: 8,
+            total_us: 42,
+        }
+    );
     assert_eq!(fork_receipt.children[1].handle, child_b);
     assert!(matches!(
         fork_receipt.children[1].outcome,

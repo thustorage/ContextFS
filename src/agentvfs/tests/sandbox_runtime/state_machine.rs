@@ -851,6 +851,7 @@ fn checkpoint_land_rollback_restore_and_fork_receipts_validate() {
                     resume_token: ResumeToken::new("child-1").unwrap(),
                 },
                 load_us: 100,
+                timings: agentvfs::sandbox_runtime::ForkChildTimings::default(),
             },
             ChildForkResult {
                 handle: handle(2),
@@ -861,6 +862,7 @@ fn checkpoint_land_rollback_restore_and_fork_receipts_validate() {
                     }),
                 },
                 load_us: 0,
+                timings: agentvfs::sandbox_runtime::ForkChildTimings::default(),
             },
         ],
         family_serve: Some(FamilyServeIdentity {
@@ -868,6 +870,7 @@ fn checkpoint_land_rollback_restore_and_fork_receipts_validate() {
             manifest: hash(2),
         }),
         timings_us: 500,
+        timings: agentvfs::sandbox_runtime::ForkTimings::default(),
     };
     fork.validate().unwrap();
     let mut bad = fork;
@@ -1378,6 +1381,7 @@ fn recorded_pending_checkpoint_allows_same_id_land_and_publish() {
                 sandbox: handle(1),
                 operation: OperationKind::Stop,
                 state: SandboxState::Stopped,
+                timings: agentvfs::sandbox_runtime::LifecycleTimings::default(),
             }),
         },
     ];
@@ -1400,6 +1404,7 @@ fn runtime_response_contains_receipt_or_structured_error() {
         sandbox: handle(1),
         operation: OperationKind::Start,
         state: SandboxState::Running,
+        timings: agentvfs::sandbox_runtime::LifecycleTimings::default(),
     });
     let ok = agentvfs::sandbox_runtime::RuntimeResponse::Ok {
         op_id: operation_id(),
@@ -1417,7 +1422,6 @@ fn runtime_response_contains_receipt_or_structured_error() {
     assert_eq!(error_value["status"], json!("error"));
     assert_eq!(error_value["error"]["kind"], json!("busy"));
 }
-
 
 #[test]
 fn force_land_planning_and_pending_record_validation() {
@@ -1499,7 +1503,10 @@ fn force_land_planning_and_pending_record_validation() {
     let value = serde_json::to_value(&record).unwrap();
     let decoded: PendingCheckpointRecord = serde_json::from_value(value).unwrap();
     assert_eq!(decoded, record);
-    assert_eq!(decoded.to_pending_capture().captured.unwrap().manifest, hash(3));
+    assert_eq!(
+        decoded.to_pending_capture().captured.unwrap().manifest,
+        hash(3)
+    );
     let mut bad = record.clone();
     bad.manifest_depth = 1;
     assert!(bad.validate().is_err());

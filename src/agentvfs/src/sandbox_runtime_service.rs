@@ -51,16 +51,16 @@ use crate::sandbox_runtime::{
     complete_publish, plan_operation, reconcile_recovery, CaptureMode, CasTruth, CheckpointReceipt,
     CheckpointRef, CheckpointTimings, CheckpointWatermark, ChildForkOutcome, ChildForkResult,
     CleanupContext, CleanupPolicy, DerivedSockets, DirtyMode, FamilyServeIdentity, FetchState,
-    ForkReceipt, LifecycleReceipt, OperationBody, OperationContext, OperationId, OperationKind,
-    OperationPlan, PendingArtifactState, PendingCapture, PendingCheckpointRecord,
-    PendingManifestShape, PendingRecoveryOutcome, PendingState, PublishedCheckpoint, Receipt,
-    RecordedOperation, RecoveryTimings, RestoreReceipt, ResumeMode, ResumeToken, RollbackReceipt,
-    RuntimeCacheState, RuntimeConfigV1, RuntimeError, RuntimeRequest, RuntimeResponse,
-    SandboxHandle, SandboxState, StatusReceipt,
+    ForkChildTimings, ForkReceipt, ForkTimings, LifecycleReceipt, LifecycleTimings, OperationBody,
+    OperationContext, OperationId, OperationKind, OperationPlan, PendingArtifactState,
+    PendingCapture, PendingCheckpointRecord, PendingManifestShape, PendingRecoveryOutcome,
+    PendingState, PublishedCheckpoint, Receipt, RecordedOperation, RecoveryTimings, RestoreReceipt,
+    ResumeMode, ResumeToken, RollbackReceipt, RuntimeCacheState, RuntimeConfigV1, RuntimeError,
+    RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxState, StatusReceipt,
 };
 use crate::sandbox_runtime_process::{
     clear_stale_socket, probe_unix_socket, validate_socket_path, ProcessError, ProcessRecord,
-    ProcessStateRecord, ProcessStateStore, RuntimeLease, SocketProbe,
+    ProcessStateRecord, ProcessStateStore, RuntimeLease, SocketProbe, SEED_SERVE_PROCESS_KEY,
 };
 
 /// Largest accepted control request line (bytes, excluding the newline).
@@ -160,6 +160,7 @@ pub struct BackendForkChildOutcome {
     pub handle: SandboxHandle,
     pub outcome: ChildForkOutcome,
     pub load_us: u64,
+    pub timings: ForkChildTimings,
     pub processes: Vec<ProcessRecord>,
 }
 
@@ -172,6 +173,7 @@ pub struct BackendForkOutcome {
     pub manifest_depth: u32,
     pub runtime_compat: RuntimeCompat,
     pub timings_us: u64,
+    pub timings: ForkTimings,
     pub parent_processes: Vec<ProcessRecord>,
 }
 
@@ -232,12 +234,14 @@ pub trait LiveTransactionObserver {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackendCreateOutcome {
     pub processes: Vec<ProcessRecord>,
+    pub timings: LifecycleTimings,
 }
 
 impl BackendCreateOutcome {
     pub fn empty() -> Self {
         Self {
             processes: Vec::new(),
+            timings: LifecycleTimings::default(),
         }
     }
 }
@@ -245,12 +249,14 @@ impl BackendCreateOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackendStartOutcome {
     pub processes: Vec<ProcessRecord>,
+    pub timings: LifecycleTimings,
 }
 
 impl BackendStartOutcome {
     pub fn empty() -> Self {
         Self {
             processes: Vec::new(),
+            timings: LifecycleTimings::default(),
         }
     }
 }
@@ -978,12 +984,27 @@ fn persist_slot(slot: &SandboxSlot, inner: &SandboxInner) -> Result<(), ProcessE
         record = record.with_socket(sockets.firecracker_api);
     }
     for process in &inner.processes {
-        record.push_process(process.clone());
+        if process.key != SEED_SERVE_PROCESS_KEY {
+            record.push_process(process.clone());
+        }
+    }
+    let _guard = slot.store.lock()?;
+    if let Some(persisted) = slot.store.read()? {
+        for process in persisted.processes {
+            if process.key == SEED_SERVE_PROCESS_KEY
+                && !record
+                    .processes
+                    .iter()
+                    .any(|existing| existing.key == process.key)
+            {
+                record.push_process(process);
+            }
+        }
     }
     let record = record.with_cache(cache);
     let state_file = slot.store.path().to_path_buf();
     let backup = capture_file_backup(&state_file)?;
-    match slot.store.write(&record) {
+    match slot.store.write_locked(&record) {
         Ok(()) => Ok(()),
         Err(error) => {
             restore_file_backup(&backup);
@@ -1208,6 +1229,21 @@ fn write_operation_record(
 
 fn mark_failed(slot: &SandboxSlot) {
     let mut inner = lock_unpoisoned(&slot.inner);
+    inner.state = SandboxState::Failed;
+    let _ = persist_slot(slot, &inner);
+}
+
+fn mark_create_failed(slot: &SandboxSlot) {
+    let spawned = slot
+        .store
+        .read()
+        .ok()
+        .flatten()
+        .map(|record| record.processes);
+    let mut inner = lock_unpoisoned(&slot.inner);
+    if let Some(spawned) = spawned {
+        inner.processes = spawned;
+    }
     inner.state = SandboxState::Failed;
     let _ = persist_slot(slot, &inner);
 }
@@ -1935,6 +1971,28 @@ impl RuntimeService {
         }))
     }
 
+    fn execution_parent_layers(&self, config: &RuntimeConfigV1) -> Vec<PathBuf> {
+        let Some(direct) = config.parent_store.clone() else {
+            return Vec::new();
+        };
+        lock_unpoisoned(&self.sandboxes)
+            .values()
+            .find_map(|slot| {
+                let inner = lock_unpoisoned(&slot.inner);
+                let parent = inner.config.as_ref()?;
+                if parent.store != direct {
+                    return None;
+                }
+                let mut layers = vec![direct.clone()];
+                layers.extend(effective_parent_store_layers(
+                    parent,
+                    &inner.parent_store_layers,
+                ));
+                Some(layers)
+            })
+            .unwrap_or_else(|| vec![direct])
+    }
+
     fn apply_create(
         &self,
         slot: &SandboxSlot,
@@ -1949,7 +2007,11 @@ impl RuntimeService {
             })?;
         let paths = SandboxPaths::from_config(&slot.slot_dir, config, sockets);
         let before = lock_unpoisoned(&slot.inner).clone();
-        let parent_store_layers: Vec<PathBuf> = config.parent_store.clone().into_iter().collect();
+        let parent_store_layers = if config.execution_seed.is_some() {
+            self.execution_parent_layers(config)
+        } else {
+            config.parent_store.clone().into_iter().collect()
+        };
         let mut preparing = before.clone();
         preparing.state = SandboxState::Preparing;
         preparing.config = Some(config.clone());
@@ -1972,7 +2034,11 @@ impl RuntimeService {
         let outcome = match self.backend.create(&call) {
             Ok(outcome) => outcome,
             Err(error) => {
-                mark_failed(slot);
+                if config.execution_seed.is_some() {
+                    mark_create_failed(slot);
+                } else {
+                    mark_failed(slot);
+                }
                 return Err(error);
             }
         };
@@ -1981,6 +2047,7 @@ impl RuntimeService {
             sandbox: slot.handle.clone(),
             operation: OperationKind::Create,
             state: SandboxState::Preparing,
+            timings: outcome.timings.clone(),
         });
         let mut next = before.clone();
         next.state = SandboxState::Preparing;
@@ -2011,6 +2078,11 @@ impl RuntimeService {
     ) -> Result<Receipt, RuntimeError> {
         let before = lock_unpoisoned(&slot.inner).clone();
         let (config, paths) = self.config_and_paths(slot, OperationKind::Start)?;
+        if config.execution_seed.is_some() {
+            return Err(RuntimeError::NotImplemented {
+                feature: "Start for an execution-seed intent; resume it with Fork".into(),
+            });
+        }
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,
@@ -2032,6 +2104,7 @@ impl RuntimeService {
             sandbox: slot.handle.clone(),
             operation: OperationKind::Start,
             state: final_state,
+            timings: outcome.timings.clone(),
         });
         let mut next = before.clone();
         next.state = final_state;
@@ -2260,6 +2333,7 @@ impl RuntimeService {
             sandbox: slot.handle.clone(),
             operation,
             state: SandboxState::Stopped,
+            timings: LifecycleTimings::default(),
         });
         let mut next = before.clone();
         next.state = SandboxState::Stopped;
@@ -2425,10 +2499,10 @@ impl RuntimeService {
             parent_checkpoint
                 .manifest
                 .ok_or_else(|| RuntimeError::InvalidState {
-                state: before.state,
-                operation: OperationKind::Fork,
-                reason: "fork parent checkpoint has no landed memory manifest".into(),
-        })?;
+                    state: before.state,
+                    operation: OperationKind::Fork,
+                    reason: "fork parent checkpoint has no landed memory manifest".into(),
+                })?;
         let parent_layers = effective_parent_store_layers(&config, &before.parent_store_layers);
         let mut child_indices: Vec<usize> = Vec::with_capacity(child_handles.len());
         let mut child_befores: Vec<SandboxInner> = Vec::with_capacity(child_handles.len());
@@ -2618,6 +2692,7 @@ impl RuntimeService {
                 handle: child_outcome.handle.clone(),
                 outcome: child_outcome.outcome.clone(),
                 load_us: child_outcome.load_us,
+                timings: child_outcome.timings.clone(),
             });
         }
         let receipt = ForkReceipt {
@@ -2628,6 +2703,7 @@ impl RuntimeService {
             children: receipt_children,
             family_serve: outcome.family_serve.clone(),
             timings_us: outcome.timings_us,
+            timings: outcome.timings.clone(),
         };
         receipt.validate()?;
 

@@ -64,6 +64,10 @@ fn full_fs_only_lifecycle_and_receipts() {
     );
     assert_eq!(created.state, SandboxState::Preparing);
     assert_eq!(created.sandbox, sb);
+    assert_eq!(created.timings.setup_us, 1);
+    assert_eq!(created.timings.nydusd_spawn_us, 2);
+    assert_eq!(created.timings.nydusd_ready_us, 3);
+    assert_eq!(created.timings.total_us, 6);
 
     let preparing = expect_status(expect_ok(service.handle_request(request(
         "st-1",
@@ -88,6 +92,14 @@ fn full_fs_only_lifecycle_and_receipts() {
         agentvfs::sandbox_runtime::OperationKind::Start
     );
     assert_eq!(started.state, SandboxState::Running);
+    assert_eq!(started.timings.fc_spawn_us, 7);
+    assert_eq!(started.timings.fc_api_ready_us, 8);
+    assert_eq!(started.timings.machine_config_us, 9);
+    assert_eq!(started.timings.boot_source_us, 10);
+    assert_eq!(started.timings.fs_attach_us, 11);
+    assert_eq!(started.timings.instance_start_us, 12);
+    assert_eq!(started.timings.guest_ready_us, 13);
+    assert_eq!(started.timings.total_us, 70);
 
     let running = expect_status(expect_ok(service.handle_request(request(
         "st-2",

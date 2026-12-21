@@ -571,6 +571,18 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
         hash_to_hex(&root_manifest),
         root_receipt.timings
     ));
+    assert!(wait_until(Duration::from_secs(3), || {
+        crate::common::state_processes(&live.state_dir)
+            .iter()
+            .any(|record| {
+                record.key == "seed_serve" && record.status == ProcessStateStatus::Running
+            })
+    }));
+    let root_seed_identity = crate::common::state_processes(&live.state_dir)
+        .into_iter()
+        .find(|record| record.key == "seed_serve")
+        .and_then(|record| record.identity)
+        .expect("root seed identity");
     let root_commit_obj = read_commit(&live.config.store, &root_commit);
     assert_eq!(root_commit_obj.tree, root_receipt.tree_root);
     assert_eq!(root_commit_obj.runtime_snapshot_ref, Some(root_manifest));
@@ -653,6 +665,20 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
     assert_eq!(diff_head.parent, Some(root_manifest));
     assert_eq!(diff_head.fs_root, diff_receipt.tree_root);
     assert!(canonical_vmstate_path(&live.config, &diff_manifest).is_file());
+    assert!(wait_until(Duration::from_secs(3), || {
+        let records = crate::common::state_processes(&live.state_dir);
+        let seeds: Vec<_> = records
+            .iter()
+            .filter(|record| record.key == "seed_serve")
+            .collect();
+        seeds.len() == 1
+            && seeds[0].status == ProcessStateStatus::Running
+            && seeds[0].identity != Some(root_seed_identity)
+            && !matches!(
+                observe_process(&root_seed_identity),
+                Ok(ProcessObservation::Running { .. })
+            )
+    }));
     dir.log(&format!(
         "diff checkpoint commit={} tree={} manifest={} depth={} parent={}",
         hash_to_hex(&diff_commit),
@@ -802,6 +828,29 @@ fn real_kvm_live_root_diff_uffd_restore_rollback_content_lease_guard_and_cleanup
             ProcessObservation::Running { .. }
         ));
     }
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            crate::common::state_processes(&live.state_dir)
+                .iter()
+                .any(|record| {
+                    record.key == "seed_serve" && record.status == ProcessStateStatus::Running
+                })
+        }),
+        "prewarmed seed serve identity did not become ready"
+    );
+    expect_status(expect_ok(service.handle_request(request(
+        "live-status-after-seed-prewarm",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert!(
+        crate::common::state_processes(&live.state_dir)
+            .iter()
+            .any(|record| {
+                record.key == "seed_serve" && record.status == ProcessStateStatus::Running
+            }),
+        "service status must preserve the ready seed serve identity"
+    );
     // New FC process stdout truncated guest.log; scan after restore.
     wait_until(Duration::from_secs(2), || {
         is_fifo(&live.media.fifo) && is_socket(&live.sockets.firecracker_api)

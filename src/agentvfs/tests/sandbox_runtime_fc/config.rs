@@ -4,6 +4,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agentvfs::hash::Hash;
 use agentvfs::sandbox_runtime::sandbox_runtime_fc::{
     derive_sandbox_paths, derived_sockets_checked, ensure_fifo, firecracker_process_spec,
     nydusd_process_spec, nydusd_restore_process_spec, open_fifo_nonblocking, render_nydusd_config,
@@ -473,7 +474,7 @@ fn live_config_renders_typed_dax_fc_api_sock_and_per_sandbox_restore_env() {
             std::ffi::OsStr::new("srvb.sock")
         )
     );
-    let restore = nydusd_restore_process_spec(&config, &paths, &backend).unwrap();
+    let restore = nydusd_restore_process_spec(&config, &paths, &backend, Hash([7; 32])).unwrap();
     let env: Vec<(&std::ffi::OsStr, &std::ffi::OsStr)> = restore
         .env
         .iter()
@@ -483,7 +484,42 @@ fn live_config_renders_typed_dax_fc_api_sock_and_per_sandbox_restore_env() {
         std::ffi::OsStr::new(MEMSERVE_SOCK_ENV),
         backend.as_os_str()
     )));
+    assert!(env.contains(&(
+        std::ffi::OsStr::new("AGENTVFS_RUNTIME_COMMIT"),
+        std::ffi::OsStr::new(agentvfs::hash::hash_to_hex(&Hash([7; 32])).as_str())
+    )));
     // The restore env is per-sandbox ProcessSpec only; the typed config
     // itself carries no environment knob.
     assert!(!serde_json::to_string(&config).unwrap().contains(MEMSERVE_SOCK_ENV));
+}
+
+#[test]
+fn execution_seed_config_is_explicit_and_validated() {
+    let dir = TestDir::new("cfgexecution");
+    let mut value = full_config_value(&dir);
+    value["mem"] = json!({
+        "capture": "live_deferred",
+        "land": "deferred",
+        "dirty": "union",
+        "prefault": "required",
+        "root_guard": "swap_clean",
+        "sparse": true,
+        "flatten_every": 16,
+    });
+    value["execution_seed"] = json!({
+        "commit": "01".repeat(32),
+        "manifest": "02".repeat(32),
+        "generation": 1,
+    });
+    let mut config = parse_config(value);
+    assert!(config.execution_seed.is_some());
+    config.execution_seed.as_mut().unwrap().manifest = None;
+    assert!(config.validate().is_err());
+    config.execution_seed.as_mut().unwrap().manifest = Some(Hash([2; 32]));
+    let parent = config.parent_store.clone();
+    config.parent_store = None;
+    assert!(config.validate().is_err());
+    config.parent_store = parent;
+    config.mem.capture = agentvfs::sandbox_runtime::CaptureMode::FsOnly;
+    assert!(config.validate().is_err());
 }

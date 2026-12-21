@@ -373,6 +373,8 @@ pub struct RuntimeConfigV1 {
     pub pool: PoolSettings,
     #[serde(default, skip_serializing_if = "fork_serve_is_default")]
     pub fork_serve: ForkServeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_seed: Option<CheckpointRef>,
     #[serde(default)]
     pub timeouts: TimeoutSettings,
     #[serde(default)]
@@ -578,6 +580,23 @@ impl RuntimeConfigV1 {
             });
         }
         self.validate_mem_policy()?;
+        if let Some(target) = &self.execution_seed {
+            target.validate().map_err(|error| ConfigError::InvalidField {
+                field: "execution_seed".into(),
+                reason: error.to_string(),
+            })?;
+            if self.parent_store.is_none() || !self.mem.is_live_deferred() {
+                return Err(ConfigError::InvalidField {
+                    field: "execution_seed".into(),
+                    reason: "requires a parent store and live_deferred memory".into(),
+                });
+            }
+            if target.manifest.is_none() {
+                return Err(ConfigError::MissingField {
+                    field: "execution_seed.manifest".into(),
+                });
+            }
+        }
         match self.vmm {
             VmmV1::Firecracker => Ok(()),
         }
@@ -2641,6 +2660,7 @@ pub struct CheckpointTimings {
     pub resume_us: u64,
     pub land_us: u64,
     pub publish_us: u64,
+    pub fork_seed_us: u64,
     pub total_us: u64,
 }
 
@@ -2653,6 +2673,24 @@ pub struct RecoveryTimings {
     pub serve_us: u64,
     pub load_us: u64,
     pub resume_us: u64,
+    pub fork_seed_us: u64,
+    pub total_us: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LifecycleTimings {
+    pub setup_us: u64,
+    pub nydusd_spawn_us: u64,
+    pub nydusd_ready_us: u64,
+    pub pool_us: u64,
+    pub fc_spawn_us: u64,
+    pub fc_api_ready_us: u64,
+    pub machine_config_us: u64,
+    pub boot_source_us: u64,
+    pub fs_attach_us: u64,
+    pub instance_start_us: u64,
+    pub guest_ready_us: u64,
     pub total_us: u64,
 }
 
@@ -2663,6 +2701,8 @@ pub struct LifecycleReceipt {
     pub sandbox: SandboxHandle,
     pub operation: OperationKind,
     pub state: SandboxState,
+    #[serde(default)]
+    pub timings: LifecycleTimings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2909,12 +2949,41 @@ pub enum ChildForkOutcome {
     Failed { error: Box<RuntimeError> },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ForkChildTimings {
+    pub vmstate_us: u64,
+    pub fc_prepare_us: u64,
+    pub config_us: u64,
+    pub serve_us: u64,
+    pub nydusd_us: u64,
+    pub snapshot_load_us: u64,
+    pub repin_us: u64,
+    pub resume_us: u64,
+    pub total_us: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ForkTimings {
+    pub validate_us: u64,
+    pub pins_us: u64,
+    pub family_us: u64,
+    pub stop_precreated_us: u64,
+    pub load_us: u64,
+    pub seed_wait_us: u64,
+    pub seed_build_us: u64,
+    pub total_us: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChildForkResult {
     pub handle: SandboxHandle,
     pub outcome: ChildForkOutcome,
     pub load_us: u64,
+    #[serde(default)]
+    pub timings: ForkChildTimings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2945,6 +3014,8 @@ pub struct ForkReceipt {
     pub children: Vec<ChildForkResult>,
     pub family_serve: Option<FamilyServeIdentity>,
     pub timings_us: u64,
+    #[serde(default)]
+    pub timings: ForkTimings,
 }
 
 impl ForkReceipt {
@@ -3530,7 +3601,7 @@ fn pending_recovery_outcome(
                 }
             }
             Some(PendingArtifactState::Lost) => PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {
-                    reason: PendingLossReason::Lost,
+                reason: PendingLossReason::Lost,
             },
             Some(PendingArtifactState::MissingArtifact) | None => {
                 PendingRecoveryOutcome::StopRestoreOrNewSafeRoot {

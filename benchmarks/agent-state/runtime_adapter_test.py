@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import csv
+import json
 import os
 import tempfile
 import unittest
@@ -38,6 +39,39 @@ class RuntimeAdapterContractTest(unittest.TestCase):
         self.assertIn("asfsdrain=1", config["firecracker"]["boot_args"])
         self.assertIn("asprefault=0", config["firecracker"]["boot_args"])
 
+    def test_prepare_records_caller_and_runtime_timings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = object.__new__(RuntimeFcAdapter)
+            adapter.run_dir = Path(tmp)
+            adapter.cell = Path(tmp) / "cell"
+            adapter.sandbox = adapter.cell / "sb"
+            adapter._sdir = adapter.cell / "s"
+            adapter._state_dir = adapter.cell / "state"
+            adapter._cache = adapter.cell / "cache"
+            adapter._store = adapter.cell / "store"
+            adapter.compat = {"capture": "fs_only"}
+            adapter._created = False
+            adapter._op_seq = 0
+            adapter._runtime_requests = []
+            adapter._store_path = mock.Mock(return_value=adapter._store)
+            adapter._config = mock.Mock(return_value={})
+            adapter._start_server = mock.Mock()
+            create = {"status": "ok", "receipt": {
+                "state": "preparing", "timings": {"total_us": 6},
+            }}
+            start = {"status": "ok", "receipt": {
+                "state": "running", "timings": {"total_us": 70},
+            }}
+            adapter._request = mock.Mock(side_effect=[({}, create), ({}, start)])
+            adapter.prepare()
+            evidence = json.loads(
+                (adapter.run_dir / "run" / "runtime-prepare.json").read_text())
+        self.assertEqual(evidence["timings"]["create"]["total_us"], 6)
+        self.assertEqual(evidence["timings"]["start"]["total_us"], 70)
+        self.assertIn("runtime_server_us", evidence["timings"])
+        self.assertIn("create_caller_us", evidence["timings"])
+        self.assertIn("start_caller_us", evidence["timings"])
+
     def test_receipt_metrics_do_not_own_checkpoint_state(self):
         adapter = object.__new__(RuntimeFcAdapter)
         adapter.compat = {"capture": "live_deferred"}
@@ -65,14 +99,20 @@ class RuntimeAdapterContractTest(unittest.TestCase):
 
     def test_fork_completion_uses_runtime_children(self):
         event = {"children": [{
-            "load_us": 10, "done_us": 20, "done": True, "stopped": True,
-            "stop_error": None, "store_bytes": 30,
+            "create_us": 5, "load_us": 10, "done_us": 20,
+            "done": True, "stopped": True, "stop_error": None,
+            "store_bytes": 30, "timings": {"snapshot_load_us": 2},
         }]}
         metric = {"status": "ok"}
-        RuntimeFcAdapter._fork_metric(event, {"family_serve": None}, metric)
+        RuntimeFcAdapter._fork_metric(event, {
+            "family_serve": None, "timings": {"validate_us": 3},
+        }, metric)
         self.assertEqual(metric["status"], "ok")
         self.assertEqual(metric["store_bytes_delta"], 30)
+        self.assertEqual(metric["children"][0]["create_us"], 5)
         self.assertEqual(metric["children"][0]["done_us"], 20)
+        self.assertEqual(metric["children"][0]["timings"]["snapshot_load_us"], 2)
+        self.assertEqual(metric["timings"]["validate_us"], 3)
 
     def test_cumulative_row_uses_event_time_receipt_sample(self):
         class Adapter:

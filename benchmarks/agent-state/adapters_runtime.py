@@ -301,19 +301,35 @@ class RuntimeFcAdapter:
         config = self._config()
         (self.run_dir / "run" / "runtime-config.json").write_text(
             json.dumps(config, indent=1) + "\n")
+        phase_started = time.perf_counter()
         self._start_server()
+        runtime_server_us = max(1, int((time.perf_counter() - phase_started) * 1e6))
+        phase_started = time.perf_counter()
         _, response = self._request(self._next_op("runtime-create"),
                                     {"kind": "create", "config": config})
-        if self._require_ok(response, "runtime create").get("state") != "preparing":
+        create_receipt = self._require_ok(response, "runtime create")
+        create_caller_us = max(1, int((time.perf_counter() - phase_started) * 1e6))
+        if create_receipt.get("state") != "preparing":
             raise RuntimeError("runtime create did not enter preparing")
         self._created = True
+        phase_started = time.perf_counter()
         _, response = self._request(self._next_op("runtime-start"), {"kind": "start"})
-        if self._require_ok(response, "runtime start").get("state") != "running":
+        start_receipt = self._require_ok(response, "runtime start")
+        start_caller_us = max(1, int((time.perf_counter() - phase_started) * 1e6))
+        if start_receipt.get("state") != "running":
             raise RuntimeError("runtime start did not enter running")
         self.prepare_s = time.perf_counter() - started
         (self.run_dir / "run" / "runtime-prepare.json").write_text(json.dumps({
             "prepare_s": self.prepare_s, "capture": self.compat["capture"],
             "owner": "rust_runtime", "python_lifecycle": False,
+            "timings": {
+                "runtime_server_us": runtime_server_us,
+                "create_caller_us": create_caller_us,
+                "start_caller_us": start_caller_us,
+                "create": create_receipt.get("timings", {}),
+                "start": start_receipt.get("timings", {}),
+                "total_us": max(1, int(self.prepare_s * 1e6)),
+            },
         }, indent=1) + "\n")
 
     def start_driver(self):
@@ -378,17 +394,21 @@ class RuntimeFcAdapter:
         children = event.get("children", [])
         metric.update({
             "n": len(children), "children": [{
-                "idx": index, "load_us": child.get("load_us", 0),
+                "idx": index, "create_us": child.get("create_us", 0),
+                "create_wall_us": child.get("create_wall_us", 0),
+                "load_us": child.get("load_us", 0),
                 "done_us": child.get("done_us"), "done": bool(child.get("done")),
                 "stopped": bool(child.get("stopped")),
                 "stop_error": child.get("stop_error"),
                 "store_bytes": child.get("store_bytes", 0),
+                "timings": child.get("timings", {}),
             } for index, child in enumerate(children, 1)],
             "store_bytes_delta": sum(child.get("store_bytes", 0)
                                      for child in children),
             "runtime_live_deferred": True,
             "family_serve": receipt.get("family_serve"),
             "timings_us": receipt.get("timings_us"),
+            "timings": receipt.get("timings", {}),
             "parent_checkpoint": receipt.get("parent_checkpoint"),
         })
         if any(not child.get("done") or not child.get("stopped") or

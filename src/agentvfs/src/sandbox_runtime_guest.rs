@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::sandbox_runtime::{
-    CaptureMode, CheckpointRef, OperationBody, OperationId, Receipt, RuntimeConfigV1, RuntimeError,
-    RuntimeRequest, SandboxHandle, SandboxId, SandboxState, RUNTIME_PROTOCOL_VERSION,
+    CaptureMode, CheckpointRef, ForkChildTimings, OperationBody, OperationId, Receipt,
+    RuntimeConfigV1, RuntimeError, RuntimeRequest, SandboxHandle, SandboxId, SandboxState,
+    RUNTIME_PROTOCOL_VERSION,
 };
 
 const MAX_GUEST_LINE_BYTES: usize = 64 * 1024;
@@ -124,7 +125,13 @@ pub struct GuestChildCompletion {
     pub sandbox_dir: PathBuf,
     pub store: PathBuf,
     pub guest_log: PathBuf,
+    #[serde(default)]
+    pub create_us: u64,
+    #[serde(default)]
+    pub create_wall_us: u64,
     pub load_us: u64,
+    #[serde(default)]
+    pub timings: ForkChildTimings,
     pub store_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_us: Option<u64>,
@@ -146,7 +153,7 @@ pub struct GuestRunReceipt {
     pub elapsed_us: u64,
 }
 
-pub trait GuestControlPlane {
+pub trait GuestControlPlane: Sync {
     fn guest_invoke(&self, request: RuntimeRequest) -> Result<Receipt, RuntimeError>;
 }
 
@@ -730,8 +737,22 @@ impl<'a> GuestRunner<'a> {
         if let Some(cache) = config.nydusd.cache_dir.as_mut() {
             *cache = base.join("cache");
         }
-        config.pool.fc_warm = 0;
         Ok(config)
+    }
+
+    fn stop_created_child(&self, handle: SandboxHandle, suffix: &str) {
+        if let Err(stop_error) = self.invoke(
+            handle.clone(),
+            &format!("{suffix}-stop"),
+            OperationBody::Stop,
+        ) {
+            if let Err(kill_error) = self.invoke(handle, &format!("{suffix}-kill"), OperationBody::Kill)
+            {
+                eprintln!(
+                    "agentvfs: execution create abort cleanup failed: stop={stop_error}; kill={kill_error}"
+                );
+            }
+        }
     }
 
     fn stop_child(&mut self, child_index: usize, seq: u64, child_number: u64) {
@@ -826,8 +847,8 @@ impl<'a> GuestRunner<'a> {
             .get(label)
             .copied()
             .unwrap_or(DEFAULT_FORK_LEN);
-        let mut configs = Vec::new();
-        let mut handles = Vec::new();
+        let create_batch_started = Instant::now();
+        let mut specs = Vec::new();
         for index in 1..=child_count {
             let id = SandboxId::new(format!(
                 "{}-{label}-c{index}",
@@ -838,16 +859,59 @@ impl<'a> GuestRunner<'a> {
                 sandbox_id: id,
                 generation: 1,
             };
-            let config = self.child_config(label, index)?;
-            self.invoke(
-                handle.clone(),
-                &format!("fork-create-{}-{index}", verb.seq),
-                OperationBody::Create {
-                    config: Box::new(config.clone()),
-                },
-            )?;
-            configs.push(config);
-            handles.push(handle);
+            let mut config = self.child_config(label, index)?;
+            config.execution_seed = Some(binding.reference.clone());
+            specs.push((handle, config, index));
+        }
+        let runner = &*self;
+        let create_results = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (handle, config, index) in &specs {
+                workers.push(scope.spawn(move || {
+                    let started = Instant::now();
+                    let result = runner.invoke(
+                        handle.clone(),
+                        &format!("fork-create-{}-{index}", verb.seq),
+                        OperationBody::Create {
+                            config: Box::new(config.clone()),
+                        },
+                    );
+                    (elapsed_us(started), result)
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("execution create worker panicked"))
+                .collect::<Vec<_>>()
+        });
+        let create_wall_us = elapsed_us(create_batch_started).max(1);
+        let mut configs = Vec::new();
+        let mut handles = Vec::new();
+        let mut create_timings = Vec::new();
+        let mut created = Vec::new();
+        let mut first_error = None;
+        for ((handle, config, _), (call_us, result)) in
+            specs.into_iter().zip(create_results.into_iter())
+        {
+            match result {
+                Ok(_) => {
+                    created.push(handle.clone());
+                    create_timings.push(call_us);
+                    configs.push(config);
+                    handles.push(handle);
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            for handle in created {
+                self.stop_created_child(handle, "fork-create-abort");
+            }
+            return Err(error);
         }
         let receipt = match self.invoke(
             self.handle.clone(),
@@ -858,8 +922,18 @@ impl<'a> GuestRunner<'a> {
             },
         ) {
             Ok(Receipt::Fork(receipt)) => receipt,
-            Ok(_) => return Err(invalid("fork returned a non-fork receipt")),
-            Err(error) => return Err(error),
+            Ok(_) => {
+                for handle in &handles {
+                    self.stop_created_child(handle.clone(), "fork-request-abort");
+                }
+                return Err(invalid("fork returned a non-fork receipt"));
+            }
+            Err(error) => {
+                for handle in &handles {
+                    self.stop_created_child(handle.clone(), "fork-request-abort");
+                }
+                return Err(error);
+            }
         };
         let mut loaded = Vec::new();
         for (position, result) in receipt.children.iter().enumerate() {
@@ -873,7 +947,10 @@ impl<'a> GuestRunner<'a> {
                 sandbox_dir: config.sandbox_dir.clone(),
                 store: config.store.clone(),
                 guest_log: config.sandbox_dir.join("guest.log"),
+                create_us: create_timings[position],
+                create_wall_us,
                 load_us: result.load_us,
+                timings: result.timings.clone(),
                 store_bytes: directory_bytes(&config.store),
                 done_us: None,
                 done: false,

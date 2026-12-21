@@ -134,6 +134,8 @@ def test_live_pss_roles_and_pid_detail():
         assert by_pid[105]["role"] == "uvm-ublk-daemon"
         assert monitor.role_for_name("ublk") == "uvm-ublk-daemon"
         assert monitor.role_for_name("control_server") == "server"
+        assert monitor.resolve_role("agentvfs-sandbo") == "server"
+        assert monitor.role_for_name("agentvfs-sandbox") == "server"
         assert by_pid[106]["role"] == "agentvfs-repo"
         assert by_pid[107]["role"] == "server"
         assert by_pid[108]["role"] == "memsnap"

@@ -36,8 +36,8 @@ use agentvfs::sandbox_runtime::{
 };
 use agentvfs::sandbox_runtime_family::{
     plan_fork_family, read_bounded_family_log_tail, validate_landed_fork_checkpoint,
-    validate_landed_fork_checkpoint_layered,
-    ChildSocketPair, FamilyServeConfig, ForkChildOutcome, ForkFamilyPlan, ForkFamilyRequest,
+    validate_landed_fork_checkpoint_layered, ChildSocketPair, FamilyServeConfig,
+    ForkCheckpointProof, ForkChildOutcome, ForkFamilyPlan, ForkFamilyRequest, ForkTemplate,
     LandedForkCheckpoint, MemsnapFamilyServe, MAX_FAMILY_SERVE_LOG_TAIL_BYTES,
     MAX_FORK_FAMILY_CHILDREN, MAX_FORK_FAMILY_GENERATION,
 };
@@ -540,6 +540,60 @@ fn assert_process_gone(pid: u32, start_ticks: u64) {
 // ---------------------------------------------------------------------------
 // Planning tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn fork_template_opens_validated_storage_once() {
+    let _guard = serial_guard();
+    let fixture = store_fixture("fork-template");
+    let checkpoint = validate_landed_fork_checkpoint(&fixture.store, &fixture.root_checkpoint)
+        .expect("validate root");
+    let template = ForkTemplate::open(&fixture.store, &[], &fixture.root_checkpoint)
+        .expect("open fork template");
+    assert_eq!(template.checkpoint(), &checkpoint);
+}
+
+#[test]
+fn fork_template_reuses_publication_proof() {
+    let _guard = serial_guard();
+    let fixture = store_fixture("fork-template-publication");
+    let expected = validate_landed_fork_checkpoint(&fixture.store, &fixture.root_checkpoint)
+        .expect("validate root");
+    let memory = MemStore::open_read_only(&fixture.store).expect("open memory");
+    let head =
+        agentvfs::memsnap::manifest_head(&memory, &fixture.root_manifest).expect("manifest head");
+    let compat = RuntimeCompat::new(
+        "firecracker",
+        "1.17.0",
+        head.page_count * PAGE_SIZE as u64,
+        1,
+        "machine",
+    );
+    let template = ForkTemplate::from_published(
+        fixture.root_checkpoint.clone(),
+        fixture.root_tree,
+        head,
+        compat,
+    )
+    .expect("publication proof");
+    assert_eq!(template.checkpoint().checkpoint(), expected.checkpoint());
+    assert_eq!(template.checkpoint().tree(), expected.tree());
+    assert_eq!(template.checkpoint().manifest(), expected.manifest());
+    assert_eq!(template.checkpoint().tail_hash(), expected.tail_hash());
+    assert_eq!(template.checkpoint().mem_size(), expected.mem_size());
+    assert_eq!(
+        template.checkpoint().runtime_compat(),
+        expected.runtime_compat()
+    );
+    assert_eq!(template.checkpoint().closure_records(), 0);
+    assert_eq!(
+        template.checkpoint().proof(),
+        ForkCheckpointProof::Publication
+    );
+    template
+        .checkpoint()
+        .validate_against_store(&fixture.store)
+        .expect("publication proof supports standalone store revalidation");
+}
 
 #[test]
 fn landed_root_and_sparse_diff_validate_and_plan_ordered_pairs() {
@@ -2254,6 +2308,46 @@ fn spawn_rechecks_manifest_identity_and_live_socket_collisions_before_spawning()
 }
 
 #[test]
+fn prevalidated_spawn_skips_store_recheck_while_standalone_spawn_rechecks() {
+    let _guard = serial_guard();
+    let baseline = snapshot_fds();
+    let fixture = store_fixture("prevalidated-spawn");
+    let checkpoint = validate_landed_fork_checkpoint(&fixture.store, &fixture.root_checkpoint)
+        .expect("validate root");
+    let pairs = make_pairs(&fixture.dir, 1);
+    let children = vec![handle("sb-c0", 1)];
+    let plan = plan_for(&fixture, &checkpoint, &children, &pairs, None).expect("plan");
+    let script = fixture.dir.write_script(
+        "fake-prevalidated.py",
+        &format!(
+            "#!/usr/bin/env python3\nimport os, socket, time\nsockets=[]\nfor path in [{front:?}, {back:?}]:\n os.makedirs(os.path.dirname(path), exist_ok=True)\n s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n s.bind(path)\n s.listen(1)\n sockets.append(s)\nwhile True: time.sleep(1)\n",
+            front = pairs[0].front.display().to_string(),
+            back = pairs[0].backend.display().to_string(),
+        ),
+    );
+    let log = fixture.dir.join("serve.log");
+    let version = fixture.store.join("version");
+    fs::rename(&version, fixture.store.join("version.bak")).unwrap();
+    let err = MemsnapFamilyServe::spawn(&plan, serve_config(&script, &log))
+        .expect_err("standalone spawn must revalidate the store");
+    assert!(
+        matches!(err, RuntimeError::InvalidRequest { .. }),
+        "{err:?}"
+    );
+    let mut serve = MemsnapFamilyServe::spawn_with_post_spawn_prevalidated(
+        &plan,
+        serve_config(&script, &log),
+        |_| Ok(()),
+    )
+    .map_err(|failure| failure.error)
+    .expect("prevalidated spawn must trust the caller's completed validation");
+    serve.stop().expect("stop prevalidated fake serve");
+    serve.shutdown().expect("shutdown prevalidated fake serve");
+    assert_no_fd_leaks(&baseline);
+    fs::rename(fixture.store.join("version.bak"), version).unwrap();
+}
+
+#[test]
 fn family_serve_child_outcomes_are_explicit_and_bounded() {
     let _guard = serial_guard();
     let fixture = store_fixture("outcomes");
@@ -2471,12 +2565,9 @@ fn layered_validate_and_plan_accept_parent_layer_manifests_and_nested_chain() {
     };
     let grand_layers = vec![child_store.clone(), parent_store.clone()];
     assert!(validate_landed_fork_checkpoint(&grand_store, &grand_checkpoint).is_err());
-    let grand_validated = validate_landed_fork_checkpoint_layered(
-        &grand_store,
-        &grand_layers,
-        &grand_checkpoint,
-    )
-    .expect("nested layered manifest validates");
+    let grand_validated =
+        validate_landed_fork_checkpoint_layered(&grand_store, &grand_layers, &grand_checkpoint)
+            .expect("nested layered manifest validates");
     assert_eq!(grand_validated.manifest(), grand_manifest);
     assert_eq!(grand_validated.manifest_depth(), 2);
     // Missing parent layer fails closed.
@@ -2510,10 +2601,8 @@ fn layered_validate_and_plan_accept_parent_layer_manifests_and_nested_chain() {
     assert_eq!(plan.parent_stores, grand_layers);
     let bin = memsnap_binary();
     let log = dir.join("serve-family.log");
-    let spec = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(
-        &plan, &bin, &log, None,
-    )
-    .expect("layered spec");
+    let spec = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(&plan, &bin, &log, None)
+        .expect("layered spec");
     let args: Vec<String> = spec
         .args
         .iter()
@@ -2530,18 +2619,18 @@ fn layered_validate_and_plan_accept_parent_layer_manifests_and_nested_chain() {
     // before touching sockets/logs; a missing layer fails closed.
     let mut missing_layer_plan = plan.clone();
     missing_layer_plan.parent_stores = vec![dir.join("absent-layer")];
-    let err = MemsnapFamilyServe::spawn(
-        &missing_layer_plan,
-        serve_config(&bin, &log),
-    )
-    .expect_err("missing parent layer must fail spawn validation");
+    let err = MemsnapFamilyServe::spawn(&missing_layer_plan, serve_config(&bin, &log))
+        .expect_err("missing parent layer must fail spawn validation");
     assert!(
         err.to_string().contains("fork parent memory store")
             || err.to_string().contains("open fork parent")
             || err.to_string().contains("manifest"),
         "{err}"
     );
-    assert!(!log.exists(), "rejected layered spawn must not create a log");
+    assert!(
+        !log.exists(),
+        "rejected layered spawn must not create a log"
+    );
     assert_paths_absent(&plan.socket_paths());
     let _ = (parent_commit, child_commit, grand_manifest);
 }
@@ -2578,10 +2667,8 @@ fn family_serve_spec_emits_repeated_parent_stores() {
     assert_eq!(plan.parent_stores, vec![parent_a.clone(), parent_b.clone()]);
     let bin = memsnap_binary();
     let log = fixture.dir.join("serve-family.log");
-    let spec = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(
-        &plan, &bin, &log, None,
-    )
-    .expect("spec");
+    let spec = agentvfs::sandbox_runtime_family::memsnap_family_serve_spec(&plan, &bin, &log, None)
+        .expect("spec");
     let args: Vec<String> = spec
         .args
         .iter()
@@ -2613,5 +2700,8 @@ fn family_serve_spec_emits_repeated_parent_stores() {
         }
     })
     .unwrap_err();
-    assert!(matches!(err, RuntimeError::InvalidRequest { .. }), "{err:?}");
+    assert!(
+        matches!(err, RuntimeError::InvalidRequest { .. }),
+        "{err:?}"
+    );
 }

@@ -1332,9 +1332,40 @@ pub fn memory_closure_records(
 /// whose memory is incomplete is a loud error: callers must never publish
 /// a commit naming it.
 pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> Result<usize> {
-    fn verify_record(store: &dyn MemoryRecordReader, hash: &Hash) -> Result<()> {
+    #[derive(Default)]
+    struct ClosureProfile {
+        read_us: std::sync::atomic::AtomicU64,
+        decode_us: std::sync::atomic::AtomicU64,
+        hash_us: std::sync::atomic::AtomicU64,
+    }
+
+    let profile_enabled =
+        std::env::var_os("AGENTVFS_RUNTIME_PROFILE").is_some_and(|value| value == "1");
+    let profile = ClosureProfile::default();
+    let total_started = std::time::Instant::now();
+    fn verify_record(
+        store: &dyn MemoryRecordReader,
+        hash: &Hash,
+        profile: &ClosureProfile,
+        enabled: bool,
+    ) -> Result<()> {
+        let read_started = enabled.then(std::time::Instant::now);
         let raw = store.read_memory_record_raw(hash)?;
+        let decode_started = enabled.then(std::time::Instant::now);
+        if let Some(started) = read_started {
+            profile.read_us.fetch_add(
+                started.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let (tag, body) = closure_record_from_raw(&raw)?;
+        let hash_started = enabled.then(std::time::Instant::now);
+        if let Some(started) = decode_started {
+            profile.decode_us.fetch_add(
+                started.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         if !is_mem_closure_tag(&tag) {
             return Err(corrupt(format!(
                 "memory closure: record {} carries tag '{}' outside the closure whitelist",
@@ -1343,6 +1374,12 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
             )));
         }
         let identity = object_hash(&tag, &body);
+        if let Some(started) = hash_started {
+            profile.hash_us.fetch_add(
+                started.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         if identity != *hash {
             return Err(corrupt(format!(
                 "memory closure: record {} re-hashes to {identity}",
@@ -1369,12 +1406,13 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
         .min(hashes.len());
     if workers <= 1 {
         for hash in &hashes {
-            verify_record(store, hash)?;
+            verify_record(store, hash, &profile, profile_enabled)?;
         }
         return Ok(all.len());
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
+    let profile = &profile;
     let mut results = std::thread::scope(|scope| {
         for _ in 0..workers {
             let tx = tx.clone();
@@ -1385,7 +1423,10 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
                 let Some(hash) = hashes.get(index) else {
                     break;
                 };
-                if tx.send((index, verify_record(store, hash))).is_err() {
+                if tx
+                    .send((index, verify_record(store, hash, profile, profile_enabled)))
+                    .is_err()
+                {
                     break;
                 }
             });
@@ -1396,6 +1437,16 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
     results.sort_unstable_by_key(|(index, _)| *index);
     for (_, result) in results {
         result?;
+    }
+    if profile_enabled {
+        eprintln!(
+            "agentvfs-profile closure records={} read_us={} decode_us={} hash_us={} total_us={}",
+            all.len(),
+            profile.read_us.load(std::sync::atomic::Ordering::Relaxed),
+            profile.decode_us.load(std::sync::atomic::Ordering::Relaxed),
+            profile.hash_us.load(std::sync::atomic::Ordering::Relaxed),
+            total_started.elapsed().as_micros()
+        );
     }
     Ok(all.len())
 }
@@ -2098,10 +2149,16 @@ struct LiveCtx {
 /// A completion with body None is a zero slot assignment.
 /// p85: `Batch` packs hasher completions into one channel message (the
 /// mirror of WorkMsg::RefBatch — the handoff, not the work, was the floor).
-/// The writer flattens batches into the same Declare/Completion handling;
-/// the dense-seq loudness count covers batched completions identically.
+/// The writer flattens batches into the same Declare/ZeroBatch/Completion
+/// handling; the dense-seq loudness count covers batched completions identically.
 enum DoneMsg {
     Declare { pages: usize },
+    /// Compressed zero-page completions. The default zero-filled slot map
+    /// needs no per-slot write, but count and max-seq still cover every page.
+    ZeroBatch {
+        count: u64,
+        last_seq: u64,
+    },
     /// p82: on the defer arm a MISS ships `span` — the bytes are already
     /// in the arena (hasher-written) and body/record stay None; the
     /// streaming arms ship bytes as before.
@@ -2490,7 +2547,6 @@ fn hasher_loop(
     live: Option<LiveCtx>,
     defer: Option<ArenaFace>,
 ) {
-    let zero = zero_chunk_hash();
     // p85: completions cross the done channel in batches of REF_BATCH —
     // the p84 width probe priced the per-message handoff, not the hashing,
     // as the pool's contention floor. Flushed at capacity and once more
@@ -2508,7 +2564,10 @@ fn hasher_loop(
         let live = live.as_ref()?;
         let page = live.pages.page(slot);
         Some(if page.iter().all(|&b| b == 0) {
-            DoneMsg::Completion { seq, block, slot, hash: zero, body: None, record: None, span: None }
+            DoneMsg::ZeroBatch {
+                count: 1,
+                last_seq: seq,
+            }
         } else {
             let hash = object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
             let hit = live.index.contains(&hash);
@@ -2573,16 +2632,27 @@ fn hasher_loop(
             WorkMsg::RefBatch(refs) => {
                 for (seq, block, slot) in refs {
                     match ref_completion(&live, &defer, seq, block, slot) {
-                        Some(c) => {
-                            out.push(c);
-                            if out.len() >= REF_BATCH {
-                                let batch = std::mem::replace(&mut out, Vec::with_capacity(REF_BATCH));
-                                if done.send(DoneMsg::Batch(batch)).is_err() {
-                                    break 'work; // the writer is gone; its join surfaces the failure
-                                }
+                        Some(DoneMsg::ZeroBatch { count, last_seq }) => {
+                            if let Some(DoneMsg::ZeroBatch {
+                                count: previous,
+                                last_seq: previous_last,
+                            }) = out.last_mut()
+                            {
+                                *previous += count;
+                                *previous_last = last_seq;
+                            } else {
+                                out.push(DoneMsg::ZeroBatch { count, last_seq });
                             }
                         }
+                        Some(c) => out.push(c),
                         None => break 'work,
+                    }
+                    if out.len() >= REF_BATCH {
+                        let batch =
+                            std::mem::replace(&mut out, Vec::with_capacity(REF_BATCH));
+                        if done.send(DoneMsg::Batch(batch)).is_err() {
+                            break 'work; // the writer is gone; its join surfaces the failure
+                        }
                     }
                 }
             }
@@ -2656,15 +2726,19 @@ fn writer_loop(
                     page_hashes.push(vec![zero; pages]);
                     last_seq.push(vec![0; pages]);
                 }
+                DoneMsg::ZeroBatch { count, last_seq } => {
+                    received += count;
+                    max_seq = Some(max_seq.map_or(last_seq, |m| m.max(last_seq)));
+                }
                 DoneMsg::Completion { seq, block, slot, hash, body, record, span } => {
                     received += 1;
                     max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
                     if first_err.is_none() {
                         // P20-F1: a pre-encoded record appends verbatim; the
                         // writer never re-compresses the pool's work.
-                        // No-bytes completions (zero pages, dedup HITS) append
-                        // nothing: the all-hit incremental workload takes this
-                        // arm for every page.
+                        // No-bytes completions (dedup HITS) append nothing:
+                        // the all-hit incremental workload takes this arm for
+                        // every page. Zero pages use ZeroBatch.
                         let appended_ok = match (&defer, span, record, body) {
                             // p82: the miss bytes are ALREADY in the arena —
                             // the hasher wrote its reserved span. The writer
@@ -2681,8 +2755,8 @@ fn writer_loop(
                             // --defer-land capture, writer-copied shape (a Body
                             // item on a live pool): no store mutation — the
                             // miss's bytes are copied into the arena for the
-                            // land replay. HITs and zero pages carry no bytes
-                            // and buffer nothing.
+                            // land replay. HITs carry no bytes and buffer
+                            // nothing; zero pages use ZeroBatch.
                             (Some(buf), None, record, body) => match buf.lock() {
                                 Ok(mut held) => {
                                     held.push(hash, record.as_deref(), body.as_deref());
@@ -4531,6 +4605,40 @@ mod pool_writer_gate_tests {
         assert_eq!(slots, vec![vec![zero; 4]]);
     }
 
+    #[test]
+    fn writer_zero_batches_keep_slots_and_dense_count() {
+        let zero = zero_chunk_hash();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = store(tmp.path());
+        let (tx, rx) = mpsc::sync_channel::<DoneMsg>(8);
+        let hash = object_hash(CHUNK_TAG, b"nonzero");
+        tx.send(DoneMsg::Declare { pages: 3 }).unwrap();
+        tx.send(DoneMsg::Batch(vec![
+            DoneMsg::ZeroBatch {
+                count: 2,
+                last_seq: 1,
+            },
+            completion(2, 0, 2, hash),
+        ]))
+        .unwrap();
+        drop(tx);
+        let slots = writer_loop(&mut mem, rx, zero, None).expect("writer");
+        assert_eq!(slots, vec![vec![zero, zero, hash]]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mem = store(tmp.path());
+        let (tx, rx) = mpsc::sync_channel::<DoneMsg>(8);
+        tx.send(DoneMsg::Declare { pages: 2 }).unwrap();
+        tx.send(DoneMsg::ZeroBatch {
+            count: 2,
+            last_seq: 1,
+        })
+        .unwrap();
+        drop(tx);
+        let slots = writer_loop(&mut mem, rx, zero, None).expect("zero-only writer");
+        assert_eq!(slots, vec![vec![zero; 2]]);
+    }
+
     /// A completion naming an undeclared block is corruption, never a
     /// silent drop (the old drain would have wedged then errored).
     #[test]
@@ -4584,8 +4692,16 @@ mod pool_writer_gate_tests {
                 &self.0[slot * PAGE_SIZE as usize..(slot + 1) * PAGE_SIZE as usize]
             }
         }
-        // Distinct-ish fills with repeats and zeros (0 => zero page).
-        let fills: Vec<u8> = (0..150u32).map(|i| ((i * 7 + 3) % 11) as u8).collect();
+        // A zero run longer than REF_BATCH exercises merging across sends.
+        let fills: Vec<u8> = (0..150u32)
+            .map(|i| {
+                if (20..140).contains(&i) {
+                    0
+                } else {
+                    ((i * 7 + 3) % 11) as u8
+                }
+            })
+            .collect();
         let mut flat = Vec::with_capacity(fills.len() * PAGE_SIZE as usize);
         for &f in &fills {
             flat.extend(std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8).into_iter().flatten());

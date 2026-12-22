@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::error::{CasError, Result};
-use crate::hash::{hex_to_hash_strict, object_hash, object_hash_parts, Hash, ZERO_HASH};
+use crate::hash::{hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
 use crate::pack_store::{LandProbe, MemStore, TieredIndex};
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -2147,7 +2147,7 @@ impl PageSink for InlineSink<'_> {
 // completions return as DoneMsg::Batch; dispatch order never affects
 // semantics (the p84 max-seq gate is arrival-order-independent).
 
-/// Where a work item's page bytes live on the zero-copy live path: slot →
+/// Where a work item's page bytes live on the mapped live path: slot →
 /// mapped bytes. The mapping is PROT_READ MAP_SHARED over the paused VM's
 /// guest_mem memfd — content frozen for the split's duration (the VM is
 /// paused; the mapping is read-only), valid from any thread — so hashers
@@ -2159,9 +2159,9 @@ pub(crate) trait PageSource: Send + Sync {
 
 /// One non-zero page's work item in parse order. `Body` is the copy path
 /// (the QEMU and file splits): the chunk body le64(4096) ‖ page bytes,
-/// owned. `RefBatch` is the zero-copy live path: just the slots — the
-/// hasher resolves the bytes through the pool's shared PageSource and
-/// copies only when the dedup classification says MISS.
+/// owned. `RefBatch` is the mapped live path: just the slots — the
+/// hasher resolves the bytes through the pool's shared PageSource, reuses a
+/// contiguous hash input, and copies a dedup MISS for landing.
 /// p85: refs ride ONE channel message per REF_BATCH run — the p84 width
 /// probe (c2 hash_walk 2750→596 ms t1→t16, a 3.5× per-hasher degradation)
 /// showed the per-page handoffs (shared-mutex dequeue + sync_channel
@@ -2174,9 +2174,9 @@ enum WorkMsg {
     RefBatch(Vec<(u64, usize, usize)>),
 }
 
-/// The hasher-side context of the zero-copy live feed: where a slot's bytes
+/// The hasher-side context of the mapped live feed: where a slot's bytes
 /// live and the live-or-snapshot index that classifies hit/miss before any
-/// page is copied. The writer remains the append-time dedup authority.
+/// MISS is copied for landing. The writer remains the append-time dedup authority.
 #[derive(Clone)]
 enum CaptureIndex {
     Live(Arc<TieredIndex>),
@@ -2547,9 +2547,10 @@ impl PageSink for PoolSink {
 }
 
 impl PoolSink {
-    /// The zero-copy live path: name a page by its slot. The pool's shared
-    /// PageSource holds the bytes; the hashers scan (zero check), hash in
-    /// place, and copy only a dedup MISS. Same seq space as page/zero.
+    /// The mapped live path: name a page by its slot. The pool's shared
+    /// PageSource holds the bytes; the hashers scan for zero, hash through a
+    /// per-worker reused input, and copy a dedup MISS for landing. Same seq
+    /// space as page/zero.
     /// p85: buffered — refs cross the work channel as RefBatch runs of
     /// REF_BATCH; the pool scope calls flush_refs() when the feed ends.
     pub(crate) fn page_ref(&mut self, _blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()> {
@@ -2587,11 +2588,11 @@ impl PoolSink {
 /// panic poisons the lock and breaks the loop, and the lost completion
 /// turns the writer's final drain into a loud error.
 ///
-/// A `Ref` item (the zero-copy live feed) resolves the page bytes through
+/// A `Ref` item (the mapped live feed) resolves the page bytes through
 /// `live`'s PageSource: an all-zero page collapses to the shared zero chunk
 /// (never hashed, never copied — the zero check runs on the mapped bytes);
-/// otherwise the page is hashed IN PLACE (object_hash_parts — no body Vec
-/// on the hash path) and classified against the store's live index (one
+/// otherwise the page rides a per-hasher reused tag‖length‖page buffer for
+/// one-shot hashing, then is classified against the store's live index (one
 /// two-tier probe per lookup: the delta map, then the mmap'd base's binary
 /// search): a HIT ships the bare hash (nothing to append), a MISS builds
 /// the 4104-byte body — the one copy. p82: with a defer arena the hasher
@@ -2611,9 +2612,12 @@ fn hasher_loop(
     // after the loop drains (no completion lost; the writer's dense-seq
     // count stays exact).
     let mut out: Vec<DoneMsg> = Vec::with_capacity(REF_BATCH);
+    let mut chunk_hash_input = Vec::with_capacity(CHUNK_TAG.len() + 8 + PAGE_SIZE as usize);
+    chunk_hash_input.extend_from_slice(CHUNK_TAG);
+    chunk_hash_input.extend_from_slice(&PAGE_SIZE.to_le_bytes());
     // One Ref work item → its completion. None: the impossible live-less
     // Ref (the caller breaks).
-    let ref_completion = |live: &Option<LiveCtx>,
+    let mut ref_completion = |live: &Option<LiveCtx>,
                           defer: &Option<ArenaFace>,
                           seq: u64,
                           block: usize,
@@ -2627,7 +2631,9 @@ fn hasher_loop(
                 last_seq: seq,
             }
         } else {
-            let hash = object_hash_parts(CHUNK_TAG, &PAGE_SIZE.to_le_bytes(), page);
+            chunk_hash_input.truncate(CHUNK_TAG.len() + 8);
+            chunk_hash_input.extend_from_slice(page);
+            let hash = Hash(*blake3::hash(&chunk_hash_input).as_bytes());
             let hit = live.index.contains(&hash);
             if hit {
                 DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
@@ -2738,7 +2744,7 @@ fn hasher_loop(
 /// drain: stopping the reads would deadlock the parse thread against the
 /// bounded channels. Returns the filled per-block slot vectors.
 ///
-/// The zero-copy live feed's dedup side needs no bookkeeping here: the
+/// The mapped live feed's dedup side needs no bookkeeping here: the
 /// store's own append path inserts into the shared index's delta, so a
 /// later hasher classifies an identical page as a HIT instead of copying
 /// it again — and the writer-side index check remains the authority either
@@ -2925,11 +2931,11 @@ pub(crate) fn hash_pool<T>(
     })
 }
 
-/// `hash_pool`'s zero-copy live form (the p64 feed): the feed names pages
-/// by slot (`PoolSink::page_ref`), the hashers read and hash them in place
-/// through `pages`, and only dedup MISSES — classified against a lock-free
-/// index snapshot, with the writer's live check as the append authority —
-/// are ever copied to a body. Same pipeline, same seq
+/// `hash_pool`'s mapped live form (the p64 feed): the feed names pages by
+/// slot (`PoolSink::page_ref`), and hashers read them through `pages` using a
+/// per-worker reused contiguous hash input. Dedup MISSES — classified against
+/// a lock-free index snapshot, with the writer's live check as the append
+/// authority — are copied for landing. Same pipeline, same seq
 /// discipline, same byte-identical-manifest-for-any-width invariant;
 /// `feed`'s output rides through unchanged. With `defer` (the --defer-land
 /// capture) the writer appends nothing: each MISS lands in the shared
@@ -4095,8 +4101,8 @@ mod pool_compress_tests {
 
 #[cfg(test)]
 mod pool_live_tests {
-    //! p64: the zero-copy live feed — slot refs in, hashing in place off the
-    //! shared PageSource, zero collapse on the mapped bytes, and the dedup
+    //! p64: the mapped live feed — slot refs in, per-worker contiguous hash
+    //! inputs, zero collapse on the mapped bytes, and the dedup
     //! preclassification: a HIT ships the bare hash and appends nothing, a
     //! MISS alone builds the 4 KiB body.
     use super::*;

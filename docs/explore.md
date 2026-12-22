@@ -848,6 +848,33 @@ This establishes a large hash-work reduction and a median closure-total improvem
 
 Final closure correctness: **1593 passed/0 failed/13 ignored across 65 test binaries**, including real-KVM FC 62/0/4, plus workspace clippy with `-D warnings`. The first full-suite attempt failed `real_kvm_live_family_serve_pre_ready_crash_recovery` by reading an empty PID from `slow-memsnap-started`; the test waits for file existence while its wrapper opens the file before writing the PID. The focused test passed immediately and in a further **10/10** repetitions, and the full-suite rerun passed without changing that test or production lifecycle code. Both the initial and final full logs, wrapper, and focused repetitions are retained in the closure evidence directory.
 
+**Phase 6 zero-page comparison experiment (negative result, 2026-12-22).** A synthetic all-zero-page debug probe compared byte iteration (4.989–5.306 µs/page), slice equality (0.161–0.166 µs), u64 chunks (7.329–7.443 µs) and 64-byte chunks (1.076–1.077 µs). The live-deferred path was confirmed at `memsnap_fc.rs:933-952` to use `hash_pool_live`/`page_ref`, so the slice-equality candidate was tested in that actual path. A temporary counter then measured only **23,878 zero pages out of about 786k present root pages (~3%) and 541 in Diff**, making the all-zero probe unrepresentative. A1/B1/B2/A2 changed only memsnap and passed 6/6 steps, clean RC and zero leaks, but root capture regressed from a 1333.580 ms median to 1426.001 ms (+6.93%), root `hash_walk` rose 1051.579→1139.091 ms, Diff capture rose 369.258→384.280 ms, and full-checkpoint effects were mixed. Median peak PSS changed -0.55%. The candidate and `[DEBUG-zp]` counter were removed; the pre-existing local memsnap diff was verified byte-identical after removal. Raw evidence and the reverted patch are under `/mnt/disk/pando-startup-fork-timing/abba-zero-page-memcmp-20261222T072424Z/`. This experiment is not included in the implementation.
+
+**Phase 6 contiguous chunk-hash implementation and ABBA record (2026-12-22).** After rejecting the all-zero-page experiment above, the actual nonzero `page_ref` path became the target. A same-debug-BLAKE3 probe over nonzero 4 KiB pages measured 4.637–4.643 µs/page for tag/length/page `Hasher::update` calls versus 2.044–2.101 µs/page for a reused contiguous `chunk‖le64(4096)‖page` buffer and one-shot hash, including the copy. `hasher_loop` now keeps one such buffer per worker, truncates it back to the fixed prefix for each nonzero page, and computes the identical content hash with one BLAKE3 call. The zero-page check, dedup classification, deferred MISS handling and slot ordering are retained. Existing body/ref equivalence, permuted-arrival and `memsnap_fc` tests pass (`pool_live` 7/7, pool-writer 6/6, `memsnap_fc` 15/15). The rejected slice-equality code and debug counter are absent.
+
+Two serial ABBA batches used A1/B1/B2/A2 followed by A3/B3/B4/A4. Both arms share Runtime, nydusd and Firecracker; only memsnap changes. All eight four-child fanout cells passed 6/6 steps, clean RC and zero leaked processes. The second batch was added because the first Diff total regressed despite its capture/hash improvement; B2's 2342.271 ms Diff remains included. Four-sample-per-arm medians:
+
+| Metric | A: three updates | B: reused contiguous hash | Delta |
+|---|---:|---:|---:|
+| Root `hash_walk` | 1137.409 ms | 863.511 ms | -24.08% |
+| Root capture | 1427.439 ms | 1128.714 ms | -20.93% |
+| Root land | 876.726 ms | 949.427 ms | +8.29% |
+| Root publish | 482.710 ms | 487.945 ms | +1.08% |
+| Root checkpoint total | 2932.484 ms | 2663.206 ms | -9.18% |
+| Diff `hash_walk` | 215.043 ms | 135.015 ms | -37.21% |
+| Diff capture | 395.492 ms | 348.120 ms | -11.98% |
+| Diff land | 725.901 ms | 783.931 ms | +7.99% |
+| Diff publish | 715.326 ms | 767.206 ms | +7.25% |
+| Diff checkpoint total | 1994.961 ms | 1994.526 ms | -0.02% |
+| Pre-create wall | 165.380 ms | 192.253 ms | +16.25% |
+| Fork backend | 1.036 ms | 1.420 ms | +0.384 ms |
+| Full fork wall | 2626.935 ms | 2657.880 ms | +1.18% |
+| Full-tree peak PSS | 5730.38 MiB | 5733.96 MiB | +0.06% |
+
+This establishes a substantial capture/hash-walk improvement and a root-checkpoint improvement on the recorded debug workload. Diff total is flat, land/publish changes are not claimed as benefits, and the fork-backend delta is a sub-millisecond regression rather than an improved latency tier. Role-peak median PSS is FC 5407.58→5392.95 MiB, nydusd 190.99→200.31 MiB, memsnap 1705.08→1693.74 MiB and Runtime 136.37→156.96 MiB; the total change is effectively zero and does not establish a density improvement. Raw samples, role PSS, source provenance, stable binary hashes and `evidence/chunk-hash-only.patch` are under `/mnt/disk/pando-startup-fork-timing/abba-chunk-contiguous-hash-20261222T074003Z/`.
+
+Final contiguous-hash correctness: complete agentvfs Rust suite **1593 passed/0 failed/13 ignored across 65 test binaries**, including real-KVM FC 62/0/4. The first clippy run found the now-unused `object_hash_parts` import; removing it and rerunning pool-live 7/7, pool-writer 6/6 and workspace clippy passed. The rebuilt memsnap SHA-256 is byte-identical to the measured ABBA candidate (`7de5a6016439df0713855c76fa004c6a92ad2e2a5c095de77009782b983badaf`), so the lint cleanup does not invalidate the performance evidence. Initial full-suite/clippy output, final clippy output, raw samples and source/binary hashes are retained in the evidence directory.
+
 ### 18.7 Compatibility, observability, and guardrails
 
 **Compatibility contract to preserve.** nydusd virtio-fs CLI/HTTP routes, JSON fields, status shapes, `agentvfs checkpoint branch=... root=... objects=...` log lines, `AGENTVFS_MEMSERVE_SOCK` semantics, and SIGTERM/SIGUSR1 behavior; Firecracker API paths, UFFD bare-JSON + `SCM_RIGHTS` handshake, vhost-user-fs protocol features and device-state blobs; memsnap CLI flags/output lines (`captured`, `landed`, `SERVED_PEER`, `SERVED_CHILD`, manifest-head, split/serve arguments); authority line JSON/CLI/SDK and store layouts (`data.pack`, `mem.pack`, `meta.log`, `writer.lock`, store formats 2–5, AVC1–4, AVPA/AVPB, PublishIntent v1). Unknown/foreign versions fail closed before ref publication. Phase 5 makes `AGENTVFS_RUNTIME=rust` the default FC caller; `AGENTVFS_RUNTIME=legacy` and legacy file/QEMU/sync/block configs retain the old Python adapter for regression, not Runtime v1 coverage. Existing Runtime request shapes remain compatible; `guest_run` and its CLI are additive, while gate52 validates either top-level or guest-nested transaction receipts. gate9d grep dependencies need compatible lines or a reviewed gate update.

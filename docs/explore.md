@@ -899,6 +899,35 @@ Every B land and checkpoint-total sample is below both A samples for root and Di
 
 Final single-publish-closure correctness: **1593 passed/0 failed/13 ignored across 65 test binaries**, including real-KVM FC **62 passed/0 failed/4 ignored**, and workspace clippy with `-D warnings`. The final full-suite log is retained with the ABBA evidence.
 
+**Phase 6 deferred-MISS deduplication implementation and ABBA record (2026-12-22).** Root replay was still 384.848 ms after the single-publish-closure change, and the raw deferred feed contained many repeated chunks. `LiveCtx` now owns a shared set of deferred-MISS claims. After the content hash is computed, the store index remains the first authority; for deferred capture, an atomic claim admits only the first occurrence for arena copying/compression, while later identical content reuses the resulting record. Store append/replay still re-checks dedup to absorb sibling writes, and slot hashes/manifest content are unchanged. Tests now expect 11 unique records from 48 mixed pages and 5 from the compressed duplicate fixture, while final store bytes still match the streaming arm byte for byte (`pool_live` 7/7, pool-writer 6/6, parallel land 2/2, `memsnap_fc` 15/15).
+
+Two serial ABBA batches used A1/B1/B2/A2 followed by A3/B3/B4/A4, sharing Runtime/nydusd/Firecracker and changing only memsnap. All eight four-child fanout cells passed 6/6 steps, clean RC and zero leaked processes. B2's 1702.507 ms Diff is retained. Four-sample-per-arm medians:
+
+| Metric | A: repeated deferred MISSes | B: claimed once | Delta |
+|---|---:|---:|---:|
+| Root deferred records | 762,183.5 | 47,167.0 | -93.81% |
+| Root deferred bytes | 157,329,936 B | 80,537,486 B | -48.81% |
+| Root memsnap replay | 384.848 ms | 104.337 ms | -72.87% |
+| Root land wait | 474.059 ms | 185.758 ms | -60.82% |
+| Root capture | 1133.795 ms | 1102.059 ms | -2.80% |
+| Root land | 520.937 ms | 250.110 ms | -51.99% |
+| Root publish | 509.494 ms | 511.337 ms | +0.36% |
+| Root checkpoint total | 2287.277 ms | 1983.001 ms | -13.30% |
+| Diff deferred records | 70,903.0 | 21,715.5 | -69.37% |
+| Diff deferred bytes | 23,554,350 B | 7,517,117 B | -68.09% |
+| Diff memsnap replay | 66.717 ms | 65.945 ms | -1.16% |
+| Diff land wait | 116.434 ms | 129.935 ms | +11.60% |
+| Diff capture | 335.427 ms | 319.897 ms | -4.63% |
+| Diff land | 192.475 ms | 203.641 ms | +5.80% |
+| Diff publish | 673.460 ms | 682.897 ms | +1.40% |
+| Diff checkpoint total | 1315.037 ms | 1323.057 ms | +0.61% |
+| Full fork wall | 2612.687 ms | 2872.959 ms | +9.96% |
+| Full-tree peak PSS | 5698.87 MiB | 5689.29 MiB | -0.17% |
+
+Every B root land and root-total sample is below every A sample, establishing a substantial root improvement. Diff total is effectively unchanged. Root/Diff `hash_walk` changes are -2.11%/-7.82%; publish and full-fork changes are not claimed as improvements. Role-peak median PSS is FC 5415.31→5398.25 MiB, nydusd 194.55→190.68 MiB, memsnap 1734.20→1667.06 MiB and Runtime 46.21→46.20 MiB; the smaller memsnap peak is consistent with fewer buffered duplicate records, but total PSS does not establish a density improvement. Repository publication still performs the complete closure check in every cell. Raw samples, replay/closure profiles, source provenance, stable binary hashes and `evidence/miss-dedup-only.patch` are under `/mnt/disk/pando-startup-fork-timing/abba-deferred-miss-dedup-20261222T090549Z/`.
+
+Final deferred-MISS correctness: **1593 passed/0 failed/13 ignored across 65 test binaries**, including real-KVM FC **62 passed/0 failed/4 ignored**, and workspace clippy with `-D warnings`. The final full-suite log is retained with the ABBA evidence.
+
 ### 18.7 Compatibility, observability, and guardrails
 
 **Compatibility contract to preserve.** nydusd virtio-fs CLI/HTTP routes, JSON fields, status shapes, `agentvfs checkpoint branch=... root=... objects=...` log lines, `AGENTVFS_MEMSERVE_SOCK` semantics, and SIGTERM/SIGUSR1 behavior; Firecracker API paths, UFFD bare-JSON + `SCM_RIGHTS` handshake, vhost-user-fs protocol features and device-state blobs; memsnap CLI flags/output lines (`captured`, `landed`, `SERVED_PEER`, `SERVED_CHILD`, manifest-head, split/serve arguments); authority line JSON/CLI/SDK and store layouts (`data.pack`, `mem.pack`, `meta.log`, `writer.lock`, store formats 2–5, AVC1–4, AVPA/AVPB, PublishIntent v1). Unknown/foreign versions fail closed before ref publication. Phase 5 makes `AGENTVFS_RUNTIME=rust` the default FC caller; `AGENTVFS_RUNTIME=legacy` and legacy file/QEMU/sync/block configs retain the old Python adapter for regression, not Runtime v1 coverage. Existing Runtime request shapes remain compatible; `guest_run` and its CLI are additive, while gate52 validates either top-level or guest-nested transaction receipts. gate9d grep dependencies need compatible lines or a reviewed gate update.

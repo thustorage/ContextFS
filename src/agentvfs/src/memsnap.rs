@@ -2196,6 +2196,22 @@ impl CaptureIndex {
 struct LiveCtx {
     pages: Arc<dyn PageSource>,
     index: CaptureIndex,
+    miss_claims: Option<Arc<Mutex<std::collections::HashSet<Hash>>>>,
+}
+
+impl LiveCtx {
+    fn miss_needs_record(&self, hash: &Hash) -> bool {
+        if self.index.contains(hash) {
+            return false;
+        }
+        match &self.miss_claims {
+            Some(claims) => claims
+                .lock()
+                .expect("hash pool: deferred MISS claims poisoned")
+                .insert(*hash),
+            None => true,
+        }
+    }
 }
 
 /// Everything the writer thread learns, over one bounded channel. Block
@@ -2592,9 +2608,9 @@ impl PoolSink {
 /// `live`'s PageSource: an all-zero page collapses to the shared zero chunk
 /// (never hashed, never copied — the zero check runs on the mapped bytes);
 /// otherwise the page rides a per-hasher reused tag‖length‖page buffer for
-/// one-shot hashing, then is classified against the store's live index (one
-/// two-tier probe per lookup: the delta map, then the mmap'd base's binary
-/// search): a HIT ships the bare hash (nothing to append), a MISS builds
+/// one-shot hashing, then is classified against the store's live index and
+/// shared deferred-MISS claims: a HIT ships the bare hash (nothing to append),
+/// a MISS builds
 /// the 4104-byte body — the one copy. p82: with a defer arena the hasher
 /// writes that copy into its reserved span DIRECTLY (the writer indexes
 /// the span; no bulk bytes cross the done channel, no writer memcpy);
@@ -2634,7 +2650,7 @@ fn hasher_loop(
             chunk_hash_input.truncate(CHUNK_TAG.len() + 8);
             chunk_hash_input.extend_from_slice(page);
             let hash = Hash(*blake3::hash(&chunk_hash_input).as_bytes());
-            let hit = live.index.contains(&hash);
+            let hit = !live.miss_needs_record(&hash);
             if hit {
                 DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
             } else if let Some(face) = &defer {
@@ -2933,9 +2949,9 @@ pub(crate) fn hash_pool<T>(
 
 /// `hash_pool`'s mapped live form (the p64 feed): the feed names pages by
 /// slot (`PoolSink::page_ref`), and hashers read them through `pages` using a
-/// per-worker reused contiguous hash input. Dedup MISSES — classified against
-/// a lock-free index snapshot, with the writer's live check as the append
-/// authority — are copied for landing. Same pipeline, same seq
+/// per-worker reused contiguous hash input. Dedup MISSES are classified against
+/// the store snapshot and shared deferred-MISS claims, with the writer's live
+/// check as the append authority. Same pipeline, same seq
 /// discipline, same byte-identical-manifest-for-any-width invariant;
 /// `feed`'s output rides through unchanged. With `defer` (the --defer-land
 /// capture) the writer appends nothing: each MISS lands in the shared
@@ -2957,6 +2973,9 @@ pub(crate) fn hash_pool_live<T>(
         } else {
             CaptureIndex::Live(store.shared_index())
         },
+        miss_claims: defer
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(std::collections::HashSet::new()))),
     };
     let (work_tx, work_rx) = mpsc::sync_channel::<WorkMsg>(workers * 4);
     let (done_tx, done_rx) = mpsc::sync_channel::<DoneMsg>(workers * 4);
@@ -4434,10 +4453,8 @@ mod pool_live_tests {
     /// replay is idempotent (a re-land appends nothing).
     #[test]
     fn defer_pool_hasher_copy_matches_the_streaming_arm() {
-        // 48 pages: three duplicate classes, zero pages, and a distinct
-        // page per slot — duplicate MISSes buffer twice (nothing appends
-        // at capture, so both classify MISS); the replay's dedup re-check
-        // absorbs the repeats.
+        // 48 pages: three duplicate classes, zero pages, and eight distinct
+        // pages. Repeated content is claimed once for the deferred arena.
         let fills: Vec<u8> = (0..48u8)
             .map(|i| match i % 6 {
                 0 => 11,
@@ -4482,10 +4499,10 @@ mod pool_live_tests {
         assert_eq!(mem2.mem_len(), before, "the capture leaves the store untouched");
         assert_eq!(slots_defer, slots_stream, "the slot map is arm-invariant");
         let held = std::mem::take(&mut *buf.lock().unwrap());
-        // Every non-zero page buffered once per MISS — the uncompressed
-        // mem policy's FIXED 4104 B span (le64 ‖ page) for each.
+        // Each unique nonzero content is buffered once in the uncompressed
+        // mem policy's FIXED 4104 B span (le64 ‖ page).
         let (recs, bytes) = held.stats();
-        assert_eq!(recs, 40, "every non-zero page is a MISS on a fresh store");
+        assert_eq!(recs, 11, "three repeated classes and eight distinct pages");
         assert_eq!(
             bytes,
             recs * (8 + PAGE_SIZE as usize),
@@ -4559,7 +4576,7 @@ mod pool_live_tests {
         assert_eq!(slots_defer, slots_stream, "the slot map is arm-invariant");
         let held = std::mem::take(&mut *buf.lock().unwrap());
         let (recs, bytes) = held.stats();
-        assert_eq!(recs, 9, "every non-zero page buffers its MISS");
+        assert_eq!(recs, 5, "each unique nonzero content buffers one MISS");
         // lz4 crushes constant-fill pages: the encoded spans are far
         // smaller than the 4104 B plaintext shape (variable-size spans).
         assert!(

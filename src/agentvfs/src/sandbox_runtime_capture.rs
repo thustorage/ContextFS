@@ -4320,6 +4320,7 @@ impl DeferredLiveCapture {
                 store_consistent: true,
             });
         }
+        let validation_started = Instant::now();
         let validation = match validate_landed_manifest_layered(
             &self.meta.store,
             &self.meta.parent_stores,
@@ -4333,6 +4334,13 @@ impl DeferredLiveCapture {
                 return Err(error);
             }
         };
+        if std::env::var_os("AGENTVFS_RUNTIME_PROFILE").is_some_and(|value| value == "1") {
+            eprintln!(
+                "agentvfs-profile runtime land wait_us={} validate_us={}",
+                started.elapsed().as_micros().saturating_sub(validation_started.elapsed().as_micros()),
+                validation_started.elapsed().as_micros()
+            );
+        }
         self.state = CaptureState::Landed;
         self.write_stderr_log();
         let land_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;

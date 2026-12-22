@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::commit::{
     derive_turn_tool, encode_commit, runtime_reuse, Commit, EditOp, RuntimeCompat,
@@ -2190,6 +2190,8 @@ impl Repository {
         provenance: &CommitProvenance,
     ) -> io::Result<CommitPublication> {
         let _control = self.lock();
+        let profile = std::env::var_os("AGENTVFS_RUNTIME_PROFILE").is_some_and(|value| value == "1");
+        let closure_started = Instant::now();
         match self.store.object_tag(&tree).map_err(map_cas)?.as_slice() {
             b"tree" => {}
             tag => {
@@ -2234,6 +2236,12 @@ impl Repository {
                     ),
                 ));
             }
+        }
+        if profile {
+            eprintln!(
+                "agentvfs-profile publish closure_us={}",
+                closure_started.elapsed().as_micros()
+            );
         }
 
         // Idempotent reuse is allowed only after the complete closure has
@@ -2290,9 +2298,19 @@ impl Repository {
         // half's fsync; the FS commit object rides the CAS's own
         // data-before-metadata fsync.
         let own_mem = &mut layers[0];
+        let anchor_started = Instant::now();
         own_mem.note_mem_anchor(&tree, &manifest).map_err(map_cas)?;
+        let anchor_us = anchor_started.elapsed().as_micros();
+        let commit_started = Instant::now();
         own_mem.commit().map_err(map_cas)?;
+        if profile {
+            eprintln!(
+                "agentvfs-profile publish anchor_us={anchor_us} mem_commit_us={}",
+                commit_started.elapsed().as_micros()
+            );
+        }
 
+        let cas_started = Instant::now();
         if !self
             .store
             .compare_and_swap_ref(branch, expected_old, &commit)
@@ -2302,6 +2320,9 @@ impl Repository {
                 io::ErrorKind::WouldBlock,
                 format!("agentvfs: branch '{branch}' changed during runtime checkpoint"),
             ));
+        }
+        if profile {
+            eprintln!("agentvfs-profile publish cas_us={}", cas_started.elapsed().as_micros());
         }
         Ok(CommitPublication { root: tree, commit })
     }

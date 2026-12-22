@@ -21,7 +21,7 @@ use agentvfs::sandbox_runtime::{
     RuntimeError, RuntimeRequest, RuntimeResponse, SandboxHandle, SandboxId, StoreConsistent,
     SwapProofFailure, RUNTIME_PROTOCOL_VERSION,
 };
-use agentvfs::sandbox_runtime_process::{process_identity, ProcessRecord};
+use agentvfs::sandbox_runtime_process::{process_identity, ProcessRecord, ProcessStateStore};
 use serde_json::json;
 
 /// All service test artifacts live under the mandated Phase 1 evidence root.
@@ -398,6 +398,7 @@ struct TestBackendState {
     live_after_observer_gate: Option<BlockGate>,
     pending_artifact_override: Option<PendingArtifactState>,
     fork_children: Option<Vec<agentvfs::sandbox_runtime::ChildForkOutcome>>,
+    start_process_update: Option<Vec<ProcessRecord>>,
 }
 
 pub struct TestBackend {
@@ -430,6 +431,7 @@ impl TestBackend {
                 live_after_observer_gate: None,
                 pending_artifact_override: None,
                 fork_children: None,
+                start_process_update: None,
             }),
         }
     }
@@ -500,6 +502,10 @@ impl TestBackend {
 
     pub fn set_restore_failure(&self, error: Option<RuntimeError>) {
         lock(&self.state).restore_failure = error;
+    }
+
+    pub fn set_start_process_update(&self, processes: Vec<ProcessRecord>) {
+        lock(&self.state).start_process_update = Some(processes);
     }
 
     pub fn set_fork_children(&self, outcomes: Vec<agentvfs::sandbox_runtime::ChildForkOutcome>) {
@@ -615,6 +621,13 @@ impl SandboxBackend for TestBackend {
     }
 
     fn start(&self, call: &BackendCall<'_>) -> Result<BackendStartOutcome, RuntimeError> {
+        if let Some(processes) = lock(&self.state).start_process_update.take() {
+            let store = ProcessStateStore::in_dir(&call.paths.state_dir);
+            let mut record = store.read().expect("read start process update").expect("created state");
+            record.processes = processes;
+            record.touch();
+            store.write(&record).expect("write start process update");
+        }
         self.enter(CallKind::Start, call, None)?;
         Ok(BackendStartOutcome {
             processes: self.processes(),

@@ -644,7 +644,14 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
                         return Ok(());
                     }
                 }
+                let land_started = std::time::Instant::now();
                 let h = capture.land(&mut store)?;
+                if std::env::var_os("AGENTVFS_RUNTIME_PROFILE").is_some_and(|value| value == "1") {
+                    eprintln!(
+                        "agentvfs-profile memsnap land total_us={}",
+                        land_started.elapsed().as_micros()
+                    );
+                }
                 println!("landed {h}");
             }
         }
@@ -1161,6 +1168,8 @@ fn spawn_fc_prefetch(
 /// (1-based, the pair order) and adds one SERVED_CHILD rollup line per
 /// child — the fork harness's per-child served_bytes source when one
 /// serve process owns the family; the single-pair lines are unchanged.
+/// `AGENTVFS_MEMSNAP_TIMING=1` adds independent SERVED_TIMING lines and
+/// threaded serves also emit them when each worker finishes.
 fn fc_serve_tail(
     stats: memserve_fc::FcServeStats,
     touched: &std::sync::Arc<std::sync::Mutex<memserve::TouchedSet>>,
@@ -1170,6 +1179,9 @@ fn fc_serve_tail(
     family: bool,
 ) -> Result<()> {
     for s in &stats.streams {
+        if std::env::var_os("AGENTVFS_MEMSNAP_TIMING").is_some_and(|value| value == "1") {
+            println!("{}", memserve_fc::served_timing(s));
+        }
         if family {
             println!(
                 "SERVED_PEER role={} faults={} pages={} bytes={} extents={} child={}",
@@ -1436,6 +1448,11 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 hints_file.as_deref(),
                 &mut log,
             )?;
+            let chunks = if socks.len() > 1 {
+                memserve::cached_chunks(chunks, memserve::FAMILY_PAGE_CACHE_PAGES)
+            } else {
+                chunks
+            };
             // Phase 11: the touched-set recorder (written as the thint
             // record when the serve returns). The prefetch thread spawns
             // before the serve — its warm rides the wait for the

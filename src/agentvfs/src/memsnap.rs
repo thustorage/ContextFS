@@ -1026,7 +1026,7 @@ pub(crate) fn resolve_manifest(
 }
 
 /// Read-only access to a memory-record store or one layer of a layered store.
-pub trait MemoryRecordReader {
+pub trait MemoryRecordReader: Sync {
     fn read_memory_record(&self, tag: &[u8], hash: &Hash) -> Result<Vec<u8>>;
     fn read_memory_record_raw(&self, hash: &Hash) -> Result<Vec<u8>>;
     fn contains_memory_record(&self, hash: &Hash) -> bool;
@@ -1332,16 +1332,7 @@ pub fn memory_closure_records(
 /// whose memory is incomplete is a loud error: callers must never publish
 /// a commit naming it.
 pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> Result<usize> {
-    let mut all: std::collections::BTreeSet<Hash> = std::collections::BTreeSet::new();
-    for anchor in refs {
-        let live = manifest_gc_live(
-            &mut |h: &Hash| store.read_memory_record(MMAN_TAG, h),
-            anchor,
-        )?;
-        all.extend(live);
-    }
-    all.insert(zero_chunk_hash());
-    for hash in &all {
+    fn verify_record(store: &dyn MemoryRecordReader, hash: &Hash) -> Result<()> {
         let raw = store.read_memory_record_raw(hash)?;
         let (tag, body) = closure_record_from_raw(&raw)?;
         if !is_mem_closure_tag(&tag) {
@@ -1358,6 +1349,53 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
                 crate::hash::hash_to_hex(hash)
             )));
         }
+        Ok(())
+    }
+
+    let mut all: std::collections::BTreeSet<Hash> = std::collections::BTreeSet::new();
+    for anchor in refs {
+        let live = manifest_gc_live(
+            &mut |h: &Hash| store.read_memory_record(MMAN_TAG, h),
+            anchor,
+        )?;
+        all.extend(live);
+    }
+    all.insert(zero_chunk_hash());
+    let hashes: Vec<Hash> = all.iter().copied().collect();
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(8)
+        .min(hashes.len());
+    if workers <= 1 {
+        for hash in &hashes {
+            verify_record(store, hash)?;
+        }
+        return Ok(all.len());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut results = std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            let hashes = &hashes;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(hash) = hashes.get(index) else {
+                    break;
+                };
+                if tx.send((index, verify_record(store, hash))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        rx.into_iter().collect::<Vec<_>>()
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    for (_, result) in results {
+        result?;
     }
     Ok(all.len())
 }

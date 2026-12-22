@@ -2490,6 +2490,7 @@ fn fc_family_serve_prints_served_child_lines() {
             "--backend-sock", &path("fam-c2.back").to_string_lossy(),
         ])
         .env("AGENTVFS_FC_SERVE_THREADS", "1")
+        .env("AGENTVFS_MEMSNAP_TIMING", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2567,6 +2568,31 @@ fn fc_family_serve_prints_served_child_lines() {
         assert!(stdout.contains(want), "missing '{want}': {stdout}");
     }
     assert!(stdout.contains("TOUCHED "), "{stdout}");
+    let timings: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("SERVED_TIMING "))
+        .collect();
+    assert_eq!(timings.len(), 8, "{stdout}");
+    assert_eq!(
+        timings
+            .iter()
+            .filter(|line| line.contains("first_fault_us=none"))
+            .count(),
+        6,
+        "{stdout}"
+    );
+    assert!(
+        timings
+            .iter()
+            .filter(|line| !line.contains("first_fault_us=none"))
+            .all(|line| !line.contains("first_fault_fill_us=none")
+                && line
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("fill_calls="))
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .is_some_and(|calls| calls > 0)),
+        "{stdout}"
+    );
 
     for (memfd, map_fc, map_be, uffd_fc, uffd_be) in res {
         unsafe {

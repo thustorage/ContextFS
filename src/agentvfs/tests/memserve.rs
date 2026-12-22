@@ -14,8 +14,8 @@ use agentvfs::memsnap::{
     MANIFEST_VERSION_BITMAP,
 };
 use agentvfs::memserve::{
-    clawback, inject_register_uffd, load_manifest, parse_memfd_vmas, serve_loop, ChunkSource,
-    FetchingChunks, LocalChunks, ServeFetchStats, shared_chunks,
+    cached_chunks, clawback, inject_register_uffd, load_manifest, parse_memfd_vmas, serve_loop,
+    ChunkSource, FetchingChunks, LocalChunks, ServeFetchStats, shared_chunks,
 };
 use agentvfs::pack_store::MemStore;
 
@@ -89,6 +89,23 @@ fn memfd_page_array(npages: usize) -> (RawFd, *mut u8) {
     };
     assert_ne!(p, libc::MAP_FAILED);
     (fd, p as *mut u8)
+}
+
+#[test]
+fn family_page_cache_reuses_decoded_pages() {
+    let (_dir, store, _mh, manifest) = fixture();
+    let chunks = cached_chunks(shared_chunks(LocalChunks::new(store)), 64);
+    let first = manifest.blocks[0].page_hashes[0];
+    let second = manifest.blocks[0].page_hashes[2];
+    for (hash, fill) in [(first, 0xAA), (first, 0xAA), (second, 0xBB), (second, 0xBB)] {
+        let mut buf = vec![0u8; PAGE];
+        chunks.page_into(&hash, &mut buf).expect("cached page");
+        assert_eq!(buf, page(fill));
+    }
+    assert_eq!(chunks.page_cache_stats(), Some((2, 2)));
+    let mut short = vec![0u8; PAGE / 2];
+    assert!(chunks.page_into(&first, &mut short).is_err());
+    assert_eq!(chunks.page_cache_stats(), Some((2, 2)));
 }
 
 #[test]

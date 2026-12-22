@@ -1152,29 +1152,48 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
         OperationBody::Status,
     ))));
     assert_eq!(intent_status.state, SandboxState::Preparing);
-    let rejected = handle("sb-start-reject", 1);
-    let mut rejected_cfg = child_config(&parent_config, dir.path(), 3, 0);
-    rejected_cfg.execution_seed = Some(root_target.clone());
+    let warm = handle("sb-warm-start", 1);
+    let mut warm_cfg = child_config(&parent_config, dir.path(), 3, 0);
+    warm_cfg.execution_seed = Some(root_target.clone());
     expect_lifecycle(expect_ok(service.handle_request(request(
-        "execution-start-reject-create",
-        &rejected,
+        "execution-warm-start-create",
+        &warm,
         OperationBody::Create {
-            config: Box::new(rejected_cfg),
+            config: Box::new(warm_cfg),
         },
     ))));
-    let start_error = expect_error(service.handle_request(request(
-        "execution-start-reject",
-        &rejected,
+    let warm_start = expect_lifecycle(expect_ok(service.handle_request(request(
+        "execution-warm-start",
+        &warm,
         OperationBody::Start,
-    )));
-    assert!(matches!(start_error, RuntimeError::NotImplemented { .. }));
-    let rejected_status = expect_status(expect_ok(service.handle_request(request(
-        "execution-start-reject-status",
-        &rejected,
-        OperationBody::Status,
     ))));
-    assert_eq!(rejected_status.state, SandboxState::Preparing);
-    stop_sandbox(&service, "execution-start-reject-stop", &rejected);
+    assert_eq!(warm_start.state, SandboxState::Running);
+    assert_eq!(warm_start.timings.fc_spawn_us, 0);
+    assert_eq!(warm_start.timings.guest_ready_us, 0);
+    assert!(warm_start.timings.instance_start_us > 0);
+    assert!(warm_start.timings.total_us < 100_000);
+    let (warm_fifo, warm_log, _) = fc_guest_paths(&state_dir, "sb-warm-start");
+    let mut warm_scanner = send_child_go(&warm_fifo, &warm_log, &quiesce, 1);
+    guest_ping(&warm_fifo, &mut warm_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &warm_fifo,
+            &mut warm_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "PARENT_ROOT_V1"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &warm_fifo,
+            &mut warm_scanner,
+            "ROOT_RAM",
+            Duration::from_secs(10)
+        ),
+        "ROOT_RAM_V1"
+    );
+    stop_sandbox(&service, "execution-warm-start-stop", &warm);
     for (name, index, warm) in [("cold", 4, 0), ("pool", 5, 1)] {
         let failed = handle(&format!("sb-prepare-fail-{name}"), 1);
         let mut failed_cfg = child_config(&parent_config, dir.path(), index, 0);
@@ -1762,6 +1781,208 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
             "family_serve": family_identity,
             "fork_timings_us": fork.timings_us,
             "diff_fork_timings_us": diff_fork.timings_us,
+        }),
+    );
+}
+
+#[test]
+fn real_kvm_execution_family_reused_across_fork_batches() {
+    use std::os::unix::fs::MetadataExt;
+
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("frb");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let parent_config = build_parent_config(
+        &env,
+        &dir,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    let state_dir = dir.join("state");
+    let backend = Arc::new(FirecrackerBackend::new());
+    let service = open_service(&state_dir, backend);
+    let parent = handle("sb-parent", 1);
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "p-create",
+        &parent,
+        OperationBody::Create {
+            config: Box::new(parent_config.clone()),
+        },
+    ))));
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "p-start",
+        &parent,
+        OperationBody::Start,
+    ))));
+    let (p_fifo, p_log, _) = fc_guest_paths(&state_dir, "sb-parent");
+    wait_guest_ready(&p_log, Duration::from_secs(20));
+    let mut p_scanner = LogScanner::from_end(&p_log);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/batch.txt",
+        "BATCH_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "BATCH_RAM",
+        "BATCH_RAM_VALUE",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "p-root", &parent);
+    let root_manifest = root.manifest.expect("root manifest");
+    let target = child_checkpoint_ref(
+        root.commit.expect("root commit"),
+        root_manifest,
+        1,
+    );
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+    let seed_front = parent_config
+        .sandbox_dir
+        .join(format!("fs-{}", &hash_to_hex(&root_manifest)[..16]))
+        .join("c0")
+        .join("srv.sock");
+    let mut expected_serve = None;
+    let mut expected_identity = None;
+    let mut batch_timings = Vec::new();
+
+    for batch in 0..2 {
+        let id = format!("sb-batch-{batch}");
+        let child = handle(&id, 1);
+        let mut config = child_config(&parent_config, dir.path(), 40 + batch, 0);
+        config.execution_seed = Some(target.clone());
+        expect_lifecycle(expect_ok(service.handle_request(request(
+            &format!("batch-{batch}-create"),
+            &child,
+            OperationBody::Create {
+                config: Box::new(config.clone()),
+            },
+        ))));
+        let seed_pins: Vec<PathBuf> = runtime_pin_files(&parent_config.store.join("pins"))
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("runtime-seed-"))
+            })
+            .collect();
+        assert_eq!(seed_pins.len(), 1, "one live seed pin protects reuse");
+        assert!(pin_live_locked(&seed_pins[0]));
+        let serve_identity = process_record_identity(&state_dir, &id, "serve");
+        let fork = fork_children(
+            &service,
+            &format!("batch-{batch}-fork"),
+            &parent,
+            &target,
+            std::slice::from_ref(&child),
+        );
+        let family = fork.family_serve.clone().expect("execution family");
+        assert_eq!(fork.children[0].timings.snapshot_load_us, 0);
+        if let Some(expected) = &expected_serve {
+            assert_eq!(&family.serve_id, expected);
+        } else {
+            expected_serve = Some(family.serve_id.clone());
+        }
+        if let Some(expected) = &expected_identity {
+            assert_eq!(&serve_identity, expected, "family process must be reused");
+        } else {
+            expected_identity = Some(serve_identity);
+        }
+        let child_front = config.socket_dir.join("srv.sock");
+        assert_eq!(
+            fs::metadata(&child_front).expect("child listener").ino(),
+            fs::metadata(&seed_front).expect("seed listener").ino(),
+            "batch {batch} must reuse pair index zero"
+        );
+        let (fifo, log, _) = fc_guest_paths(&state_dir, &id);
+        let mut scanner = send_child_go(&fifo, &log, &quiesce, 1);
+        guest_ping(&fifo, &mut scanner, Duration::from_secs(10));
+        assert_eq!(
+            guest_read(&fifo, &mut scanner, "/batch.txt", Duration::from_secs(10)),
+            "BATCH_ROOT"
+        );
+        assert_eq!(
+            guest_ram_get(&fifo, &mut scanner, "BATCH_RAM", Duration::from_secs(10)),
+            "BATCH_RAM_VALUE"
+        );
+        batch_timings.push(json!({
+            "create": "execution preload",
+            "fork_wall_us": fork.timings_us,
+            "backend_us": fork.children[0].load_us,
+            "child": fork.children[0].timings,
+        }));
+        stop_sandbox(&service, &format!("batch-{batch}-stop"), &child);
+        assert!(matches!(
+            observe_process(&serve_identity),
+            Ok(ProcessObservation::Running { .. })
+        ));
+        assert!(pin_live_locked(&seed_pins[0]));
+        let execution_pins: Vec<PathBuf> = runtime_pin_files(&parent_config.store.join("pins"))
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("runtime-execution-"))
+            })
+            .collect();
+        assert!(
+            execution_pins.is_empty(),
+            "stopped children must not accumulate duplicate pins: {execution_pins:?}"
+        );
+        let family_pins: Vec<PathBuf> = runtime_pin_files(&parent_config.store.join("pins"))
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("runtime-family-seed-"))
+            })
+            .collect();
+        assert_eq!(family_pins.len(), 1);
+        assert!(pin_live_locked(&family_pins[0]));
+        let owner_count = fs::read_dir(parent_config.sandbox_dir.join("target-pins"))
+            .expect("read family pin owner directory")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("runtime-family-seed-"))
+            })
+            .count();
+        assert_eq!(owner_count, 1, "family pin owner must be crash-discoverable");
+        guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+    }
+
+    stop_sandbox(&service, "p-stop", &parent);
+    assert_no_workdir_processes(&dir);
+    assert!(wait_until(Duration::from_secs(5), || {
+        runtime_pin_files(&parent_config.store.join("pins"))
+            .into_iter()
+            .all(|path| {
+                !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("runtime-seed-") || name.starts_with("runtime-family-seed-")
+                    })
+            })
+    }));
+    dir.finish(
+        "execution-family-two-batches",
+        json!({
+            "test": "real_kvm_execution_family_reused_across_fork_batches",
+            "family_serve": expected_serve,
+            "batches": batch_timings,
         }),
     );
 }

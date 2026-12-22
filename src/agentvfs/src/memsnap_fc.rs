@@ -465,8 +465,13 @@ impl DeferredSplit {
     /// and the commit. A land-phase error leaves any partial appends
     /// torn-tail-safe by the store's existing rules.
     pub fn land(self, store: &mut MemStore) -> Result<Hash> {
+        let profile = std::env::var_os("AGENTVFS_RUNTIME_PROFILE").is_some_and(|value| value == "1");
+        let epoch_started = std::time::Instant::now();
         let _epoch = store.begin_append_epoch()?;
+        let epoch_us = epoch_started.elapsed().as_micros();
+        let replay_started = std::time::Instant::now();
         replay_deferred(store, &self.deferred)?;
+        let replay_us = replay_started.elapsed().as_micros();
         store.write_record(CHUNK_TAG, &zero_chunk_body())?;
         store.write_record(MTAIL_TAG, &self.recs.tbody)?;
         // p112: the landed manifest's reachability edge, BEFORE the commit —
@@ -474,9 +479,18 @@ impl DeferredSplit {
         // closed (GC refuses); the reverse order would lose the RAM half
         // silently. fs_root rides SplitRecords: a v4 body is not dense-
         // decodable, and land never needs to read it back.
+        let anchor_started = std::time::Instant::now();
         store.note_mem_anchor(&self.recs.fs_root, &self.recs.mhash)?;
+        let anchor_us = anchor_started.elapsed().as_micros();
         store.write_record(MMAN_TAG, &self.recs.mbody)?;
+        let commit_started = std::time::Instant::now();
         store.commit()?;
+        if profile {
+            eprintln!(
+                "agentvfs-profile memsnap land epoch_us={epoch_us} replay_us={replay_us} anchor_us={anchor_us} commit_us={}",
+                commit_started.elapsed().as_micros()
+            );
+        }
         Ok(self.recs.mhash)
     }
 }

@@ -127,6 +127,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::error::{CasError, Result};
 use crate::hash::Hash;
@@ -784,6 +785,59 @@ pub struct StreamStats {
     /// UFFDIO fills issued (Phase 11 readahead): a per-page fill counts as
     /// an extent of 1, so faults == extents under `--readahead 0`.
     pub extents_served: u64,
+    pub handshake_us: u64,
+    pub first_fault_us: Option<u64>,
+    pub first_fault_fill_us: Option<u64>,
+    pub fill_calls: u64,
+    pub fill_time_us: u64,
+    pub max_fill_us: u64,
+    pub done_us: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+fn timing_enabled() -> bool {
+    std::env::var_os("AGENTVFS_MEMSNAP_TIMING").is_some_and(|value| value == "1")
+}
+
+/// `_us` timestamps are relative to the serve process start, including idle
+/// time between fork batches. Cache counters are cumulative for that process,
+/// not per-stream measurements.
+pub fn served_timing(stats: &StreamStats) -> String {
+    let optional = |value: Option<u64>| {
+        value.map_or_else(|| "none".to_string(), |value| value.to_string())
+    };
+    format!(
+        "SERVED_TIMING role={} child={} handshake_us={} first_fault_us={} first_fault_fill_us={} fill_calls={} fill_time_us={} max_fill_us={} done_us={} cache_hits={} cache_misses={}",
+        stats.role,
+        stats.child + 1,
+        stats.handshake_us,
+        optional(stats.first_fault_us),
+        optional(stats.first_fault_fill_us),
+        stats.fill_calls,
+        stats.fill_time_us,
+        stats.max_fill_us,
+        stats.done_us,
+        stats.cache_hits,
+        stats.cache_misses
+    )
+}
+
+fn record_fill_timing(
+    stats: &mut StreamStats,
+    started: Option<Instant>,
+    first_fault: Option<Instant>,
+) {
+    let Some(started) = started else {
+        return;
+    };
+    let elapsed = started.elapsed().as_micros() as u64;
+    stats.fill_calls += 1;
+    stats.fill_time_us += elapsed;
+    stats.max_fill_us = stats.max_fill_us.max(elapsed);
+    if let Some(first_fault) = first_fault {
+        stats.first_fault_fill_us = Some(first_fault.elapsed().as_micros() as u64);
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -822,6 +876,8 @@ struct Stream {
     uffd: RawFd,
     regions: Vec<RegionMapping>,
     stats: StreamStats,
+    started: Instant,
+    timing: bool,
 }
 
 impl Drop for Stream {
@@ -832,6 +888,9 @@ impl Drop for Stream {
 
 impl Stream {
     fn end(mut self) -> StreamStats {
+        if self.timing {
+            self.stats.done_us = self.started.elapsed().as_micros() as u64;
+        }
         std::mem::take(&mut self.stats)
     }
 }
@@ -1096,6 +1155,8 @@ pub fn serve_fc_serial(
     log: &mut dyn FnMut(&str),
 ) -> Result<FcServeStats> {
     crate::census::init("mm");
+    let serve_started = Instant::now();
+    let timing = timing_enabled();
     let mut pendings: Vec<Pending> = Vec::new();
     let mut streams: Vec<Stream> = Vec::new();
     let mut done: Vec<StreamStats> = Vec::new();
@@ -1262,8 +1323,15 @@ pub fn serve_fc_serial(
                         regions,
                         stats: StreamStats {
                             role: pending.role,
+                            handshake_us: if timing {
+                                serve_started.elapsed().as_micros() as u64
+                            } else {
+                                0
+                            },
                             ..Default::default()
                         },
+                        started: serve_started,
+                        timing,
                     });
                 }
                 Err(CasError::Io(e)) => {
@@ -1318,6 +1386,11 @@ pub fn serve_fc_serial(
                     continue;
                 }
                 let addr = u64::from_ne_bytes(msg[16..24].try_into().expect("8 bytes"));
+                let first_fault = (timing && streams[i].stats.first_fault_us.is_none()).then(|| {
+                    streams[i].stats.first_fault_us =
+                        Some(streams[i].started.elapsed().as_micros() as u64);
+                    Instant::now()
+                });
                 // Hugetlbfs streams fill whole granules (the handshake's
                 // page_size, carried on the region); the 4 KiB extent path
                 // below is unchanged for anon/shmem guest RAM.
@@ -1341,12 +1414,14 @@ pub fn serve_fc_serial(
                             t.mark_linear(s);
                         }
                     }
+                    let fill_started = timing.then(Instant::now);
                     let __fill_t = crate::census::mm_timer();
                     let __filled = fill_granule(streams[i].uffd, &fill, manifest, &chunks)?;
                     __fill_t.done(
                         __filled.map(|(p, _)| p).unwrap_or(0),
                         __filled.map(|(_, b)| b).unwrap_or(0),
                     );
+                    record_fill_timing(&mut streams[i].stats, fill_started, first_fault);
                     if let Some((pages, bytes)) = __filled {
                         streams[i].stats.pages_served += pages;
                         streams[i].stats.bytes_served += bytes;
@@ -1368,12 +1443,14 @@ pub fn serve_fc_serial(
                         t.mark_linear(s);
                     }
                 }
+                let fill_started = timing.then(Instant::now);
                 let __fill_t = crate::census::mm_timer();
                 let __filled = fill_extent(streams[i].uffd, &fill, manifest, &chunks)?;
                 __fill_t.done(
                     __filled.map(|(p, _)| p).unwrap_or(0),
                     __filled.map(|(_, b)| b).unwrap_or(0),
                 );
+                record_fill_timing(&mut streams[i].stats, fill_started, first_fault);
                 if let Some((pages, bytes)) = __filled {
                     streams[i].stats.pages_served += pages;
                     streams[i].stats.bytes_served += bytes;
@@ -1728,6 +1805,8 @@ struct StreamWorker {
     /// pair with the worker's Acquire loads.
     stop: Arc<AtomicBool>,
     tx: Sender<WorkerDone>,
+    started: Instant,
+    timing: bool,
 }
 
 /// The coordinator's side of an established stream: the handshake conn
@@ -1771,7 +1850,14 @@ impl StreamWorker {
         let _ = tx.send(done);
     }
 
-    fn done(&self, stats: StreamStats, error: Option<CasError>) -> WorkerDone {
+    fn done(&self, mut stats: StreamStats, error: Option<CasError>) -> WorkerDone {
+        if self.timing {
+            stats.done_us = self.started.elapsed().as_micros() as u64;
+            if let Some((hits, misses)) = self.chunks.page_cache_stats() {
+                stats.cache_hits = hits;
+                stats.cache_misses = misses;
+            }
+        }
         WorkerDone {
             id: self.id,
             child: self.child,
@@ -1820,6 +1906,11 @@ impl StreamWorker {
         let mut stats = StreamStats {
             role: self.role,
             child: self.child,
+            handshake_us: if self.timing {
+                self.started.elapsed().as_micros() as u64
+            } else {
+                0
+            },
             ..Default::default()
         };
         loop {
@@ -1903,6 +1994,10 @@ impl StreamWorker {
                     continue;
                 }
                 let addr = u64::from_ne_bytes(msg[16..24].try_into().expect("8 bytes"));
+                let first_fault = (self.timing && stats.first_fault_us.is_none()).then(|| {
+                    stats.first_fault_us = Some(self.started.elapsed().as_micros() as u64);
+                    Instant::now()
+                });
                 // Hugetlbfs streams fill whole granules (the handshake's
                 // page_size, carried on the region); the 4 KiB extent path
                 // below is unchanged for anon/shmem guest RAM.
@@ -1937,6 +2032,7 @@ impl StreamWorker {
                             t.mark_linear(s);
                         }
                     }
+                    let fill_started = self.timing.then(Instant::now);
                     let __fill_t = crate::census::mm_timer();
                     let __filled = fill_granule(self.uffd.0, &fill, &self.manifest, &self.chunks);
                     let __filled = match __filled {
@@ -1947,6 +2043,7 @@ impl StreamWorker {
                         __filled.map(|(p, _)| p).unwrap_or(0),
                         __filled.map(|(_, b)| b).unwrap_or(0),
                     );
+                    record_fill_timing(&mut stats, fill_started, first_fault);
                     if let Some((pages, bytes)) = __filled {
                         if let (Some(endpoint), Some((slot, echo_pages))) =
                             (&self.echo, granule_echo_span(&self.manifest, &fill))
@@ -1985,6 +2082,7 @@ impl StreamWorker {
                         t.mark_linear(s);
                     }
                 }
+                let fill_started = self.timing.then(Instant::now);
                 let __fill_t = crate::census::mm_timer();
                 let __filled = fill_extent(self.uffd.0, &fill, &self.manifest, &self.chunks);
                 let __filled = match __filled {
@@ -1995,6 +2093,7 @@ impl StreamWorker {
                     __filled.map(|(p, _)| p).unwrap_or(0),
                     __filled.map(|(_, b)| b).unwrap_or(0),
                 );
+                record_fill_timing(&mut stats, fill_started, first_fault);
                 if let Some((pages, bytes)) = __filled {
                     if let (Some(endpoint), FillExtent::Copy { slot, pages: echo_pages, .. }) =
                         (&self.echo, &fill)
@@ -2134,6 +2233,8 @@ pub fn serve_fc_family(
     log: &mut dyn FnMut(&str),
 ) -> Result<FcServeStats> {
     crate::census::init("mm");
+    let serve_started = Instant::now();
+    let timing = timing_enabled();
     let family = listeners.iter().map(|(c, _, _)| *c).max().unwrap_or(0) + 1;
     // 1-based `c{i} ` prefix in family mode; the single-pair wrapper
     // (family == 1) logs the p116 lines verbatim.
@@ -2175,6 +2276,9 @@ pub fn serve_fc_family(
                 error,
             } = done;
             streams[id] = None; // the conn's liveness job is over
+            if timing {
+                log(&served_timing(&stats));
+            }
             log(&format!(
                 "{}{} stream ended (faults={} pages={} bytes={})",
                 tag(child),
@@ -2424,6 +2528,8 @@ pub fn serve_fc_family(
                         faults: Arc::clone(&faults),
                         stop,
                         tx: tx.clone(),
+                        started: serve_started,
+                        timing,
                     };
                     if let Err(e) = worker.spawn() {
                         // The worker (and its uffd) dropped with the spawn

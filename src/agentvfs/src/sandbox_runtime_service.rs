@@ -1229,6 +1229,9 @@ fn write_operation_record(
 
 fn mark_failed(slot: &SandboxSlot) {
     let mut inner = lock_unpoisoned(&slot.inner);
+    if let Ok(Some(record)) = slot.store.read() {
+        inner.processes = record.processes;
+    }
     inner.state = SandboxState::Failed;
     let _ = persist_slot(slot, &inner);
 }
@@ -2078,11 +2081,6 @@ impl RuntimeService {
     ) -> Result<Receipt, RuntimeError> {
         let before = lock_unpoisoned(&slot.inner).clone();
         let (config, paths) = self.config_and_paths(slot, OperationKind::Start)?;
-        if config.execution_seed.is_some() {
-            return Err(RuntimeError::NotImplemented {
-                feature: "Start for an execution-seed intent; resume it with Fork".into(),
-            });
-        }
         let call = BackendCall {
             op_id: &request.op_id,
             handle: &slot.handle,

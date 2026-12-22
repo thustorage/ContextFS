@@ -675,6 +675,9 @@ pub trait ChunkSource {
         let _ = (min_span_records, hints);
         Ok(None)
     }
+    fn page_cache_stats(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// The shared resolver: one Arc shared by the serve thread (per fault),
@@ -687,6 +690,97 @@ pub type SharedChunks = Arc<dyn ChunkSource + Send + Sync>;
 
 pub fn shared_chunks<C: ChunkSource + Send + Sync + 'static>(c: C) -> SharedChunks {
     Arc::new(c)
+}
+
+pub const FAMILY_PAGE_CACHE_PAGES: usize = 2048;
+const PAGE_CACHE_SHARDS: usize = 64;
+
+struct PageCacheChunks {
+    inner: SharedChunks,
+    shards: Vec<Mutex<HashMap<Hash, Arc<[u8]>>>>,
+    shard_capacities: Vec<usize>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+pub fn cached_chunks(inner: SharedChunks, pages: usize) -> SharedChunks {
+    if pages == 0 {
+        return inner;
+    }
+    Arc::new(PageCacheChunks {
+        inner,
+        shards: (0..PAGE_CACHE_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect(),
+        shard_capacities: (0..PAGE_CACHE_SHARDS)
+            .map(|index| pages / PAGE_CACHE_SHARDS + usize::from(index < pages % PAGE_CACHE_SHARDS))
+            .collect(),
+        hits: AtomicU64::new(0),
+        misses: AtomicU64::new(0),
+    })
+}
+
+impl PageCacheChunks {
+    fn shard_index(&self, hash: &Hash) -> usize {
+        u64::from_le_bytes(hash.0[..8].try_into().expect("hash prefix")) as usize
+            % self.shards.len()
+    }
+
+    fn shard(&self, hash: &Hash) -> &Mutex<HashMap<Hash, Arc<[u8]>>> {
+        &self.shards[self.shard_index(hash)]
+    }
+}
+
+impl ChunkSource for PageCacheChunks {
+    fn chunk(&self, h: &Hash) -> Result<Vec<u8>> {
+        self.inner.chunk(h)
+    }
+
+    fn page_into(&self, h: &Hash, buf: &mut [u8]) -> Result<()> {
+        if buf.len() != PAGE_SIZE as usize {
+            return self.inner.page_into(h, buf);
+        }
+        if let Some(page) = self.shard(h).lock().unwrap().get(h).cloned() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            buf.copy_from_slice(&page);
+            return Ok(());
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let mut page = vec![0u8; PAGE_SIZE as usize];
+        self.inner.page_into(h, &mut page)?;
+        buf.copy_from_slice(&page);
+        let capacity = self.shard_capacities[self.shard_index(h)];
+        if capacity == 0 {
+            return Ok(());
+        }
+        let mut shard = self.shard(h).lock().unwrap();
+        if shard.len() >= capacity && !shard.contains_key(h) {
+            if let Some(evicted) = shard.keys().next().copied() {
+                shard.remove(&evicted);
+            }
+        }
+        shard.insert(*h, Arc::from(page));
+        Ok(())
+    }
+
+    fn resolve_local(&self, h: &Hash) -> Result<Option<Vec<u8>>> {
+        self.inner.resolve_local(h)
+    }
+
+    fn store_mut(&self) -> StoreMut<'_> {
+        self.inner.store_mut()
+    }
+
+    fn prefetch_runs(&self, min_span_records: usize, hints: Option<&[Hash]>) -> Result<Option<PrefetchStats>> {
+        self.inner.prefetch_runs(min_span_records, hints)
+    }
+
+    fn page_cache_stats(&self) -> Option<(u64, u64)> {
+        Some((
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        ))
+    }
 }
 
 /// Local store only — the Phase 9b behavior bit-for-bit. p114: the store

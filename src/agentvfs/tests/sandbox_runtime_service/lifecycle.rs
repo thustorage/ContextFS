@@ -711,3 +711,41 @@ fn backend_failure_transitions_to_failed_and_recovers() {
     ))));
     assert_eq!(status.state, SandboxState::Stopped);
 }
+
+
+#[test]
+fn failed_start_uses_latest_backend_process_records() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("start-latest-processes");
+    let config = fs_only_config(&dir);
+    let shared_serve = TestBackend::self_process_record("serve", "serve");
+    let backend = Arc::new(TestBackend::with_processes(vec![shared_serve]));
+    let service = open_service(&dir, backend.clone());
+    let sandbox = handle("sb-latest-processes", 1);
+    expect_ok(service.handle_request(create_request("create", &sandbox, &config)));
+    backend.set_start_process_update(Vec::new());
+    backend.fail_next(
+        CallKind::Start,
+        RuntimeError::InvalidRequest {
+            reason: "injected start failure".into(),
+        },
+    );
+    assert!(matches!(
+        expect_error(service.handle_request(request("start", &sandbox, OperationBody::Start))),
+        RuntimeError::InvalidRequest { .. }
+    ));
+    let state_file = find_state_file(&dir.join("state"));
+    let record = agentvfs::sandbox_runtime_process::ProcessStateStore::in_dir(
+        state_file.parent().expect("state parent"),
+    )
+    .read()
+    .expect("read latest state")
+    .expect("state exists");
+    assert!(record.processes.is_empty(), "{:?}", record.processes);
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "status",
+        &sandbox,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Failed);
+}

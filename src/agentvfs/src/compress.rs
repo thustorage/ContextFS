@@ -180,21 +180,30 @@ fn decompress_unit(h: &Header, body: &[u8], i: usize) -> Result<Vec<u8>> {
     .map_err(|e| CasError::Corrupt(format!("c-record: unit {i} decompress: {e}")))
 }
 
-/// Decode a whole c-record body to its plaintext body.
-pub fn decode(body: &[u8]) -> Result<Vec<u8>> {
+/// Decode a whole c-record body with `prefix` before its plaintext body.
+pub fn decode_with_prefix(body: &[u8], prefix: &[u8]) -> Result<Vec<u8>> {
     let h = parse_header(body)?;
-    let mut out = Vec::with_capacity(h.plain_len as usize);
+    let capacity = prefix.len().checked_add(h.plain_len as usize).ok_or_else(|| {
+        CasError::Corrupt("c-record: decoded length exceeds address space".into())
+    })?;
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(prefix);
     for i in 0..h.offsets.len() - 1 {
         out.extend_from_slice(&decompress_unit(&h, body, i)?);
     }
-    if out.len() as u64 != h.plain_len {
+    if (out.len() - prefix.len()) as u64 != h.plain_len {
         return Err(CasError::Corrupt(format!(
             "c-record: decoded {} bytes, header says {}",
-            out.len(),
+            out.len() - prefix.len(),
             h.plain_len
         )));
     }
     Ok(out)
+}
+
+/// Decode a whole c-record body to its plaintext body.
+pub fn decode(body: &[u8]) -> Result<Vec<u8>> {
+    decode_with_prefix(body, &[])
 }
 
 /// Ranged decode: fill `buf` with plaintext `[offset, offset+buf.len())`;
@@ -253,6 +262,13 @@ mod tests {
         let c = encode_with(&data, ALGO_LZ4).expect("compressible");
         assert_eq!(c[8], ALGO_LZ4);
         assert_eq!(decode(&c).unwrap(), data);
+        let prefixed = decode_with_prefix(&c, b"chunk").unwrap();
+        assert_eq!(&prefixed[..5], b"chunk");
+        assert_eq!(&prefixed[5..], data);
+        assert_eq!(
+            blake3::hash(&prefixed),
+            blake3::hash(&[b"chunk".as_slice(), &data].concat())
+        );
         let mut buf = vec![0u8; 100_000];
         assert_eq!(decode_range(&c, 131_072, &mut buf).unwrap(), 900_000);
         assert_eq!(&buf[..], &data[131_072..231_072]);

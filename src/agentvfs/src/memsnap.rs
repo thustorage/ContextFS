@@ -1271,6 +1271,61 @@ fn closure_record_from_raw(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     }
 }
 
+fn closure_identity_from_record<'a>(
+    record: &crate::pack_store::MemRecordRef<'a>,
+) -> Result<(&'a [u8], Option<Vec<u8>>)> {
+    match crate::compress::plain_tag(record.tag) {
+        Some(plain) => Ok((
+            plain,
+            Some(crate::compress::decode_with_prefix(record.body, plain)?),
+        )),
+        None => Ok((record.tag, None)),
+    }
+}
+
+#[cfg(test)]
+mod closure_identity_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_and_prefixed_inputs_match_the_owned_identity() {
+        let mut body = PAGE_SIZE.to_le_bytes().to_vec();
+        body.extend_from_slice(&[0xab; PAGE_SIZE as usize]);
+        let plain = crate::pack_store::encode_mem_record(CHUNK_TAG, &body).unwrap();
+        let (ctag, cbody) =
+            crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
+                .expect("compressible page");
+        let compressed = crate::pack_store::encode_mem_record(&ctag, &cbody).unwrap();
+        for raw in [plain, compressed] {
+            let record = crate::pack_store::parse_mem_record_ref(&raw).unwrap();
+            let (owned_tag, owned_body) = crate::pack_store::parse_mem_record(&raw).unwrap();
+            assert_eq!(record.tag, owned_tag);
+            assert_eq!(record.body, owned_body);
+            assert_eq!(record.tag_body, [owned_tag, owned_body].concat());
+
+            let (tag, decoded) = closure_identity_from_record(&record).unwrap();
+            let identity = Hash(
+                *blake3::hash(decoded.as_deref().unwrap_or(record.tag_body)).as_bytes(),
+            );
+            let (plain_tag, plain_body) = closure_record_from_raw(&raw).unwrap();
+            assert_eq!(tag, plain_tag);
+            assert_eq!(identity, object_hash(&plain_tag, &plain_body));
+        }
+    }
+
+    #[test]
+    fn borrowed_parser_retains_checksum_and_framing_failures() {
+        let raw = crate::pack_store::encode_mem_record(CHUNK_TAG, &PAGE_SIZE.to_le_bytes())
+            .unwrap();
+        for index in [0, raw.len() - 1] {
+            let mut damaged = raw.clone();
+            damaged[index] ^= 1;
+            assert!(crate::pack_store::parse_mem_record_ref(&damaged).is_err());
+            assert!(crate::pack_store::parse_mem_record(&damaged).is_err());
+        }
+    }
+}
+
 /// Collect one snapshot's complete memory closure as identity-preserving
 /// records: the anchor mman, its mtail, its page chunks, and — through a
 /// v4 sparse parent chain — every ancestor layer's mman/mtail/chunks as
@@ -1358,7 +1413,8 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        let (tag, body) = closure_record_from_raw(&raw)?;
+        let record = crate::pack_store::parse_mem_record_ref(&raw)?;
+        let (tag, decoded) = closure_identity_from_record(&record)?;
         let hash_started = enabled.then(std::time::Instant::now);
         if let Some(started) = decode_started {
             profile.decode_us.fetch_add(
@@ -1366,14 +1422,16 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        if !is_mem_closure_tag(&tag) {
+        if !is_mem_closure_tag(tag) {
             return Err(corrupt(format!(
                 "memory closure: record {} carries tag '{}' outside the closure whitelist",
                 crate::hash::hash_to_hex(hash),
-                String::from_utf8_lossy(&tag)
+                String::from_utf8_lossy(tag)
             )));
         }
-        let identity = object_hash(&tag, &body);
+        let identity = Hash(
+            *blake3::hash(decoded.as_deref().unwrap_or(record.tag_body)).as_bytes(),
+        );
         if let Some(started) = hash_started {
             profile.hash_us.fetch_add(
                 started.elapsed().as_micros() as u64,

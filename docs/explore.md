@@ -817,6 +817,37 @@ Both B capture samples precede both A samples for root (1349.229/1361.941 versus
 
 Final correctness acceptance: pool-writer tests **6/6**, `memsnap_fc` **15/15**, complete agentvfs Rust suite **1591 passed/0 failed/13 ignored across 65 test binaries**, and workspace clippy with `-D warnings` exit 0 (three existing vendored diagnostics). The first complete-suite attempt hit the previously recorded root-guard injection race: the killer observed the capture process and killed FC before memsnap acquired its guest mapping, yielding `ChildExited` rather than the expected post-capture proof error. The capture log explicitly reports the missing `guest_mem` mapping. The focused test passed on its immediate rerun and in a further **20/20** serial repetitions; the complete-suite rerun passed without changing or skipping that test. Initial failure, focused repetitions, final full log and clippy output are retained under the same evidence directory.
 
+**Phase 6 borrowed closure identity and one-shot hash ABBA record (2026-12-22).** ZeroBatch was committed as `89d03e3` after its scoped changes passed in an independent worktree. The closure experiment then profiled the owned-record parser and two-update content hash. A same-debug-BLAKE3 probe measured 4.765–6.079 µs/record for tag+body updates versus 2.055–2.398 µs for the equivalent contiguous one-shot hash (including the allocation/copy variant: 2.073–3.110 µs). `parse_mem_record_ref` now validates the same framing and checksum while borrowing tag, body and their contiguous `tag_body` slice. Plain records hash that slice directly. Compressed records decode into a buffer already prefixed by the plaintext tag, then hash it once. The export path retains its owned `(tag, body)` representation. Framing, raw checksum, decompression, whitelist and plaintext content-identity checks all remain; the raw record is parsed once. Regression tests compare plain and compressed identities against the original owned path, retain framing/checksum failures, and cover prefixed multi-unit LZ4 decoding. Focused results: identity 2/2, `memsnap_fc` 15/15, runtime transfer 19/19, capture 30/30 and family 23/23.
+
+Two serial ABBA batches used the same frozen binaries throughout: A1/B1/B2/A2 followed by A3/B3/B4/A4. Runtime, nydusd and memsnap change together between arms; Firecracker and the original pre-existing local memsnap state are common. All eight four-child fanout cells passed 6/6 steps, clean RC and zero leaked processes. Component read/decode/hash figures are cumulative worker times; closure total is wall time. The first batch's Diff closure totals crossed, motivating the second batch rather than a claim from two samples. B4's root outlier (597.557 ms closure, 3494.567 ms checkpoint) remains included. Four-sample-per-arm medians:
+
+| Metric | A: owned + two updates | B: borrowed + one-shot | Delta |
+|---|---:|---:|---:|
+| Root closure read | 57.519 ms | 64.356 ms | +11.89% |
+| Root closure decode | 220.651 ms | 232.419 ms | +5.33% |
+| Root closure hash | 336.293 ms | 168.403 ms | -49.92% |
+| Root closure total | 440.203 ms | 401.591 ms | -8.77% |
+| Diff closure read | 87.673 ms | 88.974 ms | +1.48% |
+| Diff closure decode | 283.462 ms | 263.813 ms | -6.93% |
+| Diff closure hash | 525.966 ms | 231.832 ms | -55.92% |
+| Diff closure total | 615.190 ms | 546.839 ms | -11.11% |
+| Root capture | 1436.306 ms | 1426.206 ms | -0.70% |
+| Root land | 944.662 ms | 886.285 ms | -6.18% |
+| Root publish | 552.987 ms | 513.861 ms | -7.08% |
+| Root checkpoint total | 3079.962 ms | 2956.372 ms | -4.01% |
+| Diff capture | 385.354 ms | 369.851 ms | -4.02% |
+| Diff land | 860.383 ms | 754.276 ms | -12.33% |
+| Diff publish | 846.946 ms | 747.616 ms | -11.73% |
+| Diff checkpoint total | 2211.740 ms | 1996.278 ms | -9.74% |
+| Pre-create wall | 176.229 ms | 176.741 ms | +0.29% |
+| Fork backend | 1.298 ms | 1.112 ms | -0.186 ms |
+| Full fork wall | 2990.732 ms | 2694.362 ms | -9.91% |
+| Full-tree peak PSS | 5693.33 MiB | 5764.48 MiB | +1.25% |
+
+This establishes a large hash-work reduction and a median closure-total improvement for the recorded debug workload. The read/decode medians do not establish an independent I/O or decompression win, and the small fork-backend difference is not a new latency tier. Role-peak median PSS is FC 5405.37→5405.74 MiB, nydusd 173.72→196.93 MiB, memsnap 1774.97→1744.26 MiB and Runtime 121.67→157.61 MiB; total PSS does not establish a density improvement. Evidence: `/mnt/disk/pando-startup-fork-timing/abba-closure-borrowed-hash-20261222T065011Z/` (raw samples, per-role PSS, two-batch commands, binary hashes, source provenance and `evidence/closure-only.patch`).
+
+Final closure correctness: **1593 passed/0 failed/13 ignored across 65 test binaries**, including real-KVM FC 62/0/4, plus workspace clippy with `-D warnings`. The first full-suite attempt failed `real_kvm_live_family_serve_pre_ready_crash_recovery` by reading an empty PID from `slow-memsnap-started`; the test waits for file existence while its wrapper opens the file before writing the PID. The focused test passed immediately and in a further **10/10** repetitions, and the full-suite rerun passed without changing that test or production lifecycle code. Both the initial and final full logs, wrapper, and focused repetitions are retained in the closure evidence directory.
+
 ### 18.7 Compatibility, observability, and guardrails
 
 **Compatibility contract to preserve.** nydusd virtio-fs CLI/HTTP routes, JSON fields, status shapes, `agentvfs checkpoint branch=... root=... objects=...` log lines, `AGENTVFS_MEMSERVE_SOCK` semantics, and SIGTERM/SIGUSR1 behavior; Firecracker API paths, UFFD bare-JSON + `SCM_RIGHTS` handshake, vhost-user-fs protocol features and device-state blobs; memsnap CLI flags/output lines (`captured`, `landed`, `SERVED_PEER`, `SERVED_CHILD`, manifest-head, split/serve arguments); authority line JSON/CLI/SDK and store layouts (`data.pack`, `mem.pack`, `meta.log`, `writer.lock`, store formats 2–5, AVC1–4, AVPA/AVPB, PublishIntent v1). Unknown/foreign versions fail closed before ref publication. Phase 5 makes `AGENTVFS_RUNTIME=rust` the default FC caller; `AGENTVFS_RUNTIME=legacy` and legacy file/QEMU/sync/block configs retain the old Python adapter for regression, not Runtime v1 coverage. Existing Runtime request shapes remain compatible; `guest_run` and its CLI are additive, while gate52 validates either top-level or guest-nested transaction receipts. gate9d grep dependencies need compatible lines or a reviewed gate update.

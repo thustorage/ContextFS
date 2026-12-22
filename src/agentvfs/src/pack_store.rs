@@ -5499,11 +5499,13 @@ pub struct AppendEpoch {
 // Phase 9.5: byte-image parsers for the cross-host fetch
 // ---------------------------------------------------------------------------
 
-/// Phase 9.5: validate one fetched mem.pack record — exact length, record
-/// magic, and the blake3 checksum — returning (tag, body). Any mismatch is
-/// `Corrupt`: a fetched record is adopted only after this and the
-/// caller's content re-hash both pass.
-pub fn parse_mem_record(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) struct MemRecordRef<'a> {
+    pub(crate) tag: &'a [u8],
+    pub(crate) body: &'a [u8],
+    pub(crate) tag_body: &'a [u8],
+}
+
+pub(crate) fn parse_mem_record_ref(bytes: &[u8]) -> Result<MemRecordRef<'_>> {
     if bytes.len() < DATA_RECORD_OVERHEAD as usize + 1 {
         return Err(CasError::Corrupt("mem record: short record".into()));
     }
@@ -5525,9 +5527,21 @@ pub fn parse_mem_record(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     if payload_len < 1 + tag_len {
         return Err(CasError::Corrupt("mem record: truncated tag".into()));
     }
-    let tag = bytes[9..9 + tag_len].to_vec();
-    let body = bytes[9 + tag_len..bytes.len() - 8].to_vec();
-    Ok((tag, body))
+    let tag_body = &bytes[9..bytes.len() - 8];
+    Ok(MemRecordRef {
+        tag: &tag_body[..tag_len],
+        body: &tag_body[tag_len..],
+        tag_body,
+    })
+}
+
+/// Phase 9.5: validate one fetched mem.pack record — exact length, record
+/// magic, and the blake3 checksum — returning (tag, body). Any mismatch is
+/// `Corrupt`: a fetched record is adopted only after this and the
+/// caller's content re-hash both pass.
+pub fn parse_mem_record(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let record = parse_mem_record_ref(bytes)?;
+    Ok((record.tag.to_vec(), record.body.to_vec()))
 }
 
 /// Phase 9.5: re-encode a record in its self-framing wire form (the

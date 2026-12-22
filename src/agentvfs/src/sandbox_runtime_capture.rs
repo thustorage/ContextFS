@@ -2895,6 +2895,8 @@ pub struct ManifestValidation {
     pub fs_root: Hash,
     pub page_count: u64,
     pub tail_hash: Hash,
+    /// Locally verified records; zero when closure verification is delegated
+    /// to the subsequent Repository publication.
     pub closure_records: usize,
 }
 
@@ -3021,6 +3023,25 @@ pub fn validate_landed_manifest_layered(
     parent_stores: &[PathBuf],
     expectation: &ManifestExpectation,
 ) -> Result<ManifestValidation, CaptureError> {
+    validate_landed_manifest_layered_impl(store_dir, parent_stores, expectation, true)
+}
+
+/// Validate only the manifest head for a caller whose Repository publication
+/// will verify the complete closure before advancing a ref.
+pub fn validate_landed_manifest_for_publication_layered(
+    store_dir: &Path,
+    parent_stores: &[PathBuf],
+    expectation: &ManifestExpectation,
+) -> Result<ManifestValidation, CaptureError> {
+    validate_landed_manifest_layered_impl(store_dir, parent_stores, expectation, false)
+}
+
+fn validate_landed_manifest_layered_impl(
+    store_dir: &Path,
+    parent_stores: &[PathBuf],
+    expectation: &ManifestExpectation,
+    verify_closure: bool,
+) -> Result<ManifestValidation, CaptureError> {
     expectation.validate_shape()?;
     let version_path = store_dir.join("version");
     if !version_path.is_file() {
@@ -3136,19 +3157,22 @@ pub fn validate_landed_manifest_layered(
             ),
         });
     }
-    let reader = memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
-        CaptureError::Manifest {
-            manifest: expectation.manifest,
-            reason: format!("memory closure layers: {error}"),
-        }
-    })?;
-    let closure_records =
+    let closure_records = if verify_closure {
+        let reader = memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
+            CaptureError::Manifest {
+                manifest: expectation.manifest,
+                reason: format!("memory closure layers: {error}"),
+            }
+        })?;
         verify_memory_closure(&reader, &[expectation.manifest]).map_err(|error| {
             CaptureError::Manifest {
                 manifest: expectation.manifest,
                 reason: format!("memory closure: {error}"),
             }
-        })?;
+        })?
+    } else {
+        0
+    };
     Ok(ManifestValidation {
         manifest: expectation.manifest,
         version: head.version,
@@ -4102,7 +4126,17 @@ impl DeferredLiveCapture {
         expected: &CapturedArtifactRef,
         timeout_ms: Option<u64>,
     ) -> Result<LandReceipt, CaptureError> {
-        self.land_internal(expected, timeout_ms, false)
+        self.land_internal(expected, timeout_ms, false, true)
+    }
+
+    /// Land before an immediate Repository publication. The publication must
+    /// complete the full closure check before advancing a ref.
+    pub(crate) fn land_for_publication(
+        &mut self,
+        expected: &CapturedArtifactRef,
+        timeout_ms: Option<u64>,
+    ) -> Result<LandReceipt, CaptureError> {
+        self.land_internal(expected, timeout_ms, false, false)
     }
 
     /// Explicit boundary force-land (same protocol and validation as
@@ -4114,7 +4148,7 @@ impl DeferredLiveCapture {
         expected: &CapturedArtifactRef,
         timeout_ms: Option<u64>,
     ) -> Result<LandReceipt, CaptureError> {
-        self.land_internal(expected, timeout_ms, true)
+        self.land_internal(expected, timeout_ms, true, true)
     }
 
     fn land_internal(
@@ -4122,6 +4156,7 @@ impl DeferredLiveCapture {
         expected: &CapturedArtifactRef,
         timeout_ms: Option<u64>,
         forced: bool,
+        verify_closure: bool,
     ) -> Result<LandReceipt, CaptureError> {
         if self.state != CaptureState::Captured {
             return Err(state_error(format!(
@@ -4320,12 +4355,19 @@ impl DeferredLiveCapture {
             });
         }
         let validation_started = Instant::now();
-        let validation = match validate_landed_manifest_layered(
-            &self.meta.store,
-            &self.meta.parent_stores,
-            &self.meta.expectation(),
-        )
-        {
+        let validation = match if verify_closure {
+            validate_landed_manifest_layered(
+                &self.meta.store,
+                &self.meta.parent_stores,
+                &self.meta.expectation(),
+            )
+        } else {
+            validate_landed_manifest_for_publication_layered(
+                &self.meta.store,
+                &self.meta.parent_stores,
+                &self.meta.expectation(),
+            )
+        } {
             Ok(validation) => validation,
             Err(error) => {
                 self.state = CaptureState::Failed;
@@ -5449,6 +5491,21 @@ impl VerifiedRootCapture {
             ));
         }
         let mut receipt = self.capture.land(expected, timeout_ms)?;
+        receipt.root_interval = Some(self.interval.clone());
+        Ok(receipt)
+    }
+
+    pub(crate) fn land_for_publication(
+        &mut self,
+        expected: &CapturedArtifactRef,
+        timeout_ms: Option<u64>,
+    ) -> Result<LandReceipt, CaptureError> {
+        if self.resumed_at_ns.is_none() {
+            return Err(state_error(
+                "post-proof resume must be marked before root land",
+            ));
+        }
+        let mut receipt = self.capture.land_for_publication(expected, timeout_ms)?;
         receipt.root_interval = Some(self.interval.clone());
         Ok(receipt)
     }

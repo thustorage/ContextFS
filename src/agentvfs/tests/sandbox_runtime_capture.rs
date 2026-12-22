@@ -35,7 +35,8 @@ use agentvfs::sandbox_runtime_capture::{
     capture_root_live, ensure_root_absent_zero_allowed, fetch_guest_dirty_log, monotonic_now_ns,
     observe_guest_smaps_swap_proof, parse_guest_mem_maps_text, parse_guest_mem_maps_va_text,
     read_log_tail_bounded, run_prefault_plan, run_prefault_plan_with_clean_proof,
-    validate_landed_manifest, validate_landed_manifest_layered, BoundedTail, BrokeredGuestMem,
+    validate_landed_manifest, validate_landed_manifest_for_publication_layered,
+    validate_landed_manifest_layered, BoundedTail, BrokeredGuestMem,
     BrokeredProcFds, CaptureError, CaptureRole, CaptureState, CaptureTimeouts, DiffCaptureRequest,
     DiffManifestShape, DirtyUnionLog, LiveSplitArgsRequest, ManifestExpectation, ManifestShape,
     PrefaultOptions, PrefaultPlanOutcome, PrefaultPlanV1, PrefaultRangeV1, PrefaultRequest,
@@ -2191,6 +2192,16 @@ fn manifest_validation_rejects_bad_fs_root_tail_depth_and_missing_closure() {
     fs::create_dir_all(&empty_dir).unwrap();
     let err = validate_landed_manifest(&empty_dir, &expectation).unwrap_err();
     assert!(err.to_string().contains("version"), "{err}");
+
+    let delegated =
+        validate_landed_manifest_for_publication_layered(&store, &[], &expectation)
+            .expect("publication head validation");
+    assert_eq!(delegated.closure_records, 0);
+    let err = validate_landed_manifest(&store, &expectation).unwrap_err();
+    assert!(err.to_string().contains("closure"), "{err}");
+    let err = validate_landed_manifest_for_publication_layered(&store, &[], &wrong_fs)
+        .unwrap_err();
+    assert!(err.to_string().contains("fs_root"), "{err}");
 }
 
 // ---------------------------------------------------------------------------

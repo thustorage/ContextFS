@@ -2597,6 +2597,21 @@ impl RetainedLiveCapture {
         }
     }
 
+    fn land_for_publication(
+        &mut self,
+        expected: &CapturedArtifactRef,
+        timeout_ms: Option<u64>,
+    ) -> Result<crate::sandbox_runtime_capture::LandReceipt, CaptureError> {
+        match self {
+            RetainedLiveCapture::Root(capture) => {
+                capture.land_for_publication(expected, timeout_ms)
+            }
+            RetainedLiveCapture::Diff(capture) => {
+                capture.land_for_publication(expected, timeout_ms)
+            }
+        }
+    }
+
     fn discard_before_land(&mut self, timeout_ms: Option<u64>) {
         let _ = match self {
             RetainedLiveCapture::Root(capture) => capture.abort_before_land(timeout_ms),
@@ -5797,7 +5812,7 @@ fn run_live_checkpoint(
         let artifact = record.artifact_ref();
         let landed = {
             let capture = progress.capture.as_mut().expect("capture set");
-            capture.land(&artifact, false, Some(land_timeout))
+            capture.land_for_publication(&artifact, Some(land_timeout))
         };
         match landed {
             Ok(_receipt) => {

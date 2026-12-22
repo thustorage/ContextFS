@@ -631,7 +631,7 @@ Structured errors include `Busy(state)`, `InvalidState`, `WriterLeaseHeld`, `Gue
 4. **Dirty union + prefault:** when tracking dirty, fetch-and-clear KVM∪`LOG_SHMFD` union after backend drain; live diff runs prefault-plan + pre-fault; unsafe/unavailable prefault/dirty fails closed (mincore only when explicitly configured).
 5. **Memory capture:** broker FC guest memfd via `pidfd_getfd`; live incremental split with `--defer-land` against parent manifest (dirty bitmap/fs_root) yields captured manifest hash; no `--mem-file`/eager File in v1. Landing follows resume in step 7.
 6. **Resume/fence:** resume VM; pre-fetch failures while paused perform best-effort resume fence and report original error; post-fetch failures follow dirty-safety (retain same capture and block boundaries, or stop/restore), never invalidate-and-continue; never strand paused or report success.
-7. **Land:** wait for `landed == captured`; store mutation and memory fsync precede metadata/commit publication; verify manifest depth/closure and fsync/anchor durability.
+7. **Land:** wait for `landed == captured`; store mutation and memory fsync precede metadata/commit publication. Runtime validates manifest version/depth/parent/fs_root/tail/geometry. On the normal path that immediately continues to step 8, complete closure verification is delegated to Repository publication so the checkpoint performs that full check once; standalone Land, force-land and recovery retain local full-closure validation.
 8. **Publish:** call `runtime_publish` with tree, `expected_old`, manifest hash, `RuntimeCompat`; Repository verifies closure, `manifest.fs_root == tree`, durability order, CAS, writes commit/ref and marks committed.
 9. **Commit record:** update in-memory/rebuildable checkpoint catalog and lineage watermark only after publish succeeds.
 
@@ -874,6 +874,30 @@ Two serial ABBA batches used A1/B1/B2/A2 followed by A3/B3/B4/A4. Both arms shar
 This establishes a substantial capture/hash-walk improvement and a root-checkpoint improvement on the recorded debug workload. Diff total is flat, land/publish changes are not claimed as benefits, and the fork-backend delta is a sub-millisecond regression rather than an improved latency tier. Role-peak median PSS is FC 5407.58→5392.95 MiB, nydusd 190.99→200.31 MiB, memsnap 1705.08→1693.74 MiB and Runtime 136.37→156.96 MiB; the total change is effectively zero and does not establish a density improvement. Raw samples, role PSS, source provenance, stable binary hashes and `evidence/chunk-hash-only.patch` are under `/mnt/disk/pando-startup-fork-timing/abba-chunk-contiguous-hash-20261222T074003Z/`.
 
 Final contiguous-hash correctness: complete agentvfs Rust suite **1593 passed/0 failed/13 ignored across 65 test binaries**, including real-KVM FC 62/0/4. The first clippy run found the now-unused `object_hash_parts` import; removing it and rerunning pool-live 7/7, pool-writer 6/6 and workspace clippy passed. The rebuilt memsnap SHA-256 is byte-identical to the measured ABBA candidate (`7de5a6016439df0713855c76fa004c6a92ad2e2a5c095de77009782b983badaf`), so the lint cleanup does not invalidate the performance evidence. Initial full-suite/clippy output, final clippy output, raw samples and source/binary hashes are retained in the evidence directory.
+
+**Phase 6 single authoritative publish-closure implementation and ABBA record (2026-12-22).** Profiling showed the same landed closure being fully verified twice: Runtime's land validation and nydusd's Repository publication (about 0.4–0.7 s per checkpoint in each process). Root memsnap replay was 378.644 ms with 47.332 ms commit; publish closure itself remained the larger Diff cost. The normal checkpoint path now uses `land_for_publication`: Runtime still validates store/layer availability, manifest version/depth/parent/fs_root/tail and page geometry, then Repository performs the complete closure verification before advancing the ref. A head-only receipt reports `closure_records=0`; standalone Land, force-land and recovery retain full local validation. The capture regression proves a missing chunk passes head-only validation but is rejected by full closure validation, and §18.5 now records this single-authoritative-check split. Capture 30/30 and family 23/23 pass.
+
+A1/B1/B2/A2 are serial four-child fanout runs with the same nydusd/memsnap/Firecracker and only Runtime changed. Every run passed 6/6 steps, clean RC and zero leaked processes. B emits zero Runtime closure profiles, while nydusd still verifies the complete root and Diff closures in every cell. Publisher record counts are A root 47,214/47,872 and Diff 69,022/69,003; B root 47,758/47,715 and Diff 69,411/69,077. Two-sample-per-arm medians:
+
+| Metric | A: Runtime + publish closure | B: publish closure only | Delta |
+|---|---:|---:|---:|
+| Runtime root land validation | 484.824 ms | 58.003 ms | -88.04% |
+| Runtime Diff land validation | 680.180 ms | 101.547 ms | -85.07% |
+| Root land | 946.219 ms | 543.274 ms | -42.58% |
+| Root publish | 583.896 ms | 554.869 ms | -4.97% |
+| Root checkpoint total | 2800.838 ms | 2477.218 ms | -11.55% |
+| Diff land | 780.947 ms | 208.943 ms | -73.24% |
+| Diff publish | 825.869 ms | 791.449 ms | -4.17% |
+| Diff checkpoint total | 2027.230 ms | 1446.760 ms | -28.63% |
+| Root capture | 1099.511 ms | 1215.209 ms | +10.52% |
+| Diff capture | 296.978 ms | 316.845 ms | +6.69% |
+| Fork backend | 1.406 ms | 1.299 ms | -7.61% |
+| Full fork wall | 2590.773 ms | 2871.425 ms | +10.83% |
+| Full-tree peak PSS | 5771.37 MiB | 5666.45 MiB | -1.82% |
+
+Every B land and checkpoint-total sample is below both A samples for root and Diff. Publisher `publish_closure_us` medians are root 564.998→535.526 ms and Diff 743.660→688.065 ms, confirming that the publication proof remains on the measured path. Capture and full-fork changes are not claimed as improvements. Role-peak median PSS is FC 5411.77→5372.50 MiB, nydusd 204.42→213.37 MiB, memsnap 1791.54→1784.31 MiB and Runtime 160.99→45.99 MiB; the smaller Runtime footprint follows removing duplicate per-worker decode buffers, but total PSS does not establish a density improvement. Raw samples, publisher profiles, source/binary hashes and scripts are under `/mnt/disk/pando-startup-fork-timing/abba-single-publish-closure-20261222T080637Z/`.
+
+Final single-publish-closure correctness: **1593 passed/0 failed/13 ignored across 65 test binaries**, including real-KVM FC **62 passed/0 failed/4 ignored**, and workspace clippy with `-D warnings`. The final full-suite log is retained with the ABBA evidence.
 
 ### 18.7 Compatibility, observability, and guardrails
 

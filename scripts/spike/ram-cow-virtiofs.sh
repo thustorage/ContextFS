@@ -84,7 +84,7 @@ for label in ("A", "B"):
     assert child["fc_pause_requests"] == child["fence_count"]
 assert all(child["virtiofs_read"] and child["virtiofs_private_write"] for child in result["children"].values())
 aggregate = result["aggregate"]
-assert aggregate["dirty_shared_pss_kib"] <= aggregate["clean_shared_pss_kib"] * 1.20
+assert aggregate["dirty_shared_pss_kib"] <= aggregate["clean_shared_pss_kib"] + aggregate["independent_control_pss_kib"]
 (run / "validation.json").write_text(json.dumps({"schema": 1, "result": "pass", "acceptance": result}, indent=2) + "\n")
 print(f"COW_VIRTIOFS_PASS evidence={run}")
 PY

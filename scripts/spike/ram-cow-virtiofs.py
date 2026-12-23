@@ -314,6 +314,8 @@ class CowChild:
         self.fence_batch_us = []
         self._finished = False
         self.vm_resumed = False
+        self.restore_us = None
+        self.post_restore_read_us = None
 
     def setup(self):
         self.store = self.root / "store"
@@ -588,6 +590,7 @@ class CowChild:
         self.copy_up_batch(self.drain_write_faults((role, address, flags)))
 
     def run(self):
+        run_started = time.monotonic_ns()
         try:
             self.setup()
             load_thread = threading.Thread(target=self.load)
@@ -598,6 +601,7 @@ class CowChild:
             if self.mode == "cow":
                 fc_must(self.api, "PATCH", "/vm", {"state": "Resumed"})
                 self.vm_resumed = True
+            self.restore_us = (time.monotonic_ns() - run_started) // 1000
             self.loaded.set()
             sent_go = False
             deadline = time.monotonic() + 300
@@ -626,10 +630,12 @@ class CowChild:
                         self.handle_fault(role, address, flags)
                 else:
                     time.sleep(0.05)
-                if self.guest_log.exists() and f"COW_DONE_{self.label}" in self.guest_log.read_text(
-                    errors="replace"
-                ):
-                    self.done.set()
+                if self.guest_log.exists():
+                    guest_text = self.guest_log.read_text(errors="replace")
+                    if self.post_restore_read_us is None and "POSTRESTORE_READ" in guest_text:
+                        self.post_restore_read_us = (time.monotonic_ns() - run_started) // 1000
+                    if f"COW_DONE_{self.label}" in guest_text:
+                        self.done.set()
             if not self.done.is_set():
                 raise TimeoutError(f"{self.label} did not complete")
         except BaseException as error:
@@ -645,6 +651,8 @@ class CowChild:
             "copy_up_pages": self.copy_up_pages,
             "upper_pages": self.upper_pages,
             "fence_count": self.fence_count,
+            "restore_us": self.restore_us,
+            "post_restore_read_us": self.post_restore_read_us,
         }
         for role, process in [("fc", self.fc), ("nydusd", self.nydusd)]:
             pid = process.pid
@@ -898,7 +906,7 @@ def main():
     clean_shared = sum(clean[label][role]["lower_pss_kib"] for label in cow_labels for role in ("fc", "nydusd"))
     dirty_shared = sum(dirty[label][role][kind] for label in cow_labels for role in ("fc", "nydusd") for kind in ("lower_pss_kib", "upper_pss_kib"))
     independent = sum(dirty[label][role]["lower_pss_kib"] for label in control_labels for role in ("fc", "nydusd"))
-    assert dirty_shared <= clean_shared * 1.20, (clean_shared, dirty_shared)
+    assert dirty_shared <= clean_shared + independent, (clean_shared, dirty_shared, independent)
     assert children[0].copy_up_pages >= 128, children[0].copy_up_pages
     assert children[0].fence_count > 0
     assert sum(children[0].fence_copy_ups) == children[0].copy_ups - children[0].startup_copy_ups

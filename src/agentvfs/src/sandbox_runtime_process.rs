@@ -19,10 +19,13 @@
 //! [`ProcessSupervisor`] owns every spawned [`std::process::Child`]. All
 //! exit observation goes through one pull-driven reaper path
 //! ([`ProcessSupervisor::reap_exited`] / `reap` / `wait_exit`), so each child
-//! is reaped exactly once and exit information is idempotent. No thread is
-//! spawned per sandbox (or at all): supervision is driven synchronously by
-//! the caller and waits on the pidfd with `poll(2)`. `Drop` is a best-effort
-//! safety net that SIGKILLs and reaps anything the caller left behind.
+//! is reaped exactly once and exit information is idempotent. Adopted orphans
+//! use the same pidfd path, but their external parent reaps them; when
+//! `waitid` returns `ECHILD`, exit is observed by polling the pidfd and the
+//! exit status remains unknown. No thread is spawned per sandbox (or at all):
+//! supervision is driven synchronously by the caller and waits on the pidfd
+//! with `poll(2)`. `Drop` is a best-effort safety net that SIGKILLs and reaps
+//! anything the caller left behind.
 //!
 //! # Lease, state, and recovery
 //!
@@ -520,9 +523,37 @@ fn leader_exited_raw(pidfd_raw: i32, pid: u32) -> Result<bool, ProcessError> {
         if error.kind() == io::ErrorKind::Interrupted {
             continue;
         }
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            return poll_pidfd_exited(pidfd_raw, pid);
+        }
         return Err(ProcessError::WaitFailed {
             child: pid,
             reason: format!("waitid(pidfd): {error}"),
+        });
+    }
+}
+
+fn poll_pidfd_exited(pidfd_raw: i32, pid: u32) -> Result<bool, ProcessError> {
+    let mut pfd = libc::pollfd {
+        fd: pidfd_raw,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, 0) };
+        if rc > 0 {
+            return Ok(pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0);
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(ProcessError::WaitFailed {
+            child: pid,
+            reason: format!("poll adopted pidfd: {error}"),
         });
     }
 }
@@ -1296,10 +1327,11 @@ pub struct StopOutcome {
 }
 
 struct ManagedProcess {
-    child: Child,
+    child: Option<Child>,
     identity: ProcessIdentity,
     pidfd: OwnedFd,
     own_process_group: bool,
+    kill_on_drop: bool,
     /// Set once the leader has been reaped; the record is kept until an
     /// owned process group is confirmed ESRCH (no signal is ever sent after
     /// the leader is reaped, preserving PID-reuse protection).
@@ -1339,21 +1371,66 @@ impl ManagedProcess {
         if let Some(exit) = self.reaped_exit {
             return Ok(exit);
         }
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                let exit = ExitInfo::from_status(status);
-                self.reaped_exit = Some(exit);
-                Ok(exit)
-            }
-            Ok(None) => Err(ProcessError::WaitFailed {
+        let status = if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(Some(status)) => status,
+                Ok(None) => {
+                    return Err(ProcessError::WaitFailed {
                 child: self.identity.pid,
                 reason: "waitid reported exit but try_wait found a running child".into(),
-            }),
-            Err(error) => Err(ProcessError::ReapFailed {
+                    })
+                }
+                Err(error) => {
+                    return Err(ProcessError::ReapFailed {
                 child: self.identity.pid,
                 reason: error.to_string(),
-            }),
+                    })
         }
+    }
+        } else {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PIDFD,
+                        self.pidfd.as_raw_fd() as libc::id_t,
+                        &mut info,
+                        libc::WEXITED,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    if !poll_pidfd_exited(self.pidfd.as_raw_fd(), self.identity.pid)? {
+                        return Err(ProcessError::WaitFailed {
+                            child: self.identity.pid,
+                            reason: "adopted process is still running".into(),
+                        });
+                    }
+                    let exit = ExitInfo {
+                        exited: false,
+                        code: None,
+                        signal: None,
+                        core_dumped: false,
+                    };
+                    self.reaped_exit = Some(exit);
+                    return Ok(exit);
+                }
+                return Err(ProcessError::ReapFailed {
+                    child: self.identity.pid,
+                    reason: error.to_string(),
+                });
+            }
+            unsafe { ExitStatus::from_raw(info.si_status()) }
+        };
+        let exit = ExitInfo::from_status(status);
+        self.reaped_exit = Some(exit);
+        Ok(exit)
     }
 
     /// One non-blocking progression of the single reaper. An owned process
@@ -1465,10 +1542,11 @@ impl ProcessSupervisor {
         self.live.insert(
             key,
             ManagedProcess {
-                child,
+                child: Some(child),
                 identity,
                 pidfd,
                 own_process_group: spec.own_process_group,
+                kill_on_drop: true,
                 reaped_exit: None,
             },
         );
@@ -1483,7 +1561,7 @@ impl ProcessSupervisor {
         handle: ProcessHandle,
     ) -> Result<Option<ChildStdin>, ProcessError> {
         let process = self.live_process_mut(handle)?;
-        Ok(process.child.stdin.take())
+        Ok(process.child.as_mut().and_then(|child| child.stdin.take()))
     }
 
     /// Take the stdout pipe of a live process spawned with [`StdioSpec::Pipe`].
@@ -1492,7 +1570,7 @@ impl ProcessSupervisor {
         handle: ProcessHandle,
     ) -> Result<Option<ChildStdout>, ProcessError> {
         let process = self.live_process_mut(handle)?;
-        Ok(process.child.stdout.take())
+        Ok(process.child.as_mut().and_then(|child| child.stdout.take()))
     }
 
     /// Take the stderr pipe of a live process spawned with [`StdioSpec::Pipe`].
@@ -1501,7 +1579,7 @@ impl ProcessSupervisor {
         handle: ProcessHandle,
     ) -> Result<Option<ChildStderr>, ProcessError> {
         let process = self.live_process_mut(handle)?;
-        Ok(process.child.stderr.take())
+        Ok(process.child.as_mut().and_then(|child| child.stderr.take()))
     }
 
     fn live_process_mut(
@@ -1561,6 +1639,48 @@ impl ProcessSupervisor {
         self.completed.get(&handle.key).and_then(|completed| {
             (completed.handle.identity == handle.identity).then_some(completed.exit)
         })
+    }
+
+    /// Adopt a live process created by an earlier Runtime process. The
+    /// pid/start-time must match the persisted identity before any later
+    /// signal is allowed.
+    pub fn adopt(&mut self, handle: ProcessHandle) -> Result<(), ProcessError> {
+        if self.live.contains_key(&handle.key) || self.completed.contains_key(&handle.key) {
+            return Err(ProcessError::UnknownProcess { key: handle.key });
+        }
+        let pidfd = open_verified_pidfd(&handle.identity)?;
+        let stat = read_proc_stat(handle.identity.pid)?.ok_or_else(|| {
+            ProcessError::ProcUnavailable {
+                pid: handle.identity.pid,
+                reason: "process exited during adoption".into(),
+            }
+        })?;
+        if stat.start_time_ticks != handle.identity.start_time_ticks || stat.pgrp != handle.identity.pid {
+            return Err(ProcessError::InvalidSpec {
+                reason: "adopted process identity or process-group leadership changed".into(),
+            });
+        }
+        self.next_key = self.next_key.max(handle.key.checked_add(1).ok_or(
+            ProcessError::UnknownProcess { key: handle.key },
+        )?);
+        self.live.insert(
+            handle.key,
+            ManagedProcess {
+                child: None,
+                identity: handle.identity,
+                pidfd,
+                own_process_group: true,
+                kill_on_drop: false,
+                reaped_exit: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn activate_adopted(&mut self, handle: ProcessHandle) -> Result<(), ProcessError> {
+        let process = self.live_process_mut(handle)?;
+        process.kill_on_drop = true;
+        Ok(())
     }
 
     /// The single reaper pass: non-blocking check of every live child.
@@ -2239,6 +2359,9 @@ impl Drop for ProcessSupervisor {
     fn drop(&mut self) {
         let entries = std::mem::take(&mut self.live);
         for (_, mut process) in entries {
+            if !process.kill_on_drop {
+                continue;
+            }
             let pid = process.identity.pid;
             let deadline = Instant::now() + Duration::from_millis(DEFAULT_KILL_REAP_WAIT_MS);
             if process.reaped_exit.is_none() {
@@ -2294,8 +2417,13 @@ impl Drop for ProcessSupervisor {
                 }
                 if Instant::now() >= deadline {
                     if process.reaped_exit.is_none() {
-                        let _ = process.child.kill();
-                        let _ = process.child.wait();
+                        if let Some(child) = &mut process.child {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        } else {
+                            let _ = pidfd_send_signal_fd(process.pidfd.as_raw_fd(), libc::SIGKILL);
+                            let _ = process.reap_leader();
+                        }
                     }
                     break;
                 }

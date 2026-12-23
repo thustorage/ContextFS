@@ -53,7 +53,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::commit::{RuntimeCompat, COMMIT_TAG};
+use crate::cow::{CowChildExport, CowTemplate, COW_LOWER_FD};
 use crate::hash::{hash_to_hex, hex_to_hash_strict, Hash};
 use crate::memserve;
 use crate::memsnap::{ManifestHead, MTAIL_TAG};
@@ -80,24 +81,24 @@ use crate::sandbox_runtime::{
     CaptureMode, CapturedArtifactRef, CasTruth, CheckpointRef, CheckpointTimings, ChildForkOutcome,
     CleanupContext, CleanupPolicy, DerivedSockets, DirtyMode, FamilyServeIdentity,
     FcProcessIdentity, FetchState, ForkChildTimings, ForkServeMode, ForkTimings, LifecycleTimings,
-    PendingArtifactState, PendingCheckpointRecord, PendingManifestShape, PendingQuiesce,
-    PendingQuiesceKind, PendingState, PrefaultMode, PublishedCheckpoint, RecoveryTimings,
-    OperationId, ResumeToken, RuntimeConfigV1, RuntimeError, SandboxHandle, SandboxState,
-    StoreConsistent,
-    DEFAULT_FLATTEN_EVERY, MAX_PARENT_CHAIN_DEPTH, MAX_UNIX_SOCKET_PATH_BYTES,
+    OperationId, PendingArtifactState, PendingCheckpointRecord, PendingManifestShape,
+    PendingQuiesce, PendingQuiesceKind, PendingState, PrefaultMode, PublishedCheckpoint,
+    RecoveryTimings, ResumeToken, RuntimeConfigV1, RuntimeError, SandboxHandle, SandboxState,
+    StoreConsistent, DEFAULT_FLATTEN_EVERY, MAX_PARENT_CHAIN_DEPTH, MAX_UNIX_SOCKET_PATH_BYTES,
     NYDUSD_VHOST_SOCKET_NAME,
 };
 use crate::sandbox_runtime_capture::{
-    apply_prefault_outcome, capture_diff_live, capture_root_live, fetch_guest_dirty_log,
-    monotonic_now_ns, run_prefault_plan_with_clean_proof, validate_landed_manifest_layered,
-    CaptureError, CaptureTimeouts, CapturedArtifactMeta, DeferredLiveCapture, DiffCaptureRequest,
-    DiffManifestShape, DirtyUnionLog, ManifestExpectation, ManifestShape, PrefaultOptions,
-    PrefaultRequest, ResumeGate, RootCaptureError, VerifiedRootCapture, MAX_VMSTATE_BYTES,
+    apply_prefault_outcome, capture_diff_live, capture_diff_live_cow, capture_root_live,
+    fetch_guest_dirty_log, monotonic_now_ns, run_prefault_plan_with_clean_proof,
+    validate_landed_manifest_layered, CaptureError, CaptureTimeouts, CapturedArtifactMeta,
+    DeferredLiveCapture, DiffCaptureRequest, DiffManifestShape, DirtyUnionLog, ManifestExpectation,
+    ManifestShape, PrefaultOptions, PrefaultRequest, ResumeGate, RootCaptureError,
+    VerifiedRootCapture, MAX_VMSTATE_BYTES,
 };
 use crate::sandbox_runtime_family::{
     plan_fork_family, validate_landed_fork_checkpoint_layered, ChildSocketPair, FamilyServeConfig,
-    FamilyServeSpawnFailure, ForkFamilyPlan, ForkFamilyRequest, ForkTemplate,
-    LandedForkCheckpoint, MemsnapFamilyServe, FAMILY_SERVE_LOG_FILE,
+    FamilyServeSpawnFailure, ForkFamilyPlan, ForkFamilyRequest, ForkTemplate, LandedForkCheckpoint,
+    MemsnapFamilyServe, FAMILY_SERVE_LOG_FILE,
 };
 use crate::sandbox_runtime_pool::{
     ClaimedFcSlot, FcWarmPool, WarmPoolConfig, WarmPoolError, WarmPoolShape, MAX_WARM_POOL_CAPACITY,
@@ -147,6 +148,8 @@ pub const MEMSNAP_BINARY_ENV: &str = "AGENTVFS_MEMSNAP_BIN";
 /// Per-sandbox restore-only environment handed to nydusd for cooperative
 /// UFFD registration on `SET_MEM_TABLE`.
 pub const MEMSERVE_SOCK_ENV: &str = "AGENTVFS_MEMSERVE_SOCK";
+pub const COW_AGENT_SOCK_ENV: &str = "AGENTVFS_COW_AGENT_SOCK";
+pub const COW_BACKEND_SOCK_ENV: &str = "AGENTVFS_COW_BACKEND_SOCK";
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const PAGE_BYTES: u64 = 4096;
 const MAX_FORK_LOAD_THREADS: usize = 8;
@@ -1131,7 +1134,8 @@ pub fn nydusd_process_spec(
         .stdin(StdioSpec::Null)
         .stdout(StdioSpec::Null)
         .stderr(StdioSpec::File(media.nydusd_stderr_log))
-        .env_remove(MEMSERVE_SOCK_ENV);
+        .env_remove(MEMSERVE_SOCK_ENV)
+        .env_remove(COW_BACKEND_SOCK_ENV);
     if config.nydusd.request_queues != 1 {
         spec = spec
             .arg("--request-queues")
@@ -1152,9 +1156,13 @@ pub fn nydusd_restore_process_spec(
     commit: Hash,
 ) -> Result<ProcessSpec, RuntimeError> {
     validate_socket_path(serve_backend_socket).map_err(RuntimeError::from)?;
-    let spec = nydusd_process_spec(config, paths)?
-        .env(MEMSERVE_SOCK_ENV, serve_backend_socket.as_os_str())
-        .env("AGENTVFS_RUNTIME_COMMIT", hash_to_hex(&commit));
+    let mut spec =
+        nydusd_process_spec(config, paths)?.env("AGENTVFS_RUNTIME_COMMIT", hash_to_hex(&commit));
+    if config.mem.is_cow() {
+        spec = spec.env(COW_BACKEND_SOCK_ENV, serve_backend_socket.as_os_str());
+    } else {
+        spec = spec.env(MEMSERVE_SOCK_ENV, serve_backend_socket.as_os_str());
+    }
     Ok(spec)
 }
 
@@ -1244,6 +1252,81 @@ fn write_quiesce_sidecar(
     fs::write(&tmp, &bytes).map_err(|error| state_io(&tmp, "write quiesce sidecar", error))?;
     fs::rename(&tmp, &path).map_err(|error| state_io(&path, "rename quiesce sidecar", error))?;
     Ok(path)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CowCaptureSidecar {
+    version: u32,
+    manifest: Hash,
+    parent_manifest: Hash,
+    mem_size: u64,
+    upper_dev: u64,
+    upper_ino: u64,
+    dirty_log: Value,
+}
+
+fn cow_capture_sidecar_path(config: &RuntimeConfigV1, manifest: &Hash) -> PathBuf {
+    config
+        .sandbox_dir
+        .join(format!("vmstate-{}.cow.json", hash_to_hex(manifest)))
+}
+
+fn write_cow_capture_sidecar(
+    config: &RuntimeConfigV1,
+    manifest: &Hash,
+    parent_manifest: Hash,
+    mem_size: u64,
+    upper: &std::fs::Metadata,
+    dirty_log: &[u8],
+) -> Result<(), RuntimeError> {
+    let sidecar = CowCaptureSidecar {
+        version: 1,
+        manifest: *manifest,
+        parent_manifest,
+        mem_size,
+        upper_dev: upper.dev(),
+        upper_ino: upper.ino(),
+        dirty_log: serde_json::from_slice(dirty_log)
+            .map_err(|error| invalid(format!("decode COW dirty log sidecar: {error}")))?,
+    };
+    let path = cow_capture_sidecar_path(config, manifest);
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec(&sidecar).map_err(|error| invalid(error.to_string()))?)
+        .map_err(|error| state_io(&tmp, "write COW capture sidecar", error))?;
+    fs::rename(&tmp, &path).map_err(|error| state_io(&path, "rename COW capture sidecar", error))
+}
+
+fn read_cow_capture_sidecar(
+    config: &RuntimeConfigV1,
+    record: &PendingCheckpointRecord,
+    upper: &std::fs::Metadata,
+) -> Result<Option<DirtyUnionLog>, RuntimeError> {
+    let path = cow_capture_sidecar_path(config, &record.manifest);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(state_io(&path, "read COW capture sidecar", error)),
+    };
+    let sidecar: CowCaptureSidecar = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid(format!("parse COW capture sidecar: {error}")))?;
+    let Some(parent_manifest) = record.dirty_parent else {
+        return Err(invalid("COW capture sidecar requires a parent"));
+    };
+    if sidecar.version != 1
+        || sidecar.manifest != record.manifest
+        || sidecar.parent_manifest != parent_manifest
+        || sidecar.mem_size != record.mem_size
+        || sidecar.upper_dev != upper.dev()
+        || sidecar.upper_ino != upper.ino()
+    {
+        return Err(invalid("COW capture sidecar identity mismatch"));
+    }
+    let body = serde_json::to_vec(&sidecar.dirty_log)
+        .map_err(|error| invalid(format!("serialize COW recovery dirty log: {error}")))?;
+    DirtyUnionLog::parse(&body, Some(record.mem_size))
+        .map(Some)
+        .map_err(|error| error.to_runtime_error())
 }
 
 fn read_quiesce_sidecar(
@@ -1356,6 +1439,44 @@ fn memsnap_serve_spec_with_sockets(
         .env_remove(MEMSERVE_SOCK_ENV))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn memsnap_cow_serve_spec_with_sockets(
+    config: &RuntimeConfigV1,
+    manifest: &Hash,
+    memsnap_binary: &Path,
+    front: &Path,
+    backend: &Path,
+    parent_stores: &[PathBuf],
+    log: &Path,
+    template: &Arc<CowTemplate>,
+    fc_api: &Path,
+) -> Result<ProcessSpec, RuntimeError> {
+    let vcpus = config
+        .firecracker
+        .as_ref()
+        .ok_or_else(|| invalid("COW requires Firecracker settings"))?
+        .vcpu_count;
+    Ok(memsnap_serve_spec_with_sockets(
+        config,
+        manifest,
+        memsnap_binary,
+        front,
+        backend,
+        parent_stores,
+        log,
+    )?
+    .arg("--cow")
+    .arg("--cow-lower-fd")
+    .arg(COW_LOWER_FD.to_string())
+    .arg("--cow-mem-size")
+    .arg(template.mem_size().to_string())
+    .arg("--cow-fc-api")
+    .arg(fc_api)
+    .arg("--cow-vcpus")
+    .arg(vcpus.to_string())
+    .inherit_fd(template.lower().as_raw_fd(), COW_LOWER_FD))
+}
+
 /// Build the Firecracker [`ProcessSpec`]: `firecracker --api-sock <sock>
 /// --id <sandbox-id>`, working directory the vhost socket directory
 /// (`config.socket_dir`, so the portable boot `"vhost.sock"` resolves to the
@@ -1374,7 +1495,12 @@ pub fn firecracker_process_spec(
         .ok_or_else(|| invalid("fs_only backend requires firecracker settings"))?;
     validate_socket_path(&paths.firecracker_api_socket).map_err(RuntimeError::from)?;
     let media = sandbox_media_paths(config);
-    Ok(ProcessSpec::new(&fc.binary)
+    let fc_stderr = if config.mem.is_cow() {
+        media.firecracker_log.with_file_name("fc-agent.log")
+    } else {
+        media.firecracker_log.clone()
+    };
+    let mut spec = ProcessSpec::new(&fc.binary)
         .arg("--api-sock")
         .arg(&paths.firecracker_api_socket)
         .arg("--id")
@@ -1382,8 +1508,18 @@ pub fn firecracker_process_spec(
         .current_dir(&config.socket_dir)
         .stdin(StdioSpec::Fd(fifo.as_raw_fd()))
         .stdout(StdioSpec::File(media.guest_log))
-        .stderr(StdioSpec::File(media.firecracker_log))
-        .env_remove(MEMSERVE_SOCK_ENV))
+        .stderr(StdioSpec::File(fc_stderr))
+        .env_remove(MEMSERVE_SOCK_ENV)
+        .env_remove(COW_AGENT_SOCK_ENV)
+        .env_remove(COW_BACKEND_SOCK_ENV);
+    if config.mem.is_cow() {
+        let (front, _) = serve_socket_paths(paths);
+        spec = spec
+            .arg("--log-path")
+            .arg(&media.firecracker_log)
+            .env(COW_AGENT_SOCK_ENV, front.as_os_str());
+    }
+    Ok(spec)
 }
 
 /// Create (or replace an existing FIFO at) `path` with mode `0600`.
@@ -1967,8 +2103,13 @@ fn runtime_compat_for_config(config: &RuntimeConfigV1) -> Result<RuntimeCompat, 
     let arch = uname_machine()?;
     let arch_json = serde_json::to_string(&arch)
         .map_err(|error| invalid(format!("serialize arch: {error}")))?;
+    let backend = if config.mem.is_cow() {
+        "cow_adaptive_v1"
+    } else {
+        "uffd"
+    };
     let machine = format!(
-        "{{\"arch\":{arch_json},\"config\":{{\"mem_size_mib\":{},\"vcpu_count\":{}}}}}",
+        "{{\"arch\":{arch_json},\"config\":{{\"mem_size_mib\":{},\"vcpu_count\":{},\"mem_backend\":\"{backend}\"}}}}",
         fc.mem_size_mib, fc.vcpu_count
     );
     Ok(RuntimeCompat::new(
@@ -2674,6 +2815,7 @@ struct FamilyServeState {
     serve: MemsnapFamilyServe,
     refs: BTreeMap<RuntimeKey, PathBuf>,
     pair_indices: BTreeMap<RuntimeKey, usize>,
+    pair_count: usize,
     available_pair_indices: BTreeSet<usize>,
     execution_seed: bool,
     seed_keepalive: bool,
@@ -2716,17 +2858,39 @@ struct FamilyRuntime {
     log_path: PathBuf,
 }
 
+fn socket_paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+        _ => false,
+    }
+}
+
 impl FamilyRuntime {
     fn new(serve: MemsnapFamilyServe, refs: BTreeMap<RuntimeKey, PathBuf>) -> Self {
         let identity = serve.identity().clone();
         let serve_identity = serve.process_identity();
         let log_path = serve.log_path().to_path_buf();
+        let pair_indices = serve
+            .child_sockets()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pair)| {
+                refs.iter()
+                    .find(|(_, front)| socket_paths_match(front, &pair.front))
+                    .map(|(key, _)| (key.clone(), index))
+            })
+            .collect();
+        let pair_count = serve.child_sockets().len();
         Self {
             registry: Mutex::new(Weak::new()),
             state: Mutex::new(FamilyServeState {
                 serve,
                 refs,
-                pair_indices: BTreeMap::new(),
+                pair_indices,
+                pair_count,
                 available_pair_indices: BTreeSet::new(),
                 execution_seed: false,
                 seed_keepalive: false,
@@ -2738,6 +2902,57 @@ impl FamilyRuntime {
             serve_identity,
             log_path,
         }
+    }
+
+    fn adopted(
+        serve: MemsnapFamilyServe,
+        refs: BTreeMap<RuntimeKey, PathBuf>,
+        pair_indices: BTreeMap<RuntimeKey, usize>,
+        pair_count: usize,
+        execution_seed: bool,
+        seed_pins: Option<LifetimeTargetPins>,
+    ) -> Result<Self, RuntimeError> {
+        if refs.len() != pair_indices.len()
+            || refs.keys().any(|key| !pair_indices.contains_key(key))
+        {
+            return Err(invalid("COW family resume refs and pair indices differ"));
+        }
+        let mut used = BTreeSet::new();
+        for index in pair_indices.values().copied() {
+            if index >= pair_count || !used.insert(index) {
+                return Err(invalid("COW family resume pair indices are invalid"));
+            }
+        }
+        let available_pair_indices = if execution_seed {
+            (0..pair_count)
+                .collect::<BTreeSet<_>>()
+                .difference(&used)
+                .copied()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let identity = serve.identity().clone();
+        let serve_identity = serve.process_identity();
+        let log_path = serve.log_path().to_path_buf();
+        Ok(Self {
+            registry: Mutex::new(Weak::new()),
+            state: Mutex::new(FamilyServeState {
+                serve,
+                refs,
+                pair_indices,
+                pair_count,
+                available_pair_indices,
+                execution_seed,
+                seed_keepalive: execution_seed,
+                shutdown: false,
+                seed_pins,
+                held_pins: Vec::new(),
+            }),
+            identity,
+            serve_identity,
+            log_path,
+        })
     }
 
     fn for_execution_seed(serve: MemsnapFamilyServe, pins: LifetimeTargetPins) -> Self {
@@ -2789,6 +3004,10 @@ impl FamilyRuntime {
         state.serve.is_running().unwrap_or_default()
     }
 
+    fn activate_adopted(&self) -> Result<(), RuntimeError> {
+        lock_unpoisoned(&self.state).serve.activate_adopted()
+    }
+
     fn hold_pins(&self, pins: Vec<LifetimeTargetPins>) {
         if pins.is_empty() {
             return;
@@ -2801,6 +3020,38 @@ impl FamilyRuntime {
 
     fn has_ref(&self, key: &RuntimeKey) -> bool {
         lock_unpoisoned(&self.state).refs.contains_key(key)
+    }
+
+    fn pair_index(&self, key: &RuntimeKey) -> Option<usize> {
+        let state = lock_unpoisoned(&self.state);
+        if let Some(index) = state.pair_indices.get(key).copied() {
+            return Some(index);
+        }
+        let front = state.refs.get(key)?;
+        let index = state
+            .serve
+            .child_sockets()
+            .iter()
+            .position(|pair| socket_paths_match(&pair.front, front));
+        if index.is_none() {
+            eprintln!(
+                "agentvfs: COW family pair lookup failed for {}: front={} sockets={:?}",
+                key.0,
+                front.display(),
+                state.serve.child_sockets()
+            );
+        }
+        index
+    }
+
+    fn pair_topology_for_socket(&self, front: &Path) -> Option<(usize, usize)> {
+        let state = lock_unpoisoned(&self.state);
+        let key = state
+            .refs
+            .iter()
+            .find(|(_, candidate)| socket_paths_match(candidate, front))?
+            .0;
+        Some((*state.pair_indices.get(key)?, state.pair_count))
     }
 
     fn has_available_pair(&self) -> bool {
@@ -2835,6 +3086,23 @@ impl FamilyRuntime {
         if state.refs.insert(key, socket).is_some() {
             return Err(invalid("duplicate child reference in family"));
         }
+        Ok(())
+    }
+
+    fn enable_execution_seed(&self, pins: LifetimeTargetPins) -> Result<(), RuntimeError> {
+        let mut state = lock_unpoisoned(&self.state);
+        if state.shutdown {
+            return Err(invalid("cannot recover an execution seed from a stopped family"));
+        }
+        if !state.execution_seed {
+            let used: BTreeSet<usize> = state.pair_indices.values().copied().collect();
+            state.available_pair_indices = (0..state.pair_count)
+                .filter(|index| !used.contains(index))
+                .collect();
+            state.execution_seed = true;
+        }
+        state.seed_keepalive = true;
+        state.seed_pins = Some(pins);
         Ok(())
     }
 
@@ -2939,6 +3207,9 @@ impl FamilyRuntime {
 
     fn shutdown(&self) {
         let mut state = lock_unpoisoned(&self.state);
+        if !state.serve.is_armed() {
+            return;
+        }
         state.seed_keepalive = false;
         state.available_pair_indices.clear();
         let refs = std::mem::take(&mut state.refs);
@@ -3023,6 +3294,7 @@ enum PrecreatedChild {
 }
 
 struct ExecutionParentTemplate {
+    owner: SandboxHandle,
     state_dir: PathBuf,
     vmstate: PathBuf,
     quiesce: Option<PathBuf>,
@@ -3052,6 +3324,7 @@ impl SharedStorage {
 }
 
 struct StorageSeed {
+    owner: SandboxHandle,
     store: PathBuf,
     parent_layers: Vec<PathBuf>,
     template: ForkTemplate,
@@ -3078,7 +3351,30 @@ impl Drop for StorageSeed {
 
 const PREWARM_FAMILY_CHILDREN: usize = 8;
 
+fn seed_family_topology(
+    config: &RuntimeConfigV1,
+    manifest: Hash,
+    pair_count: usize,
+) -> Result<(Vec<SandboxHandle>, Vec<ChildSocketPair>), RuntimeError> {
+    let children = (1..=pair_count)
+        .map(|index| {
+            Ok(SandboxHandle {
+                sandbox_id: crate::sandbox_runtime::SandboxId::new(format!("seed-child-{index}"))?,
+                generation: 1,
+            })
+        })
+        .collect::<Result<Vec<_>, RuntimeError>>()?;
+    let seed_dir = config
+        .sandbox_dir
+        .join(format!("fs-{}", &hash_to_hex(&manifest)[..16]));
+    let pairs = (0..pair_count)
+        .map(|index| ChildSocketPair::for_socket_dir(&seed_dir.join(format!("c{index}"))))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((children, pairs))
+}
+
 fn prewarm_family_for_seed(
+    cow_template: Option<Arc<CowTemplate>>,
     config: &RuntimeConfigV1,
     parent_layers: &[PathBuf],
     parent: &SandboxHandle,
@@ -3093,23 +3389,11 @@ fn prewarm_family_for_seed(
         "seed-{}",
         blake3::hash(op_id.as_str().as_bytes()).to_hex()
     ))?;
-    let children = (1..=PREWARM_FAMILY_CHILDREN)
-        .map(|index| {
-            Ok(SandboxHandle {
-                sandbox_id: crate::sandbox_runtime::SandboxId::new(format!("seed-child-{index}"))?,
-                generation: 1,
-            })
-        })
-        .collect::<Result<Vec<_>, RuntimeError>>()?;
-    let seed_dir = config.sandbox_dir.join(format!(
-        "fs-{}",
-        &hash_to_hex(&template.checkpoint().manifest())[..16]
-    ));
-    let child_pairs = children
-        .iter()
-        .enumerate()
-        .map(|(index, _)| ChildSocketPair::for_socket_dir(&seed_dir.join(format!("c{index}"))))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (children, child_pairs) = seed_family_topology(
+        config,
+        template.checkpoint().manifest(),
+        PREWARM_FAMILY_CHILDREN,
+    )?;
     let checkpoint = template.checkpoint().checkpoint().clone();
     let committed = vec![checkpoint];
     let plan = plan_fork_family(&ForkFamilyRequest {
@@ -3138,7 +3422,11 @@ fn prewarm_family_for_seed(
         &config.kill_escalation,
     )
     .with_working_dir(config.sandbox_dir.clone());
-    let paths = derive_sandbox_paths(config, state_dir)?;
+    let family_config = if let Some(cow_template) = cow_template {
+        family_config.with_cow_template(cow_template)
+    } else {
+        family_config
+    };
     let mut spawned_identity = None;
     let spawned = MemsnapFamilyServe::spawn_with_post_spawn_prevalidated(
         &plan,
@@ -3147,12 +3435,15 @@ fn prewarm_family_for_seed(
             spawned_identity = Some(serve_handle.identity);
             persist_seed_serve(
                 parent,
-                &paths,
+                state_dir,
                 serve_handle,
                 child_pairs[0].front.clone(),
                 &plan.identity.serve_id,
                 &family_log,
                 ProcessStateStatus::Starting,
+                template.checkpoint().checkpoint(),
+                child_pairs.len(),
+                false,
             )
         },
     );
@@ -3160,12 +3451,15 @@ fn prewarm_family_for_seed(
         Ok(serve) => {
             let ready = match persist_seed_serve(
                 parent,
-                &paths,
+                state_dir,
                 serve.handle(),
                 child_pairs[0].front.clone(),
                 &plan.identity.serve_id,
                 &family_log,
                 ProcessStateStatus::Running,
+                template.checkpoint().checkpoint(),
+                child_pairs.len(),
+                false,
             ) {
                 Ok(()) => true,
                 Err(error) => {
@@ -3189,12 +3483,15 @@ fn prewarm_family_for_seed(
                 if let Some(partial) = serve.as_ref() {
                     if let Err(persist_error) = persist_seed_serve(
                         parent,
-                        &paths,
+                        state_dir,
                         partial.handle(),
                         child_pairs[0].front.clone(),
                         &plan.identity.serve_id,
                         &family_log,
                         ProcessStateStatus::Starting,
+                template.checkpoint().checkpoint(),
+                child_pairs.len(),
+                false,
                     ) {
                         eprintln!(
                             "agentvfs: failed to persist retained seed serve: {persist_error}"
@@ -3240,6 +3537,14 @@ impl StorageSeed {
 
     fn retire_prewarm(&mut self) {
         self.prewarm_ready = false;
+        if self
+            .prewarm_family
+            .as_ref()
+            .is_some_and(|family| !family.is_armed())
+        {
+            self.prewarm_family.take();
+            return;
+        }
         if let Some(mut family) = self.prewarm_family.take() {
             let identity = family.process_identity();
             match family.shutdown() {
@@ -3278,6 +3583,18 @@ impl StorageSeed {
         record: &PendingCheckpointRecord,
         runtime_compat: &RuntimeCompat,
     ) -> Result<Self, RuntimeError> {
+        let cow_template = if config.mem.is_cow() {
+            let layers = open_memory_layers_read_only_cfg(&config.store, parent_layers)?;
+            let (primary, parents) = layers
+                .split_first()
+                .ok_or_else(|| invalid("COW seed requires a primary memory store"))?;
+            Some(Arc::new(
+                CowTemplate::build(primary, parents, &record.manifest)
+                    .map_err(|error| invalid(format!("build COW seed template: {error}")))?,
+            ))
+        } else {
+            None
+        };
         let checkpoint = CheckpointRef {
             commit,
             manifest: Some(record.manifest),
@@ -3312,8 +3629,17 @@ impl StorageSeed {
             ForkTemplate::from_published(checkpoint, record.tree, head, runtime_compat.clone())?;
         let _shared = shared;
         let (prewarm_family, prewarm_pairs, prewarm_ready, prewarm_cleanup_uncertain) =
-            prewarm_family_for_seed(config, parent_layers, parent, op_id, state_dir, &template)?;
+            prewarm_family_for_seed(
+                cow_template,
+                config,
+                parent_layers,
+                parent,
+                op_id,
+                state_dir,
+                &template,
+            )?;
         Ok(Self {
+            owner: parent.clone(),
             store: config.store.clone(),
             parent_layers: parent_layers.to_vec(),
             template,
@@ -3463,6 +3789,7 @@ struct SandboxRuntime {
     vm_paused: bool,
     retained_capture: Option<RetainedLiveCapture>,
     serve_sockets: Option<(PathBuf, PathBuf)>,
+    cow: Option<CowChildExport>,
     memory_base: Option<CheckpointMemoryBase>,
     storage_seed: Option<StorageSeed>,
     seed_build: Option<SeedBuild>,
@@ -3540,6 +3867,7 @@ impl SandboxRuntime {
             vm_paused: false,
             retained_capture: None,
             serve_sockets: None,
+            cow: None,
             memory_base: None,
             storage_seed: None,
             seed_build: None,
@@ -3794,6 +4122,27 @@ impl SandboxRuntime {
         self.release_guest_go(seq, &format!("GO {seq} - lin:inplace{seq}"), timeout_ms)
     }
 
+    fn activate_adopted(&mut self) -> Result<(), RuntimeError> {
+        for handle in [self.firecracker, self.nydusd, self.serve]
+            .into_iter()
+            .flatten()
+        {
+            self.supervisor.activate_adopted(handle)?;
+        }
+        if let Some(family) = &self.family {
+            family.activate_adopted()?;
+        }
+        if let Some(seed) = &mut self.storage_seed {
+            if let Some(family) = &mut seed.prewarm_family {
+                family.activate_adopted()?;
+            }
+            if let Some(family) = &seed.execution_family {
+                family.activate_adopted()?;
+            }
+        }
+        Ok(())
+    }
+
     fn process_records(
         &mut self,
         paths: &SandboxPaths,
@@ -3835,6 +4184,9 @@ impl SandboxRuntime {
             );
         }
         if let Some(handle) = self.firecracker {
+            let mut extra = self.fc_record_extra();
+            extra["execution_preparing"] =
+                json!(self.execution_intent.is_some() && !self.started);
             records.push(
                 ProcessRecord::new(
                     "firecracker",
@@ -3847,7 +4199,7 @@ impl SandboxRuntime {
                 )
                 .with_identity(handle.identity)
                 .with_socket(self.fc_api_socket.clone())
-                .with_extra(self.fc_record_extra()),
+                .with_extra(extra),
             );
         }
         if let Some(handle) = self.serve {
@@ -3875,6 +4227,9 @@ impl SandboxRuntime {
                 .family_serve_socket
                 .clone()
                 .unwrap_or_else(|| serve_socket_paths(paths).0);
+            let (pair_index, pair_count) = family
+                .pair_topology_for_socket(&socket)
+                .ok_or_else(|| invalid("family serve socket has no registered pair topology"))?;
             records.push(
                 ProcessRecord::new(
                     "serve",
@@ -3889,7 +4244,10 @@ impl SandboxRuntime {
                 .with_socket(socket)
                 .with_extra(json!({
                     "family_serve_id": family.identity().serve_id,
+                    "family_manifest": hash_to_hex(&family.identity().manifest),
                     "log": path_string(family.log_path()),
+                    "pair_index": pair_index,
+                    "pair_count": pair_count,
                 })),
             );
         }
@@ -4673,7 +5031,30 @@ fn merge_spawned_process_record(
     socket: PathBuf,
     extra: Option<Value>,
 ) -> Result<(), RuntimeError> {
-    let store = ProcessStateStore::in_dir(&paths.state_dir);
+    merge_spawned_process_record_in_dir(
+        handle,
+        &paths.state_dir,
+        key,
+        role,
+        status,
+        process,
+        socket,
+        extra,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_spawned_process_record_in_dir(
+    handle: &crate::sandbox_runtime::SandboxHandle,
+    state_dir: &Path,
+    key: &str,
+    role: &str,
+    status: ProcessStateStatus,
+    process: ProcessHandle,
+    socket: PathBuf,
+    extra: Option<Value>,
+) -> Result<(), RuntimeError> {
+    let store = ProcessStateStore::in_dir(state_dir);
     let _guard = store.lock().map_err(RuntimeError::from)?;
     let mut record = match store.read() {
         Ok(Some(record)) => record,
@@ -4723,18 +5104,22 @@ fn remove_process_record(
     store.write_locked(&record).map_err(RuntimeError::from)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_seed_serve(
     parent: &crate::sandbox_runtime::SandboxHandle,
-    paths: &SandboxPaths,
+    state_dir: &Path,
     serve_handle: ProcessHandle,
     socket: PathBuf,
     serve_id: &str,
     serve_log: &Path,
     status: ProcessStateStatus,
+    checkpoint: &CheckpointRef,
+    pair_count: usize,
+    execution_seed: bool,
 ) -> Result<(), RuntimeError> {
-    merge_spawned_process_record(
+    merge_spawned_process_record_in_dir(
         parent,
-        paths,
+        state_dir,
         SEED_SERVE_PROCESS_KEY,
         "serve",
         status,
@@ -4742,6 +5127,11 @@ fn persist_seed_serve(
         socket,
         Some(json!({
             "family_serve_id": serve_id,
+            "family_manifest": checkpoint.manifest.map(|manifest| hash_to_hex(&manifest)),
+            "checkpoint_commit": hash_to_hex(&checkpoint.commit),
+            "checkpoint_generation": checkpoint.generation,
+            "pair_count": pair_count,
+            "execution_seed": execution_seed,
             "log": path_string(serve_log),
         })),
     )
@@ -4756,23 +5146,61 @@ thread_local! {
 fn persist_family_serve_for_children(
     children: &[ForkChildCall],
     child_pairs: &[ChildSocketPair],
+    family_manifest: Hash,
     serve_handle: ProcessHandle,
     serve_id: &str,
     serve_log: &Path,
 ) -> Result<(), RuntimeError> {
-    let extra = json!({
-        "family_serve_id": serve_id,
-        "log": path_string(serve_log),
-    });
+    let pair_indices: Vec<usize> = (0..children.len()).collect();
+    persist_family_serve_for_children_at(
+        children,
+        child_pairs,
+        &pair_indices,
+        child_pairs.len(),
+        family_manifest,
+        serve_handle,
+        serve_id,
+        serve_log,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_family_serve_for_children_at(
+    children: &[ForkChildCall],
+    child_pairs: &[ChildSocketPair],
+    pair_indices: &[usize],
+    pair_count: usize,
+    family_manifest: Hash,
+    serve_handle: ProcessHandle,
+    serve_id: &str,
+    serve_log: &Path,
+) -> Result<(), RuntimeError> {
+    if children.len() != child_pairs.len() || children.len() != pair_indices.len() {
+        return Err(invalid("family persistence topology length mismatch"));
+    }
     let mut first_error: Option<RuntimeError> = None;
-    for (child, pair) in children.iter().zip(child_pairs.iter()) {
+    for ((child, pair), pair_index) in children
+        .iter()
+        .zip(child_pairs.iter())
+        .zip(pair_indices.iter())
+    {
+        if *pair_index >= pair_count {
+            return Err(invalid("family persistence pair index is out of bounds"));
+        }
+        let extra = json!({
+            "family_serve_id": serve_id,
+            "family_manifest": hash_to_hex(&family_manifest),
+            "log": path_string(serve_log),
+            "pair_index": *pair_index,
+            "pair_count": pair_count,
+        });
         if let Err(error) = merge_spawned_process_extra(
             &child.handle,
             &child.paths,
             "serve",
             serve_handle,
             pair.front.clone(),
-            Some(extra.clone()),
+            Some(extra),
         ) {
             first_error.get_or_insert(error);
         }
@@ -4785,6 +5213,14 @@ fn persist_family_serve_for_children(
         return Err(invalid("injected post-spawn persistence failure"));
     }
     Ok(())
+}
+
+fn cas_contains_pending(cas: &CasTruth, record: &PendingCheckpointRecord) -> bool {
+    cas.head.is_some_and(|head| {
+        cas.published.iter().any(|checkpoint| {
+            checkpoint.commit == head && checkpoint.manifest == Some(record.manifest)
+        })
+    })
 }
 
 fn read_cas_truth(
@@ -5073,6 +5509,12 @@ fn checked_resume_with_record(
         phase,
     )?;
     runtime.vm_paused = false;
+    if let Some(cow) = &runtime.cow {
+        cow.mark_resumed()
+            .map_err(|error| invalid(format!("mark COW resume fence: {error}")))?;
+        cow.unfreeze(Duration::from_millis(resume_timeout))
+            .map_err(|error| invalid(format!("unfreeze COW resume fence: {error}")))?;
+    }
     record.vm_resumed = true;
     record.vm_paused = true;
     record.guest_released = false;
@@ -5223,6 +5665,9 @@ fn apply_resume_fence(
     match resumed {
         Ok(()) => {
             runtime.vm_paused = false;
+            if let Some(cow) = &runtime.cow {
+                let _ = cow.mark_resumed();
+            }
             let lineage = format!("inplace{}", quiesce.map(GuestQuiesce::seq).unwrap_or(0));
             if release_guest_after_resume(runtime, config, quiesce, &lineage).is_err() {
                 observer.resume_fence(false);
@@ -5307,6 +5752,14 @@ fn handle_live_checkpoint_error(
     observer: &mut dyn LiveTransactionObserver,
     error: RuntimeError,
 ) -> Result<BackendLiveCheckpointOutcome, RuntimeError> {
+    if let Some(cow) = &runtime.cow {
+        if let Err(unfreeze_error) = cow.unfreeze(Duration::from_millis(config.timeouts.quiesce_ms))
+        {
+            eprintln!(
+                "agentvfs: COW unfreeze during checkpoint error handling failed: {unfreeze_error}"
+            );
+        }
+    }
     if let Some(mut capture) = progress.capture.take() {
         let retain = progress.pending.as_ref().is_some_and(|pending| {
             matches!(
@@ -5497,14 +5950,39 @@ fn run_live_checkpoint(
         let pause_started = Instant::now();
         progress.pause_attempted = true;
         runtime.vm_paused = true;
+        if let Some(cow) = &runtime.cow {
+            cow.mark_paused()
+                .map_err(|error| invalid(format!("mark COW checkpoint pause: {error}")))?;
+            let blocked = usize::from(
+                config
+                    .firecracker
+                    .as_ref()
+                    .expect("COW requires Firecracker settings")
+                    .vcpu_count,
+            );
         fc_call_empty(
             &fc_api,
             "PATCH",
             "/vm",
-            Some(&json!({"state": "Paused"})),
+                Some(&json!({"state": "CowPause", "blocked_vcpus": blocked})),
+                operation_timeout,
+                "firecracker-cow-checkpoint-pause",
+            )?;
+        }
+        fc_call_empty(
+            &fc_api,
+            "PATCH",
+            "/vm",
+            Some(
+                &json!({"state": (if runtime.cow.is_some() { "CowCheckpointPause" } else { "Paused" })}),
+            ),
             operation_timeout,
             "firecracker-pause",
         )?;
+        if let Some(cow) = &runtime.cow {
+            cow.freeze(Duration::from_millis(operation_timeout))
+                .map_err(|error| invalid(format!("freeze COW checkpoint: {error}")))?;
+        }
         let paused_at_ns = monotonic_now_ns();
         progress.paused = true;
         runtime.capture_seq = pause_seq;
@@ -5659,7 +6137,7 @@ fn run_live_checkpoint(
             // derives the new manifest depth before spawning the capture.
             let parent_depth = base.depth;
             let mut dirty_log = None;
-            if dirty_mode == DirtyMode::Union {
+            if dirty_mode == DirtyMode::Union && runtime.cow.is_none() {
                 let fetch_started = Instant::now();
                 progress.dirty_fetch = FetchState::Issued;
                 observer.dirty_fetch_updated(FetchState::Issued);
@@ -5685,6 +6163,19 @@ fn run_live_checkpoint(
                         }
                         return Err(mapped);
                     }
+                }
+            }
+            let mut cow_dirty_log = None;
+            if dirty_mode == DirtyMode::Union {
+                if let Some(cow) = &runtime.cow {
+                    let body = cow
+                        .dirty_log_json()
+                        .map_err(|error| invalid(format!("read COW upper bitmap: {error}")))?;
+                    dirty_log = Some(
+                        DirtyUnionLog::parse(&body, Some(mem_size))
+                            .map_err(|error| error.to_runtime_error())?,
+                    );
+                    cow_dirty_log = Some(body);
                 }
             }
             if config.mem.prefault == Some(PrefaultMode::Required) {
@@ -5726,7 +6217,7 @@ fn run_live_checkpoint(
                 DiffManifestShape::Sparse
             };
             let capture_started = Instant::now();
-            let capture = capture_diff_live(&DiffCaptureRequest {
+            let capture_request = DiffCaptureRequest {
                 operation_id: call.op_id.clone(),
                 identity: fc_identity,
                 pause_seq,
@@ -5748,7 +6239,12 @@ fn run_live_checkpoint(
                     call.op_id.as_str(),
                     pause_seq,
                 )),
-            })
+            };
+            let capture = if let Some(cow) = &runtime.cow {
+                capture_diff_live_cow(&capture_request, cow)
+            } else {
+                capture_diff_live(&capture_request)
+            }
             .map_err(|error| error.to_runtime_error())?;
             timings.capture_us = elapsed_us(capture_started);
             let manifest = capture.artifact_ref().manifest;
@@ -5759,6 +6255,20 @@ fn run_live_checkpoint(
             progress.canonical = Some((canonical.clone(), quiesce_sidecar_path(config, &manifest)));
             let _sidecar = write_quiesce_sidecar(config, &manifest, quiesce)?;
             let meta = capture.meta().clone();
+            if let (Some(cow), Some(body)) = (&runtime.cow, cow_dirty_log.as_deref()) {
+                let upper = cow
+                    .upper()
+                    .metadata()
+                    .map_err(|error| invalid(format!("stat COW capture upper: {error}")))?;
+                write_cow_capture_sidecar(
+                    config,
+                    &manifest,
+                    base.manifest,
+                    mem_size,
+                    &upper,
+                    body,
+                )?;
+            }
             let dirty_fetch = if dirty_mode == DirtyMode::Union {
                 FetchState::Issued
             } else {
@@ -5779,6 +6289,10 @@ fn run_live_checkpoint(
             progress.capture = Some(RetainedLiveCapture::Diff(Box::new(capture)));
         }
 
+        if let Some(cow) = &runtime.cow {
+            cow.unfreeze(Duration::from_millis(operation_timeout))
+                .map_err(|error| invalid(format!("unfreeze COW checkpoint: {error}")))?;
+        }
         // Shared resume -> land -> publish. The capture's resume gate must be
         // acquired while paused (root union requires the settled baseline).
         progress
@@ -5797,6 +6311,10 @@ fn run_live_checkpoint(
             &mut progress,
             "firecracker-resume",
         )?;
+        if let Some(cow) = &runtime.cow {
+            cow.mark_resumed()
+                .map_err(|error| invalid(format!("mark COW checkpoint resumed: {error}")))?;
+        }
         complete_guest_release(
             runtime,
             config,
@@ -6416,6 +6934,7 @@ type RuntimeCell = Arc<Mutex<SandboxRuntime>>;
 /// live-deferred single-sandbox transactions, and the Phase 3 pure-FC warm
 /// pool / layered fork family boundaries.
 type StorageContextMap = BTreeMap<(PathBuf, Vec<PathBuf>), Arc<SharedStorage>>;
+type CowTemplateMap = BTreeMap<Hash, Arc<CowTemplate>>;
 
 #[derive(Default)]
 pub struct FirecrackerBackend {
@@ -6424,6 +6943,8 @@ pub struct FirecrackerBackend {
     pools: Mutex<BTreeMap<RuntimeKey, Arc<FcWarmPool>>>,
     retained_pins: Mutex<BTreeMap<RuntimeKey, Vec<LifetimeTargetPins>>>,
     storage_contexts: Mutex<StorageContextMap>,
+    cow_templates: Mutex<CowTemplateMap>,
+    cow_recovery: Mutex<()>,
 }
 
 impl Drop for FirecrackerBackend {
@@ -6457,6 +6978,30 @@ impl FirecrackerBackend {
         Ok(contexts
             .entry(key)
             .or_insert_with(|| shared.clone())
+            .clone())
+    }
+
+    fn cow_template(
+        &self,
+        config: &RuntimeConfigV1,
+        parent_layers: &[PathBuf],
+        manifest: &Hash,
+    ) -> Result<Arc<CowTemplate>, RuntimeError> {
+        if let Some(template) = lock_unpoisoned(&self.cow_templates).get(manifest).cloned() {
+            return Ok(template);
+        }
+        let layers = open_memory_layers_read_only_cfg(&config.store, parent_layers)?;
+        let (primary, parents) = layers
+            .split_first()
+            .ok_or_else(|| invalid("COW template requires a primary memory store"))?;
+        let template = Arc::new(
+            CowTemplate::build(primary, parents, manifest)
+                .map_err(|error| invalid(format!("build COW template: {error}")))?,
+        );
+        let mut templates = lock_unpoisoned(&self.cow_templates);
+        Ok(templates
+            .entry(*manifest)
+            .or_insert_with(|| template.clone())
             .clone())
     }
 
@@ -6548,6 +7093,29 @@ impl FirecrackerBackend {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    fn cleanup_orphans_preserving_registered_families(
+        &self,
+        persisted: &[ProcessRecord],
+        kill_grace_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let family_ids: BTreeSet<String> = lock_unpoisoned(&self.families).keys().cloned().collect();
+        let direct: Vec<ProcessRecord> = persisted
+            .iter()
+            .filter(|record| {
+                if record.role != "serve" {
+                    return true;
+                }
+                record
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra["family_serve_id"].as_str())
+                    .is_none_or(|serve_id| !family_ids.contains(serve_id))
+            })
+            .cloned()
+            .collect();
+        cleanup_orphan_records(&direct, None, kill_grace_ms)
     }
 
     fn retain_target_pins(
@@ -6642,6 +7210,7 @@ impl FirecrackerBackend {
             persist_family_serve_for_children(
                 children,
                 child_pairs,
+                plan.identity.manifest,
                 serve_handle,
                 &serve_id,
                 &serve_log,
@@ -6664,6 +7233,7 @@ impl FirecrackerBackend {
                     if let Err(persist_error) = persist_family_serve_for_children(
                         children,
                         child_pairs,
+                        plan.identity.manifest,
                         partial.handle(),
                         &serve_id,
                         &serve_log,
@@ -6923,6 +7493,7 @@ impl FirecrackerBackend {
             lock_unpoisoned(&cell).join_seed_build();
         }
         lock_unpoisoned(&self.storage_contexts).clear();
+        lock_unpoisoned(&self.cow_templates).clear();
         let families: Vec<Arc<FamilyRuntime>> =
             std::mem::take(&mut *lock_unpoisoned(&self.families))
                 .into_values()
@@ -7392,6 +7963,11 @@ impl FirecrackerBackend {
         let fc_handle = runtime
             .firecracker
             .ok_or_else(|| invalid("prepared firecracker process missing"))?;
+        let cow_template = if config.mem.is_cow() {
+            Some(self.cow_template(config, &parent_layers, &manifest)?)
+        } else {
+            None
+        };
 
         let restore_result = (|| -> Result<(RecoveryTimings, u32), RuntimeError> {
             let mut inner_timings = RecoveryTimings::default();
@@ -7417,13 +7993,27 @@ impl FirecrackerBackend {
                     }
                 }
             }
-            let serve_spec = memsnap_serve_process_spec(
+            let serve_spec = if let Some(template) = &cow_template {
+                memsnap_cow_serve_spec_with_sockets(
+                    config,
+                    &manifest,
+                    &memsnap_binary,
+                    &serve_front,
+                    &serve_back,
+                    &parent_layers,
+                    &serve_log_path(config),
+                    template,
+                    &runtime.fc_api_socket,
+                )?
+            } else {
+                memsnap_serve_process_spec(
                 config,
                 paths,
                 &manifest,
                 &memsnap_binary,
                 &parent_layers,
-            )?;
+                )?
+            };
             let serve_handle = runtime
                 .supervisor
                 .spawn(&serve_spec)
@@ -7452,6 +8042,16 @@ impl FirecrackerBackend {
                     ))
                 })?;
             runtime.serve_sockets = Some((serve_front.clone(), serve_back.clone()));
+            if let Some(template) = &cow_template {
+                let export = CowChildExport::open(serve_handle.identity.pid, template.mem_size())
+                    .map_err(|error| {
+                    invalid(format!("open COW coordinator export: {error}"))
+                })?;
+                export
+                    .set_fc_api(&runtime.fc_api_socket)
+                    .map_err(|error| invalid(format!("bind COW FC API: {error}")))?;
+                runtime.cow = Some(export);
+            }
             inner_timings.serve_us = elapsed_us(serve_started);
 
             // 2. nydusd with the per-sandbox AGENTVFS_MEMSERVE_SOCK env.
@@ -7564,8 +8164,11 @@ impl FirecrackerBackend {
             let load_body = json!({
                 "snapshot_path": path_string(&vmstate),
                 "mem_backend": {
-                    "backend_path": path_string(&serve_front),
-                    "backend_type": "Uffd",
+                    "backend_path": cow_template
+                        .as_ref()
+                        .map(|template| path_string(&template.lower_path()))
+                        .unwrap_or_else(|| path_string(&serve_front)),
+                    "backend_type": if cow_template.is_some() { "Cow" } else { "Uffd" },
                 },
                 "resume_vm": false,
                 "track_dirty_pages": true,
@@ -7702,6 +8305,10 @@ impl FirecrackerBackend {
                 operation_timeout,
                 "firecracker-restore-resume",
             )?;
+            if let Some(cow) = &runtime.cow {
+                cow.mark_resumed()
+                    .map_err(|error| invalid(format!("mark COW resumed: {error}")))?;
+            }
             if let Some(exit) = runtime
                 .supervisor
                 .reap(fc_handle)
@@ -7840,6 +8447,7 @@ impl FirecrackerBackend {
         paths: &SandboxPaths,
         media: &SandboxMediaPaths,
     ) -> Result<BackendStopOutcome, RuntimeError> {
+        let _cow_recovery = lock_unpoisoned(&self.cow_recovery);
         let kill_grace_ms = config.kill_escalation.kill_grace_ms;
         let key = Self::key(call.handle);
         let mut records: Vec<ProcessRecord> = Vec::new();
@@ -7950,7 +8558,9 @@ impl FirecrackerBackend {
             }
         } else {
             let persisted = read_persisted_processes(paths);
-            if let Err(error) = cleanup_orphan_records(&persisted, None, kill_grace_ms) {
+            if let Err(error) =
+                self.cleanup_orphans_preserving_registered_families(&persisted, kill_grace_ms)
+            {
                 cleanup_error.get_or_insert(error);
             } else {
                 for record in &persisted {
@@ -8246,6 +8856,7 @@ impl FirecrackerBackend {
                 None
             };
             return Some(ExecutionParentTemplate {
+                owner: seed.owner.clone(),
                 state_dir: seed.state_dir.clone(),
                 vmstate: seed.vmstate.clone(),
                 quiesce: seed.quiesce.clone(),
@@ -8276,7 +8887,9 @@ impl FirecrackerBackend {
 
     fn attach_execution_family(
         &self,
+        parent: &SandboxHandle,
         parent_state_dir: &Path,
+        checkpoint: &CheckpointRef,
         child: &ForkChildCall,
         family: Arc<FamilyRuntime>,
         seed_pairs: &[ChildSocketPair],
@@ -8292,19 +8905,29 @@ impl FirecrackerBackend {
                 std::slice::from_ref(child),
                 std::slice::from_ref(&canonical),
             )?;
-            persist_family_serve_for_children(
+            persist_family_serve_for_children_at(
                 std::slice::from_ref(child),
                 std::slice::from_ref(&canonical),
+                std::slice::from_ref(&index),
+                seed_pairs.len(),
+                family.identity().manifest,
                 family.serve_handle(),
                 &family.identity().serve_id,
                 family.log_path(),
             )?;
             family.add_ref(Self::key(&child.handle), canonical.front.clone())?;
             self.register_family(&family);
-            remove_process_record(
+            persist_seed_serve(
+                parent,
                 parent_state_dir,
-                SEED_SERVE_PROCESS_KEY,
-                family.process_identity(),
+                family.serve_handle(),
+                seed_pairs[0].front.clone(),
+                &family.identity().serve_id,
+                family.log_path(),
+                ProcessStateStatus::Running,
+                checkpoint,
+                seed_pairs.len(),
+                true,
             )?;
             Ok(canonical.clone())
         })();
@@ -8526,6 +9149,11 @@ impl FirecrackerBackend {
             }
             timings.config_us = elapsed_us(config_started);
         }
+        let cow_template = if config.mem.is_cow() {
+            Some(self.cow_template(config, &child.parent_store_layers, &manifest)?)
+        } else {
+            None
+        };
         let attempt = (|| -> Result<(), RuntimeError> {
             let effective_paths = runtime.effective_paths(paths);
             let fc_handle = runtime
@@ -8546,6 +9174,23 @@ impl FirecrackerBackend {
                 if !family.is_running() {
                     return Err(invalid("family serve exited before child load"));
                 }
+                    if let Some(template) = &cow_template {
+                        let index = family
+                            .pair_index(&Self::key(&child.handle))
+                            .ok_or_else(|| invalid("COW family pair index missing"))?;
+                        let export = CowChildExport::open_at(
+                            family.serve_handle().identity.pid,
+                            index,
+                            template.mem_size(),
+                        )
+                        .map_err(|error| {
+                            invalid(format!("open COW family child export: {error}"))
+                        })?;
+                        export
+                            .set_fc_api(&runtime.fc_api_socket)
+                            .map_err(|error| invalid(format!("bind COW family FC API: {error}")))?;
+                        runtime.cow = Some(export);
+                    }
             } else {
                 for path in [&child_pair.front, &child_pair.backend] {
                     match probe_unix_socket(path).map_err(RuntimeError::from)? {
@@ -8567,7 +9212,8 @@ impl FirecrackerBackend {
                         }
                     }
                 }
-                let serve_spec = memsnap_serve_spec_with_sockets(
+                    let serve_spec = if let Some(template) = &cow_template {
+                        memsnap_cow_serve_spec_with_sockets(
                     config,
                     &manifest,
                     memsnap_binary,
@@ -8575,7 +9221,20 @@ impl FirecrackerBackend {
                     &child_pair.backend,
                     &child.parent_store_layers,
                     &serve_log_path(config),
-                )?;
+                            template,
+                            &runtime.fc_api_socket,
+                        )?
+                    } else {
+                        memsnap_serve_spec_with_sockets(
+                            config,
+                            &manifest,
+                            memsnap_binary,
+                            &child_pair.front,
+                            &child_pair.backend,
+                            &child.parent_store_layers,
+                            &serve_log_path(config),
+                        )?
+                    };
                 let serve_handle = runtime
                     .supervisor
                     .spawn(&serve_spec)
@@ -8605,6 +9264,17 @@ impl FirecrackerBackend {
                             read_log_tail(&serve_log_path(config), 4096)
                         ))
                     })?;
+                    if let Some(template) = &cow_template {
+                        let export =
+                            CowChildExport::open(serve_handle.identity.pid, template.mem_size())
+                                .map_err(|error| {
+                                    invalid(format!("open COW child export: {error}"))
+                                })?;
+                        export
+                            .set_fc_api(&runtime.fc_api_socket)
+                            .map_err(|error| invalid(format!("bind COW child FC API: {error}")))?;
+                        runtime.cow = Some(export);
+                    }
             }
 
             timings.serve_us = elapsed_us(serve_started);
@@ -8625,8 +9295,11 @@ impl FirecrackerBackend {
             let load_body = json!({
                 "snapshot_path": path_string(&local_vmstate),
                 "mem_backend": {
-                    "backend_path": path_string(&child_pair.front),
-                    "backend_type": "Uffd",
+                        "backend_path": cow_template
+                            .as_ref()
+                            .map(|template| path_string(&template.lower_path()))
+                            .unwrap_or_else(|| path_string(&child_pair.front)),
+                        "backend_type": if cow_template.is_some() { "Cow" } else { "Uffd" },
                 },
                 "resume_vm": false,
                 "track_dirty_pages": true,
@@ -8773,6 +9446,10 @@ impl FirecrackerBackend {
                     operation_timeout,
                     "firecracker-fork-resume",
                 )?;
+                if let Some(cow) = &runtime.cow {
+                    cow.mark_resumed()
+                        .map_err(|error| invalid(format!("mark COW child resumed: {error}")))?;
+                }
                 if let Some(exit) = runtime
                     .supervisor
                     .reap(fc_handle)
@@ -9162,6 +9839,15 @@ impl FirecrackerBackend {
                 &config.kill_escalation,
             )
             .with_working_dir(config.sandbox_dir.clone());
+                let family_config = if config.mem.is_cow() {
+                    family_config.with_cow_template(self.cow_template(
+                        config,
+                        &parent_layers,
+                        &checkpoint.manifest(),
+                    )?)
+                } else {
+                    family_config
+                };
             Some((plan, family_config))
         } else {
             None
@@ -9226,9 +9912,13 @@ impl FirecrackerBackend {
                     let serve_id = serve.identity().serve_id.clone();
                     let identity = serve.process_identity();
                     let claimed = (|| {
-                        persist_family_serve_for_children(
+                        let pair_indices: Vec<usize> = (0..children.len()).collect();
+                        persist_family_serve_for_children_at(
                             children,
                             &child_pairs,
+                            &pair_indices,
+                            serve.child_sockets().len(),
+                            manifest,
                             serve.handle(),
                             &serve_id,
                             serve.log_path(),
@@ -9679,11 +10369,8 @@ fn cleanup_failed_start(
         {
             Ok(_) => {
                 runtime.firecracker = None;
-                if let Err(error) = remove_process_record(
-                    &paths.state_dir,
-                    "firecracker",
-                    identity,
-                ) {
+                if let Err(error) = remove_process_record(&paths.state_dir, "firecracker", identity)
+                {
                     eprintln!("agentvfs: failed to remove killed Start FC record: {error}");
                 }
             }
@@ -9777,6 +10464,10 @@ impl FirecrackerBackend {
                 config.timeouts.operation_ms,
                 "firecracker-execution-template-start",
             )?;
+            if let Some(cow) = &runtime.cow {
+                cow.mark_resumed()
+                    .map_err(|error| invalid(format!("mark COW execution template resumed: {error}")))?;
+            }
             timings.instance_start_us = elapsed_us(resume_started);
             if let Some(exit) = runtime
                 .supervisor
@@ -9823,7 +10514,9 @@ impl FirecrackerBackend {
                 config.kill_escalation.kill_grace_ms,
             );
             if let Some(family) = family {
-                if let Err(release_error) = self.release_execution_family_record(&child, &family) {
+                    if let Err(release_error) =
+                        self.release_execution_family_record(&child, &family)
+                    {
                     eprintln!(
                         "agentvfs: execution template start cleanup could not release family: {release_error}"
                     );
@@ -9837,6 +10530,811 @@ impl FirecrackerBackend {
         };
         timings.total_us = elapsed_us(total_started).max(1);
         Ok(BackendStartOutcome { processes, timings })
+    }
+}
+
+struct RecoveredFamilyTopology {
+    refs: BTreeMap<RuntimeKey, PathBuf>,
+    pair_indices: BTreeMap<RuntimeKey, usize>,
+    pair_count: usize,
+    child_handles: Vec<SandboxHandle>,
+    sockets: Vec<ChildSocketPair>,
+}
+
+fn scan_recovered_family_topology(
+    state_root: &Path,
+    serve_id: &str,
+    serve_identity: ProcessIdentity,
+) -> Result<RecoveredFamilyTopology, RuntimeError> {
+    let mut topology = RecoveredFamilyTopology {
+        refs: BTreeMap::new(),
+        pair_indices: BTreeMap::new(),
+        pair_count: 0,
+        child_handles: Vec::new(),
+        sockets: Vec::new(),
+    };
+    for entry in fs::read_dir(state_root)
+        .map_err(|error| state_io(state_root, "scan COW family state", error))?
+    {
+        let entry = entry.map_err(|error| {
+            state_io(state_root, "read COW family state entry", error)
+        })?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let store = ProcessStateStore::in_dir(&entry.path());
+        let Ok(Some(state)) = store.read() else {
+            continue;
+        };
+        let child_processes_live = ["firecracker", "nydusd"].into_iter().all(|role| {
+            state.processes.iter().any(|record| {
+                record.role == role
+                    && record.status == ProcessStateStatus::Running
+                    && record.identity.is_some_and(|identity| {
+                        matches!(
+                            observe_process(&identity),
+                            Ok(ProcessObservation::Running { .. })
+                        )
+                    })
+            })
+        });
+        if !child_processes_live {
+            continue;
+        }
+        for record in state.processes.iter().filter(|record| {
+            record.key == "serve"
+                && record.role == "serve"
+                && record.status == ProcessStateStatus::Running
+        }) {
+            let Some(extra) = record.extra.as_ref() else {
+                continue;
+            };
+            if extra["family_serve_id"].as_str() != Some(serve_id) {
+                continue;
+            }
+            if record.identity != Some(serve_identity) {
+                return Err(invalid("COW family resume serve identity mismatch"));
+            }
+            let pair_index = usize::try_from(
+                extra["pair_index"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("COW family resume is missing pair index"))?,
+            )
+            .map_err(|_| invalid("COW family resume pair index overflows usize"))?;
+            let pair_count = usize::try_from(
+                extra["pair_count"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("COW family resume is missing pair count"))?,
+            )
+            .map_err(|_| invalid("COW family resume pair count overflows usize"))?;
+            if topology.pair_count != 0 && topology.pair_count != pair_count {
+                return Err(invalid("COW family resume pair count mismatch"));
+            }
+            topology.pair_count = pair_count;
+            let generation = state
+                .generation
+                .ok_or_else(|| invalid("COW family resume is missing generation"))?;
+            let child_key = (state.sandbox_id.as_str().to_string(), generation);
+            let front = record
+                .socket
+                .clone()
+                .ok_or_else(|| invalid("COW family resume is missing pair socket"))?;
+            if topology
+                .refs
+                .insert(child_key.clone(), front.clone())
+                .is_some()
+                || topology
+                    .pair_indices
+                    .insert(child_key, pair_index)
+                    .is_some()
+            {
+                return Err(invalid("COW family resume has duplicate child refs"));
+            }
+            topology.child_handles.push(SandboxHandle {
+                sandbox_id: crate::sandbox_runtime::SandboxId::new(state.sandbox_id.clone())?,
+                generation,
+            });
+            topology.sockets.push(ChildSocketPair {
+                front: front.clone(),
+                backend: front.with_file_name(SERVE_BACKEND_SOCKET_NAME),
+            });
+        }
+    }
+    Ok(topology)
+}
+
+impl FirecrackerBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn recover_storage_seed(
+        &self,
+        runtime: &mut SandboxRuntime,
+        call: &BackendCall<'_>,
+        seed_record: Option<&ProcessRecord>,
+        commit: Hash,
+        manifest: Hash,
+        head: &crate::memsnap::ManifestHead,
+        runtime_compat: &RuntimeCompat,
+        parent_layers: &[PathBuf],
+    ) -> Result<(), RuntimeError> {
+        let config = call.config;
+        let checkpoint = CheckpointRef {
+            commit,
+            manifest: Some(manifest),
+            generation: call.handle.generation,
+        };
+        if let Some(record) = seed_record {
+            let extra = record
+                .extra
+                .as_ref()
+                .ok_or_else(|| invalid("storage seed resume is missing metadata"))?;
+            let recorded_commit = extra["checkpoint_commit"]
+                .as_str()
+                .and_then(hex_to_hash_strict)
+                .ok_or_else(|| invalid("storage seed resume is missing checkpoint commit"))?;
+            let recorded_manifest = extra["family_manifest"]
+                .as_str()
+                .and_then(hex_to_hash_strict)
+                .ok_or_else(|| invalid("storage seed resume is missing family manifest"))?;
+            if recorded_commit != commit
+                || recorded_manifest != manifest
+                || extra["checkpoint_generation"].as_u64() != Some(call.handle.generation)
+            {
+                return Err(invalid("storage seed resume checkpoint mismatch"));
+            }
+        }
+        let template = ForkTemplate::from_published(
+            checkpoint,
+            head.fs_root,
+            head.clone(),
+            runtime_compat.clone(),
+        )?;
+        let pins = LifetimeTargetPins::acquire(config, parent_layers, "seed", commit, manifest)?;
+        let shared = self.shared_storage(config, parent_layers)?;
+        let mut prewarm_family = None;
+        let mut prewarm_pairs = Vec::new();
+        let mut prewarm_ready = false;
+        let mut execution_family = None;
+        if let Some(record) = seed_record {
+            let extra = record.extra.as_ref().expect("checked seed metadata");
+            let serve_id = extra["family_serve_id"]
+                .as_str()
+                .ok_or_else(|| invalid("storage seed resume is missing family id"))?;
+            let pair_count = usize::try_from(
+                extra["pair_count"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("storage seed resume is missing pair count"))?,
+            )
+            .map_err(|_| invalid("storage seed resume pair count overflows usize"))?;
+            let (children, pairs) = seed_family_topology(config, manifest, pair_count)?;
+            let identity = FamilyServeIdentity {
+                serve_id: serve_id.to_string(),
+                manifest,
+            };
+            identity.validate()?;
+            let log_path = PathBuf::from(
+                extra["log"]
+                    .as_str()
+                    .ok_or_else(|| invalid("storage seed resume is missing family log"))?,
+            );
+            let serve_identity = record
+                .identity
+                .ok_or_else(|| invalid("storage seed resume is missing serve identity"))?;
+            let execution_seed = extra["execution_seed"].as_bool().unwrap_or(false);
+            if execution_seed {
+                let family_pins = LifetimeTargetPins::acquire(
+                    config,
+                    parent_layers,
+                    "family-seed",
+                    commit,
+                    manifest,
+                )?;
+                let registered = lock_unpoisoned(&self.families).get(serve_id).cloned();
+                let family = if let Some(family) = registered {
+                    if family.process_identity() != serve_identity
+                        || family.identity().manifest != manifest
+                    {
+                        return Err(invalid("storage seed resume family identity mismatch"));
+                    }
+                    family.enable_execution_seed(family_pins)?;
+                    family
+                } else {
+                    let state_root = call
+                        .paths
+                        .state_dir
+                        .parent()
+                        .ok_or_else(|| invalid("storage seed resume state dir has no root"))?;
+                    let topology =
+                        scan_recovered_family_topology(state_root, serve_id, serve_identity)?;
+                    if topology.pair_count != 0 && topology.pair_count != pair_count {
+                        return Err(invalid("storage seed resume pair count mismatch"));
+                    }
+                    let serve = MemsnapFamilyServe::adopt(
+                        ProcessHandle {
+                            key: 4,
+                            identity: serve_identity,
+                        },
+                        identity,
+                        children,
+                        pairs.clone(),
+                        log_path,
+                        StopPolicy::from(&config.kill_escalation),
+                    )?;
+                    Arc::new(FamilyRuntime::adopted(
+                        serve,
+                        topology.refs,
+                        topology.pair_indices,
+                        pair_count,
+                        true,
+                        Some(family_pins),
+                    )?)
+                };
+                execution_family = Some(family);
+            } else {
+                prewarm_family = Some(MemsnapFamilyServe::adopt(
+                    ProcessHandle {
+                        key: 4,
+                        identity: serve_identity,
+                    },
+                    identity,
+                    children,
+                    pairs.clone(),
+                    log_path,
+                    StopPolicy::from(&config.kill_escalation),
+                )?);
+                prewarm_ready = true;
+            }
+            prewarm_pairs = pairs;
+        }
+        runtime.storage_seed = Some(StorageSeed {
+            owner: call.handle.clone(),
+            store: config.store.clone(),
+            parent_layers: parent_layers.to_vec(),
+            template,
+            pins: Some(pins),
+            build_us: 0,
+            _shared: shared,
+            state_dir: call.paths.state_dir.clone(),
+            owner_dir: config.sandbox_dir.clone(),
+            prewarm_family,
+            prewarm_pairs,
+            prewarm_ready,
+            prewarm_cleanup_uncertain: false,
+            execution_family,
+            vmstate: canonical_vmstate_path(config, &manifest),
+            quiesce: quiesce_sidecar_path(config, &manifest)
+                .exists()
+                .then(|| quiesce_sidecar_path(config, &manifest)),
+        });
+        Ok(())
+    }
+
+    fn recapture_cow_pending(
+        &self,
+        runtime: &mut SandboxRuntime,
+        call: &BackendCall<'_>,
+        pending: Option<&PendingCheckpointRecord>,
+        parent_layers: &[PathBuf],
+    ) -> Result<Option<PendingArtifactState>, RuntimeError> {
+        let Some(record) = pending else {
+            return Ok(None);
+        };
+        let classified = classify_pending_recovery_artifact(record, parent_layers);
+        if classified == PendingArtifactState::ValidatedLandedManifest
+            || !matches!(record.state, PendingState::Captured | PendingState::Uncertain)
+            || classified != PendingArtifactState::MissingArtifact
+            || !record.capture_retained
+            || record.is_root
+        {
+            return Ok(Some(classified));
+        }
+        let Some(cow) = runtime.cow.as_ref() else {
+            return Ok(Some(classified));
+        };
+        let Some(parent_manifest) = record.dirty_parent else {
+            return Ok(Some(classified));
+        };
+        let Some(fc_handle) = runtime.firecracker else {
+            return Ok(Some(classified));
+        };
+        let config = call.config;
+        let result = (|| {
+            let upper = cow
+                .upper()
+                .metadata()
+                .map_err(|error| invalid(format!("stat COW recovery upper: {error}")))?;
+            let dirty_log = match read_cow_capture_sidecar(config, record, &upper)? {
+                Some(dirty_log) => dirty_log,
+                None => DirtyUnionLog::parse(
+                    &cow.dirty_log_json()
+                        .map_err(|error| invalid(format!("read COW recovery bitmap: {error}")))?,
+                    Some(record.mem_size),
+                )
+                .map_err(|error| error.to_runtime_error())?,
+            };
+            let shape = match record.shape {
+                PendingManifestShape::DiffDenseFlatten => DiffManifestShape::DenseFlatten,
+                PendingManifestShape::DiffSparse { .. } => DiffManifestShape::Sparse,
+                PendingManifestShape::RootDense => {
+                    return Err(invalid("cannot recapture a root as a COW diff"));
+                }
+            };
+            let request = DiffCaptureRequest {
+                operation_id: record.operation_id.clone(),
+                identity: fc_identity_of(&fc_handle),
+                pause_seq: record.quiesce.map(|quiesce| quiesce.seq).unwrap_or(1),
+                mem_size: record.mem_size,
+                fs_root: record.tree,
+                vmstate: record.vmstate.clone(),
+                store: record.store.clone(),
+                memsnap_binary: resolve_memsnap_binary(config)?,
+                work_dir: config.sandbox_dir.clone(),
+                parent_manifest,
+                parent_stores: parent_layers.to_vec(),
+                shape,
+                dirty_mode: DirtyMode::Union,
+                dirty_log: Some(dirty_log),
+                timeouts: CaptureTimeouts::from_runtime_config(config),
+                hash_threads: None,
+                stderr_log: Some(config.sandbox_dir.join(format!(
+                    "recover-capture-{}.log",
+                    record.operation_id.as_str()
+                ))),
+            };
+            let capture = capture_diff_live_cow(&request, cow)
+                .map_err(|error| error.to_runtime_error())?;
+            if capture.meta().tail_hash != record.tail_hash {
+                return Err(invalid(format!(
+                    "rebuilt COW capture tail mismatch: actual={} expected={}",
+                    hash_to_hex(&capture.meta().tail_hash),
+                    hash_to_hex(&record.tail_hash),
+                )));
+            }
+            if capture.artifact_ref() != record.artifact_ref() {
+                return Err(invalid(format!(
+                    "rebuilt COW capture does not match pending artifact: actual={} expected={}",
+                    hash_to_hex(&capture.artifact_ref().manifest),
+                    hash_to_hex(&record.manifest),
+                )));
+            }
+            Ok::<RetainedLiveCapture, RuntimeError>(RetainedLiveCapture::Diff(Box::new(capture)))
+        })();
+        match result {
+            Ok(capture) => {
+                runtime.retained_capture = Some(capture);
+                Ok(Some(PendingArtifactState::LiveRetainedCapture))
+            }
+            Err(error) => {
+                eprintln!(
+                    "agentvfs: COW pending recapture failed for {}: {error}; falling back to teardown recovery",
+                    call.handle.sandbox_id.as_str()
+                );
+                Ok(Some(classified))
+            }
+        }
+    }
+
+    fn adopt_cow_runtime(
+        &self,
+        call: &BackendCall<'_>,
+        paths: &SandboxPaths,
+        pending: Option<&PendingCheckpointRecord>,
+    ) -> Result<Option<BackendRecoverOutcome>, RuntimeError> {
+        let config = call.config;
+        if !config.mem.is_cow() {
+            return Ok(None);
+        }
+        if pending.is_some_and(|record| {
+            matches!(record.state, PendingState::Lost | PendingState::Invalidated)
+        }) {
+            return Ok(None);
+        }
+        let parent_layers = config_parent_store_layers(config, call.parent_store_layers);
+        if let Some(cell) = self.runtime(call.handle) {
+            let (processes_running, processes, recovered_state, pending_artifact) = {
+                let mut runtime = lock_unpoisoned(&cell);
+                let (running, processes) = runtime.process_records(paths)?;
+                let state = if runtime.execution_intent.is_some() && !runtime.started {
+                    SandboxState::Preparing
+                } else if pending.is_some_and(|record| {
+                    matches!(record.state, PendingState::Captured | PendingState::Uncertain)
+                }) {
+                    SandboxState::CapturedPending
+                } else {
+                    SandboxState::Running
+                };
+                let artifact = pending.map(|record| {
+                    if runtime.retained_capture.as_ref().is_some_and(|capture| {
+                        capture.artifact_ref() == record.artifact_ref()
+                    }) {
+                        PendingArtifactState::LiveRetainedCapture
+                    } else {
+                        classify_pending_recovery_artifact(record, &parent_layers)
+                    }
+                });
+                (running, processes, state, artifact)
+            };
+            if processes_running
+                && (pending_artifact.is_none()
+                    || matches!(
+                        pending_artifact,
+                        Some(PendingArtifactState::ValidatedLandedManifest)
+                            | Some(PendingArtifactState::LiveRetainedCapture)
+                    ))
+            {
+                let cas = read_cas_truth(&config.store, &parent_layers, &config.branch)?;
+                let recovered_state = if pending.is_some_and(|record| {
+                    cas_contains_pending(&cas, record)
+                }) {
+                    SandboxState::Running
+                } else {
+                    recovered_state
+                };
+                return Ok(Some(BackendRecoverOutcome {
+                    cas,
+                    processes,
+                    pending_artifact,
+                    recovered_state: Some(recovered_state),
+                }));
+            }
+            return Ok(None);
+        }
+        let persisted_record = ProcessStateStore::in_dir(&paths.state_dir)
+            .read()
+            .map_err(RuntimeError::from)?;
+        let persisted = persisted_record
+            .as_ref()
+            .map(|record| record.processes.as_slice())
+            .unwrap_or(&[]);
+        let serve_record = persisted
+            .iter()
+            .find(|record| record.key == "serve" && record.role == "serve");
+        let seed_record = persisted
+            .iter()
+            .find(|record| record.key == SEED_SERVE_PROCESS_KEY);
+        let Some(fc_record) = persisted.iter().find(|record| record.role == "firecracker") else {
+            return Ok(None);
+        };
+        let Some(nydusd_record) = persisted.iter().find(|record| record.role == "nydusd") else {
+            return Ok(None);
+        };
+        let execution_preparing = config.execution_seed.is_some()
+            && fc_record
+                .extra
+                .as_ref()
+                .and_then(|extra| extra["execution_preparing"].as_bool())
+                .unwrap_or(false);
+        for record in [fc_record, nydusd_record]
+            .into_iter()
+            .chain(serve_record)
+            .chain(seed_record)
+        {
+            if record.status != ProcessStateStatus::Running
+                || record.identity.is_none_or(|identity| {
+                    !matches!(
+                        observe_process(&identity),
+                        Ok(ProcessObservation::Running { .. })
+                    )
+                })
+            {
+                return Ok(None);
+            }
+        }
+        let fc_identity = fc_record.identity.expect("checked identity");
+        let nydusd_identity = nydusd_record.identity.expect("checked identity");
+        let fc_extra = fc_record
+            .extra
+            .as_ref()
+            .ok_or_else(|| invalid("COW resume is missing Firecracker media paths"))?;
+        let fifo_path = PathBuf::from(
+            fc_extra["fifo"]
+                .as_str()
+                .ok_or_else(|| invalid("COW resume is missing FIFO path"))?,
+        );
+        let guest_log = PathBuf::from(
+            fc_extra["guest_log"]
+                .as_str()
+                .ok_or_else(|| invalid("COW resume is missing guest log path"))?,
+        );
+        let fc_log = PathBuf::from(
+            fc_extra["fc_log"]
+                .as_str()
+                .ok_or_else(|| invalid("COW resume is missing FC log path"))?,
+        );
+        let fc_api_socket = PathBuf::from(
+            fc_extra["fc_api_socket"]
+                .as_str()
+                .ok_or_else(|| invalid("COW resume is missing FC API path"))?,
+        );
+        let vhost_socket = PathBuf::from(
+            fc_extra["vhost_socket"]
+                .as_str()
+                .ok_or_else(|| invalid("COW resume is missing vhost socket path"))?,
+        );
+        let fifo = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo_path)
+            .map_err(|error| state_io(&fifo_path, "open COW resume FIFO", error))?;
+        let mut runtime =
+            SandboxRuntime::new(guest_log, vhost_socket, fc_api_socket, fc_log, fifo_path);
+        runtime.firecracker = Some(ProcessHandle {
+            key: 1,
+            identity: fc_identity,
+        });
+        runtime.nydusd = Some(ProcessHandle {
+            key: 2,
+            identity: nydusd_identity,
+        });
+        runtime
+            .supervisor
+            .adopt(runtime.firecracker.expect("FC handle"))?;
+        runtime
+            .supervisor
+            .adopt(runtime.nydusd.expect("nydusd handle"))?;
+        runtime.fifo = Some(fifo);
+        runtime.guest_reader.skip_to_end();
+        runtime.claimed_slot_dir = fc_extra["claimed_slot_dir"].as_str().map(PathBuf::from);
+        runtime.pool_id = fc_extra["pool_id"].as_str().map(str::to_string);
+        runtime.started = !execution_preparing;
+        runtime.snapshot_loaded = true;
+        runtime.vm_paused = execution_preparing
+            || pending.is_some_and(|record| record.vm_paused);
+        runtime.execution_intent = if execution_preparing {
+            config.execution_seed.clone()
+        } else {
+            None
+        };
+        let status = fetch_nydusd_status(
+            &paths.nydusd_api_socket,
+            config.timeouts.operation_ms,
+            "cow-resume-status",
+        )?;
+        if status.branch != config.branch {
+            return Err(invalid("COW resume branch mismatch"));
+        }
+        let status_manifest = status
+            .runtime_snapshot_ref
+            .and_then(|value| hex_to_hash_strict(&value));
+        let manifest = if let Some(record) = pending {
+            if status_manifest.is_some_and(|status| status != record.manifest) {
+                return Err(invalid("COW resume pending snapshot mismatch"));
+            }
+            record.manifest
+        } else {
+            status_manifest.ok_or_else(|| invalid("COW resume nydusd has no memory manifest"))?
+        };
+        let commit = status
+            .commit
+            .and_then(|value| hex_to_hash_strict(&value))
+            .ok_or_else(|| invalid("COW resume nydusd has no commit"))?;
+        if let Some(record) = pending {
+            if record.manifest != manifest {
+                return Err(invalid("COW resume pending snapshot mismatch"));
+            }
+        } else if let Some(target) = call.last_published.or(config.execution_seed.as_ref()) {
+            if target.commit != commit || target.manifest != Some(manifest) {
+                return Err(invalid("COW resume checkpoint identity mismatch"));
+            }
+        }
+        let expected_compat = runtime_compat_for_config(config)?;
+        if status
+            .runtime_compat
+            .as_ref()
+            .is_some_and(|compat| compat != &expected_compat)
+            || (pending.is_none() && status.runtime_compat.as_ref() != Some(&expected_compat))
+        {
+            return Err(invalid("COW resume runtime compat mismatch"));
+        }
+        let needs_recapture = pending.is_some_and(|record| {
+            matches!(record.state, PendingState::Captured | PendingState::Uncertain)
+                && classify_pending_recovery_artifact(record, &parent_layers)
+                    == PendingArtifactState::MissingArtifact
+                && record.capture_retained
+        });
+        let (storage_commit, storage_manifest) = if needs_recapture {
+            let Some(base) = call.last_published else {
+                return Ok(None);
+            };
+            (base.commit, base.manifest.expect("published memory manifest"))
+        } else {
+            (commit, manifest)
+        };
+        let layers = open_memory_layers_read_only_cfg(&config.store, &parent_layers)?;
+        let head = layered_manifest_head(&layers, &storage_manifest)
+            .map_err(|error| invalid(format!("COW resume manifest head: {error}")))?;
+        runtime.memory_base = Some(CheckpointMemoryBase {
+            manifest: storage_manifest,
+            depth: head.depth,
+        });
+        runtime.target_pins = Some(LifetimeTargetPins::acquire(
+            config,
+            &parent_layers,
+            "cow-resume",
+            storage_commit,
+            storage_manifest,
+        )?);
+        if serve_record.is_none() || seed_record.is_some() {
+            self.recover_storage_seed(
+                &mut runtime,
+                call,
+                seed_record,
+                storage_commit,
+                storage_manifest,
+                &head,
+                &expected_compat,
+                &parent_layers,
+            )?;
+        }
+        let mem_size = firecracker_mem_bytes(config)?;
+        if let Some(serve_record) =
+            serve_record.filter(|_| config.fork_serve == ForkServeMode::Family)
+        {
+            let serve_identity = serve_record.identity.expect("checked identity");
+            let extra = serve_record
+                .extra
+                .as_ref()
+                .ok_or_else(|| invalid("COW family resume is missing family metadata"))?;
+            let serve_id = extra["family_serve_id"]
+                .as_str()
+                .ok_or_else(|| invalid("COW family resume is missing family serve id"))?;
+            let log_path = PathBuf::from(
+                extra["log"]
+                    .as_str()
+                    .ok_or_else(|| invalid("COW family resume is missing log path"))?,
+            );
+            let family_manifest = extra["family_manifest"]
+                .as_str()
+                .and_then(hex_to_hash_strict)
+                .ok_or_else(|| invalid("COW family resume is missing family manifest"))?;
+            let identity = FamilyServeIdentity {
+                serve_id: serve_id.to_string(),
+                manifest: family_manifest,
+            };
+            identity.validate()?;
+            let key = FirecrackerBackend::key(call.handle);
+            let registered = lock_unpoisoned(&self.families).get(serve_id).cloned();
+            let family = if let Some(family) = registered {
+                if family.process_identity() != serve_identity
+                    || family.identity().manifest != family_manifest
+                    || !family.has_ref(&key)
+                {
+                    return Err(invalid("COW family resume registry identity mismatch"));
+                }
+                family
+            } else {
+                let state_root = paths
+                    .state_dir
+                    .parent()
+                    .ok_or_else(|| invalid("COW family resume state dir has no root"))?;
+                let topology = scan_recovered_family_topology(state_root, serve_id, serve_identity)?;
+                let pair_count = topology.pair_count;
+                let family_serve = MemsnapFamilyServe::adopt(
+                    ProcessHandle {
+                        key: 3,
+                        identity: serve_identity,
+                    },
+                    identity,
+                    topology.child_handles,
+                    topology.sockets,
+                    log_path,
+                    StopPolicy::from(&config.kill_escalation),
+                )?;
+                Arc::new(FamilyRuntime::adopted(
+                    family_serve,
+                    topology.refs,
+                    topology.pair_indices,
+                    pair_count,
+                    false,
+                    None,
+                )?)
+            };
+            let index = family
+                .pair_index(&key)
+                .ok_or_else(|| invalid("COW family resume pair index missing"))?;
+            let export = CowChildExport::open_at(serve_identity.pid, index, mem_size)
+                .map_err(|error| invalid(format!("open COW family resume export: {error}")))?;
+            export
+                .set_fc_api(&runtime.fc_api_socket)
+                .map_err(|error| invalid(format!("bind COW family resume FC API: {error}")))?;
+            runtime.cow = Some(export);
+            runtime.family = Some(family);
+        } else if let Some(serve_record) = serve_record {
+            let serve_identity = serve_record.identity.expect("checked identity");
+            runtime.serve = Some(ProcessHandle {
+                key: 3,
+                identity: serve_identity,
+            });
+            runtime
+                .supervisor
+                .adopt(runtime.serve.expect("serve handle"))?;
+            let export = CowChildExport::open(serve_identity.pid, mem_size)
+                .map_err(|error| invalid(format!("open COW resume export: {error}")))?;
+            export
+                .set_fc_api(&runtime.fc_api_socket)
+                .map_err(|error| invalid(format!("bind COW resume FC API: {error}")))?;
+            runtime.cow = Some(export);
+        }
+        runtime.family_serve_socket = serve_record.and_then(|record| record.socket.clone());
+        runtime.serve_sockets = serve_record.map(|record| {
+            (
+                record
+                    .socket
+                    .clone()
+                    .unwrap_or_else(|| serve_socket_paths(paths).0),
+                serve_socket_paths(paths).1,
+            )
+        });
+        let pending_artifact = self.recapture_cow_pending(
+            &mut runtime,
+            call,
+            pending,
+            &parent_layers,
+        )?;
+        let (processes_running, processes) = runtime.process_records(paths)?;
+        if !processes_running {
+            return Err(invalid("COW resume processes are not all running"));
+        }
+        if pending_artifact.is_some_and(|state| {
+            !matches!(
+                state,
+                PendingArtifactState::ValidatedLandedManifest
+                    | PendingArtifactState::LiveRetainedCapture
+            )
+        }) {
+            return Ok(None);
+        }
+        let cas = read_cas_truth(&config.store, &parent_layers, &config.branch)?;
+        let mut owners = self.live_target_pin_owner_paths();
+        if let Some(pins) = &runtime.target_pins {
+            owners.push(pins.owner_path().to_path_buf());
+        }
+        if let Some(family) = &runtime.family {
+            owners.extend(family.held_owner_paths());
+        }
+        if let Some(seed) = &runtime.storage_seed {
+            if let Some(pins) = &seed.pins {
+                owners.push(pins.owner_path().to_path_buf());
+            }
+            if let Some(family) = &seed.execution_family {
+                owners.extend(family.held_owner_paths());
+            }
+        }
+        let owner_refs: Vec<&Path> = owners.iter().map(PathBuf::as_path).collect();
+        self.remove_recorded_target_pins_safe(config, &owner_refs)?;
+        runtime.activate_adopted()?;
+        if let Some(family) = &runtime.family {
+            self.register_family(family);
+        }
+        if let Some(family) = runtime
+            .storage_seed
+            .as_ref()
+            .and_then(|seed| seed.execution_family.as_ref())
+        {
+            self.register_family(family);
+        }
+        self.insert_runtime(call.handle, runtime);
+        let recovered_state = if pending.is_some_and(|record| {
+            cas_contains_pending(&cas, record)
+        }) {
+            SandboxState::Running
+        } else if execution_preparing {
+            SandboxState::Preparing
+        } else if pending.is_some_and(|record| {
+            matches!(record.state, PendingState::Captured | PendingState::Uncertain)
+        }) {
+            SandboxState::CapturedPending
+        } else {
+            SandboxState::Running
+        };
+        Ok(Some(BackendRecoverOutcome {
+            cas,
+            processes,
+            pending_artifact,
+            recovered_state: Some(recovered_state),
+        }))
     }
 }
 
@@ -9950,7 +11448,9 @@ impl SandboxBackend for FirecrackerBackend {
                         let (family, child_pair) = match template.family {
                             Some(family) => {
                                 let pair = self.attach_execution_family(
+                                    &template.owner,
                                     &template.state_dir,
+                                    template.checkpoint.checkpoint(),
                                     &ForkChildCall {
                                         handle: call.handle.clone(),
                                         config: config.clone(),
@@ -10903,12 +12403,16 @@ impl SandboxBackend for FirecrackerBackend {
         call: &BackendCall<'_>,
         pending: Option<&PendingCheckpointRecord>,
     ) -> Result<BackendRecoverOutcome, RuntimeError> {
+        let _cow_recovery = lock_unpoisoned(&self.cow_recovery);
         let config = call.config;
         validate_backend_config(config)?;
         let paths = call.paths;
         let media = sandbox_media_paths(config);
         let parent_layers = config_parent_store_layers(config, call.parent_store_layers);
         let kill_grace_ms = config.kill_escalation.kill_grace_ms;
+        if let Some(outcome) = self.adopt_cow_runtime(call, paths, pending)? {
+            return Ok(outcome);
+        }
 
         // A live runtime whose retained capture matches the pending artifact
         // is recoverable without teardown: preserve the generation (and the
@@ -10940,6 +12444,7 @@ impl SandboxBackend for FirecrackerBackend {
                     cas,
                     processes,
                     pending_artifact: Some(PendingArtifactState::LiveRetainedCapture),
+                    recovered_state: None,
                 });
             }
         }
@@ -11061,7 +12566,7 @@ impl SandboxBackend for FirecrackerBackend {
         self.close_pool(call.handle);
         let persisted = read_persisted_processes(paths);
         if !had_runtime {
-            cleanup_orphan_records(&persisted, None, kill_grace_ms)?;
+            self.cleanup_orphans_preserving_registered_families(&persisted, kill_grace_ms)?;
             for record in &persisted {
                 if record.role == "nydusd" {
                     if let Some(identity) = record.identity {
@@ -11092,6 +12597,7 @@ impl SandboxBackend for FirecrackerBackend {
             cas,
             processes,
             pending_artifact,
+            recovered_state: None,
         })
     }
     fn checkpoint_live(

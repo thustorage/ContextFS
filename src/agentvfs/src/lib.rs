@@ -14,25 +14,24 @@ pub mod census_detail;
 mod children_index;
 pub mod commit;
 pub mod compress;
+pub mod cow;
 pub mod dax_dirty;
 pub mod error;
 pub mod fan_in;
 mod fan_in_run;
 pub mod hash;
-pub mod host_workspace;
 mod host_watch;
-#[cfg(test)]
-mod sync_seam;
+pub mod host_workspace;
 pub mod image_builder;
 pub mod ingest;
 pub mod inode_table;
 pub mod inspection;
+pub mod memserve;
+pub mod memserve_fc;
 pub mod memsnap;
 pub mod memsnap_fc;
 pub mod memsnap_mapped;
 pub mod memsnap_prefault;
-pub mod memserve;
-pub mod memserve_fc;
 pub mod merge;
 pub mod merge_plugins;
 pub mod merge_policy;
@@ -47,6 +46,7 @@ pub mod rename_detect;
 pub mod repository;
 pub mod resource;
 pub mod retention;
+mod reuse_cache;
 pub mod sandbox_runtime;
 pub mod sandbox_runtime_capture;
 pub mod sandbox_runtime_family;
@@ -54,7 +54,8 @@ pub mod sandbox_runtime_pool;
 pub mod sandbox_runtime_process;
 pub mod session_state;
 pub mod structured_merge;
-mod reuse_cache;
+#[cfg(test)]
+mod sync_seam;
 pub mod transfer;
 pub mod tree_delta;
 pub mod tree_serialize;
@@ -66,19 +67,20 @@ pub mod workspace;
 pub mod workspace_session;
 
 pub use attrs::{
-    attrs_shared, decode_attrs_block, derive_inode_id, encode_attrs_block,
-    read_attrs_block, read_inode_id, read_shared_id, write_attrs_block, AttrsBlock,
-    XATTR_SHARED,
+    attrs_shared, decode_attrs_block, derive_inode_id, encode_attrs_block, read_attrs_block,
+    read_inode_id, read_shared_id, write_attrs_block, AttrsBlock, XATTR_SHARED,
 };
 pub use commit::{decode_commit, encode_commit, Commit, COMMIT_TAG};
 pub use error::{CasError, Result};
 pub use hash::{hash_to_hex, hex_to_hash_strict, object_hash, Hash, ZERO_HASH};
 pub use ingest::{encode_mode_v1, ingest_v1, ingest_v2};
 pub use inode_table::{Backing, InodeTable, Node, NodeKey};
-pub use object_store::{BlobHandle, BLOB_PAYLOAD_OFFSET, ObjectStore};
+pub use object_store::{BlobHandle, ObjectStore, BLOB_PAYLOAD_OFFSET};
 pub use tree_serialize::{
-    deserialize_tree_entries, rebuild_working_tree, rebuild_working_tree_locked,
-    serialize_tree_v1, serialize_tree_v2, serialize_working_tree_v1, serialize_working_tree_v2,
+    deserialize_tree_entries, rebuild_working_tree, rebuild_working_tree_locked, serialize_tree_v1,
+    serialize_tree_v2, serialize_working_tree_v1, serialize_working_tree_v2,
 };
-pub use vfs::{AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, AgentVfsStatus, BlockConfig, CheckpointHandle};
+pub use vfs::{
+    AgentVfs, AgentVfsConfigDoc, AgentVfsMountConfig, AgentVfsStatus, BlockConfig, CheckpointHandle,
+};
 pub use working_tree::{link_count, update_link_group, Entry, EntryKind, WorkingTree};

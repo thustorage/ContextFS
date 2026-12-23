@@ -132,6 +132,7 @@ type AgentVfsGuestMem = GuestMemoryAtomic<AgentVfsMmap>;
 // caller exits the daemon loudly — a silently unregistered backend IS
 // the hazard.
 const AGENTVFS_MEMSERVE_SOCK_ENV: &str = "AGENTVFS_MEMSERVE_SOCK";
+const AGENTVFS_COW_BACKEND_SOCK_ENV: &str = "AGENTVFS_COW_BACKEND_SOCK";
 
 /// Keep-alive bundle for one cooperative registration: the handler serves
 /// these VMAs through our copy of the uffd and watches the socket for our
@@ -139,6 +140,7 @@ const AGENTVFS_MEMSERVE_SOCK_ENV: &str = "AGENTVFS_MEMSERVE_SOCK";
 struct AgentVfsMemserveReg {
     _uffd: std::os::fd::OwnedFd,
     _stream: std::os::unix::net::UnixStream,
+    _cow_agent: Option<std::thread::JoinHandle<()>>,
 }
 
 // uffd ioctl numbers from linux/userfaultfd.h (the set 9b pins in
@@ -188,7 +190,11 @@ fn agentvfs_memserve_register(
         features: u64,
         ioctls: u64,
     }
-    let mut api = UffdioApi { api: 0xAA, features: 0, ioctls: 0 };
+    let mut api = UffdioApi {
+        api: 0xAA,
+        features: 0,
+        ioctls: 0,
+    };
     if unsafe { libc::ioctl(uffd.as_raw_fd(), AGENTVFS_UFFDIO_API, &mut api) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -273,7 +279,256 @@ fn agentvfs_memserve_register(
     Ok(Some(AgentVfsMemserveReg {
         _uffd: uffd,
         _stream: stream,
+        _cow_agent: None,
     }))
+}
+
+const AGENTVFS_COW_CMD_REMAP: u8 = 2;
+const AGENTVFS_COW_CMD_WAKE: u8 = 3;
+const AGENTVFS_COW_EVT_MAPPED: u8 = 0x83;
+const AGENTVFS_COW_PAGE: usize = 4096;
+
+fn agentvfs_cow_register(mem: &AgentVfsGuestMem) -> std::io::Result<Option<AgentVfsMemserveReg>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use vm_memory::{GuestMemory, GuestMemoryRegion};
+
+    let Some(sock_path) = std::env::var_os(AGENTVFS_COW_BACKEND_SOCK_ENV) else {
+        return Ok(None);
+    };
+    info!(
+        "agentvfs: starting COW backend registration ({})",
+        sock_path.display()
+    );
+    let stream = std::os::unix::net::UnixStream::connect(std::path::Path::new(&sock_path))?;
+    let devfd = unsafe { libc::open(c"/dev/userfaultfd".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if devfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let raw_uffd = unsafe { libc::ioctl(devfd, AGENTVFS_USERFAULTFD_IOC_NEW, libc::O_CLOEXEC) };
+    unsafe { libc::close(devfd) };
+    if raw_uffd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let uffd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_uffd) };
+
+    #[repr(C)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+    let mut api = UffdioApi {
+        api: 0xAA,
+        features: (1 << 12) | 1,
+        ioctls: 0,
+    };
+    if unsafe { libc::ioctl(uffd.as_raw_fd(), AGENTVFS_UFFDIO_API, &mut api) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if api.features & ((1 << 12) | 1) != (1 << 12) | 1 {
+        return Err(std::io::Error::other(format!(
+            "kernel uffd lacks COW WP features {:#x}",
+            api.features
+        )));
+    }
+
+    #[repr(C)]
+    struct UffdioRegister {
+        range_start: u64,
+        range_len: u64,
+        mode: u64,
+        ioctls: u64,
+    }
+    let guard = mem.memory();
+    let mut json = String::from("[");
+    let mut regions = Vec::new();
+    for region in guard.iter() {
+        let base = region.as_ptr() as u64;
+        let size = region.len();
+        let file_offset = region
+            .file_offset()
+            .ok_or_else(|| std::io::Error::other("COW mem-table region without a file offset"))?;
+        let offset = file_offset.start();
+        let mut reg = UffdioRegister {
+            range_start: base,
+            range_len: size,
+            mode: 2,
+            ioctls: 0,
+        };
+        if unsafe { libc::ioctl(uffd.as_raw_fd(), AGENTVFS_UFFDIO_REGISTER, &mut reg) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if reg.ioctls & (1 << 6) == 0 {
+            return Err(std::io::Error::other("COW UFFD range lacks WRITEPROTECT"));
+        }
+        agentvfs_cow_write_protect(uffd.as_raw_fd(), base, size, true)?;
+        if !regions.is_empty() {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            "{{\"base_host_virt_addr\":{base},\"size\":{size},\"offset\":{offset},\"page_size\":4096,\"page_size_kib\":4}}"
+        ));
+        regions.push((base, size, offset));
+    }
+    json.push(']');
+    if regions.is_empty() {
+        return Err(std::io::Error::other("COW mem table has no regions"));
+    }
+    agentvfs_memserve_send_with_fd(&stream, json.as_bytes(), uffd.as_raw_fd())?;
+
+    let agent_uffd = uffd.try_clone()?;
+    let agent_stream = stream.try_clone()?;
+    let agent = std::thread::Builder::new()
+        .name("agentvfs-cow-backend".into())
+        .spawn(move || {
+            if let Err(error) = agentvfs_cow_agent_loop(agent_uffd, agent_stream, regions) {
+                eprintln!("agentvfs: COW mapping agent failed: {error} — exiting");
+                std::process::exit(1);
+            }
+        })?;
+    Ok(Some(AgentVfsMemserveReg {
+        _uffd: uffd,
+        _stream: stream,
+        _cow_agent: Some(agent),
+    }))
+}
+
+fn agentvfs_cow_write_protect(
+    fd: std::os::fd::RawFd,
+    start: u64,
+    len: u64,
+    protect: bool,
+) -> std::io::Result<()> {
+    const UFFDIO_WRITEPROTECT: libc::Ioctl = 0xC018_AA06;
+    #[repr(C)]
+    struct Register {
+        start: u64,
+        len: u64,
+        mode: u64,
+        ioctls: u64,
+    }
+    let mut register = Register {
+        start,
+        len,
+        mode: 2,
+        ioctls: 0,
+    };
+    const UFFDIO_REGISTER: libc::Ioctl = 0xC020_AA00;
+    if unsafe { libc::ioctl(fd, UFFDIO_REGISTER, &mut register) } != 0 {
+        let error = std::io::Error::last_os_error();
+        eprintln!("agentvfs: backend UFFDIO_REGISTER failed: {error}");
+        return Err(error);
+    }
+    #[repr(C)]
+    struct Request {
+        start: u64,
+        len: u64,
+        mode: u64,
+    }
+    let mut request = Request {
+        start,
+        len,
+        mode: u64::from(protect),
+    };
+    if unsafe { libc::ioctl(fd, UFFDIO_WRITEPROTECT, &mut request) } != 0 {
+        let error = std::io::Error::last_os_error();
+        eprintln!("agentvfs: backend UFFDIO_WRITEPROTECT failed: {error}");
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn agentvfs_cow_agent_loop(
+    uffd: std::os::fd::OwnedFd,
+    mut stream: std::os::unix::net::UnixStream,
+    regions: Vec<(u64, u64, u64)>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use vmm_sys_util::sock_ctrl_msg::ScmSocket;
+
+    loop {
+        let mut message = [0u8; 17];
+        let (bytes, upper) = match stream.recv_with_fd(&mut message) {
+            Ok(result) => result,
+            Err(error) => {
+                eprintln!("agentvfs: backend COW recv failed: {error}");
+                return Err(error.into());
+            }
+        };
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes != message.len() {
+            return Err(std::io::Error::other("short COW command"));
+        }
+        let offset = u64::from_ne_bytes(message[1..9].try_into().unwrap());
+        let len = u64::from_ne_bytes(message[9..17].try_into().unwrap());
+        if len == 0 || len % AGENTVFS_COW_PAGE as u64 != 0 {
+            return Err(std::io::Error::other(format!(
+                "invalid COW mapping length: {len:#x}"
+            )));
+        }
+        match message[0] {
+            AGENTVFS_COW_CMD_REMAP => {
+                let upper =
+                    upper.ok_or_else(|| std::io::Error::other("COW REMAP lacks upper fd"))?;
+                let (base, _size, region_offset) = regions
+                    .iter()
+                    .find(|(_, size, region_offset)| {
+                        offset >= *region_offset
+                            && offset
+                                .checked_add(len)
+                                .is_some_and(|end| end <= region_offset + size)
+                    })
+                    .copied()
+                    .ok_or_else(|| std::io::Error::other("COW range outside mem table"))?;
+                let address = base + offset - region_offset;
+                let mapped = unsafe {
+                    libc::mmap(
+                        address as *mut libc::c_void,
+                        len as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | libc::MAP_FIXED,
+                        upper.as_raw_fd(),
+                        offset as libc::off_t,
+                    )
+                };
+                if mapped == libc::MAP_FAILED {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut response = [0u8; 17];
+                response[0] = AGENTVFS_COW_EVT_MAPPED;
+                response[1..9].copy_from_slice(&offset.to_ne_bytes());
+                response[9..17].copy_from_slice(&len.to_ne_bytes());
+                stream.write_all(&response)?;
+            }
+            AGENTVFS_COW_CMD_WAKE => {
+                let (base, _size, region_offset) = regions
+                    .iter()
+                    .find(|(_, size, region_offset)| {
+                        offset >= *region_offset
+                            && offset
+                                .checked_add(len)
+                                .is_some_and(|end| end <= region_offset + size)
+                    })
+                    .copied()
+                    .ok_or_else(|| std::io::Error::other("COW wake outside mem table"))?;
+                let address = base + offset - region_offset;
+                if let Err(error) =
+                    agentvfs_cow_write_protect(uffd.as_raw_fd(), address, len, false)
+                {
+                    eprintln!("agentvfs: backend COW WP clear failed: {error}");
+                    return Err(error);
+                }
+            }
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "unknown COW command {other}"
+                )));
+            }
+        }
+    }
 }
 
 /// One sendmsg carrying `data` and `fd` via SCM_RIGHTS (the sendfd
@@ -300,8 +555,7 @@ fn agentvfs_memserve_send_with_fd(
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len =
-            libc::CMSG_LEN(std::mem::size_of::<std::os::fd::RawFd>() as _) as usize;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<std::os::fd::RawFd>() as _) as usize;
         (libc::CMSG_DATA(cmsg) as *mut std::os::fd::RawFd).write(fd);
     }
     let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
@@ -378,7 +632,14 @@ impl AgentVfsFsCacheReqHandler {
 }
 
 impl FsCacheReqHandler for AgentVfsFsCacheReqHandler {
-    fn map(&mut self, foffset: u64, moffset: u64, len: u64, flags: u64, fd: RawFd) -> std::io::Result<()> {
+    fn map(
+        &mut self,
+        foffset: u64,
+        moffset: u64,
+        len: u64,
+        flags: u64,
+        fd: RawFd,
+    ) -> std::io::Result<()> {
         // The wire flags are vhost-user VhostUserMMapFlags (only WRITABLE=1
         // is defined — 0.17's validator rejects any other bit), NOT the FUSE
         // setupmapping flags that arrive here (WRITE=1/READ=2). Bit 0 is
@@ -450,7 +711,9 @@ fn maybe_restore_dax_mappings(
     vfs: &Arc<Vfs>,
 ) -> std::io::Result<()> {
     let backend = vu_req.lock().unwrap().clone();
-    let Some(backend) = backend else { return Ok(()) };
+    let Some(backend) = backend else {
+        return Ok(());
+    };
     let Some(fs) = vfs.first_mounted_backend() else {
         return Ok(());
     };
@@ -567,7 +830,8 @@ struct ApplyAck {
 
 impl ApplyAck {
     fn delivered(&self, n: usize) {
-        self.in_flight.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+        self.in_flight
+            .fetch_add(n, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// One re-post arrived: one delivered batch is applied (the guest's
@@ -591,8 +855,7 @@ impl ApplyAck {
     /// the debt and wakes all waiters (same lost-wakeup discipline).
     fn drain(&self, inner: &Mutex<NotifyInner>) {
         let _guard = inner.lock().unwrap();
-        self.in_flight
-            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.in_flight.store(0, std::sync::atomic::Ordering::SeqCst);
         self.cv.notify_all();
     }
 
@@ -612,14 +875,9 @@ impl ApplyAck {
             if now >= deadline {
                 return false;
             }
-            let (g, res) = self
-                .cv
-                .wait_timeout(guard, deadline - now)
-                .unwrap();
+            let (g, res) = self.cv.wait_timeout(guard, deadline - now).unwrap();
             guard = g;
-            if res.timed_out()
-                && self.in_flight.load(std::sync::atomic::Ordering::Acquire) != 0
-            {
+            if res.timed_out() && self.in_flight.load(std::sync::atomic::Ordering::Acquire) != 0 {
                 return false;
             }
         }
@@ -781,10 +1039,7 @@ impl NotifyChannel {
                 );
                 return ListenPark::Rejected { errno, reply };
             }
-            inner.parked.push_back(ParkedListen {
-                core,
-                chain,
-            });
+            inner.parked.push_back(ParkedListen { core, chain });
             !inner.pending.is_empty()
         };
         // p120 channel-liveness flag: the first parked listen (and every
@@ -834,9 +1089,7 @@ impl NotifyChannel {
             before - inner.pending.len()
         };
         if dropped > 0 && p124_debug() {
-            warn!(
-                "[P124DEBUG] dropped {dropped} queued ATTR_UPDATE batch(es) at the swap point"
-            );
+            warn!("[P124DEBUG] dropped {dropped} queued ATTR_UPDATE batch(es) at the swap point");
         }
         dropped
     }
@@ -859,10 +1112,7 @@ impl NotifyChannel {
                 inner
                     .pending
                     .push_back(agentvfs::notify::NotifyBatch::invalidate_all());
-                agentvfs::census::stage_gauge(
-                    agentvfs::census::Stage::NotifyOverflowCoalesced,
-                    0,
-                );
+                agentvfs::census::stage_gauge(agentvfs::census::Stage::NotifyOverflowCoalesced, 0);
             }
             if p124_debug() {
                 warn!(
@@ -954,10 +1204,7 @@ impl NotifyChannel {
             return;
         }
         let _gate = self.gate.lock().unwrap();
-        let vring0 = self
-            .vring0
-            .get()
-            .expect("checked Some above");
+        let vring0 = self.vring0.get().expect("checked Some above");
         let mut vring_state = vring0.get_mut();
         let pairs = {
             let mut inner = self.inner.lock().unwrap();
@@ -1199,11 +1446,7 @@ impl VhostUserFsBackend {
             if on {
                 if let Some(avfs) = fs
                     .as_ref()
-                    .and_then(|f| {
-                        f.deref()
-                            .as_any()
-                            .downcast_ref::<agentvfs::AgentVfs>()
-                    })
+                    .and_then(|f| f.deref().as_any().downcast_ref::<agentvfs::AgentVfs>())
                 {
                     avfs.install_notify_sink(
                         Arc::new(NotifySinkAdapter {
@@ -1284,9 +1527,7 @@ impl VhostUserFsBackend {
             // mq_map); a DESTROY surfacing on queue 0 gets a warn and the
             // stock path (the parked listens then resolve at daemon exit).
             if self.notify_on() {
-                if let Ok(mut peek) =
-                    Reader::from_descriptor_chain(chain.memory(), chain.clone())
-                {
+                if let Ok(mut peek) = Reader::from_descriptor_chain(chain.memory(), chain.clone()) {
                     let header: fuse_backend_rs::abi::fuse_abi::InHeader =
                         peek.read_obj().unwrap_or_default();
                     if header.opcode
@@ -1404,19 +1645,13 @@ impl VhostUserFsBackend {
             } else {
                 None
             };
-            let vu_req_ref: Option<&mut dyn FsCacheReqHandler> = handler
-                .as_mut()
-                .map(|h| h as &mut dyn FsCacheReqHandler);
+            let vu_req_ref: Option<&mut dyn FsCacheReqHandler> =
+                handler.as_mut().map(|h| h as &mut dyn FsCacheReqHandler);
             // === AGENTVFS LOCAL CHANGE END ===
             // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15): handle_message with the DAX-capable vu_req_ref; local event_idx snapshot ===
 
             self.server
-                .handle_message(
-                    reader,
-                    writer,
-                    vu_req_ref,
-                    None,
-                )
+                .handle_message(reader, writer, vu_req_ref, None)
                 .map_err(Error::ProcessQueue)?;
 
             if event_idx {
@@ -1592,8 +1827,7 @@ impl VhostUserFsBackendHandler {
         // arrivals inside the budget window. Safe at any budget.
         let budget = self.backend.poll_us;
         if budget > 0 {
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_micros(budget);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_micros(budget);
             loop {
                 agentvfs::census::stage_gauge(agentvfs::census::Stage::VringPollSpin, 0);
                 if self.backend.process_queue(vring_state, queue_index)? {
@@ -1680,8 +1914,7 @@ impl VhostUserBackend for VhostUserFsBackendHandler {
             // SHMEM_MAP sender to wait for the VMM's ack — the fence that
             // makes the restore-time re-map complete before the guest can
             // resume and touch the window.
-            feats |= VhostUserProtocolFeatures::SHMEM
-                | VhostUserProtocolFeatures::REPLY_ACK;
+            feats |= VhostUserProtocolFeatures::SHMEM | VhostUserProtocolFeatures::REPLY_ACK;
         }
         feats
         // === AGENTVFS LOCAL CHANGE END ===
@@ -1709,7 +1942,23 @@ impl VhostUserBackend for VhostUserFsBackendHandler {
         // daemon, loudly — a silently unregistered backend is the Phase 9d
         // unregistered-mapper hazard (zero-instantiated pages / zero reads
         // over real snapshot content).
-        if std::env::var_os(AGENTVFS_MEMSERVE_SOCK_ENV).is_some() {
+        if std::env::var_os(AGENTVFS_COW_BACKEND_SOCK_ENV).is_some() {
+            let mut memserve_reg = self.memserve_reg.lock().unwrap();
+            if memserve_reg.is_some() {
+                warn!("agentvfs: second SET_MEM_TABLE with {AGENTVFS_COW_BACKEND_SOCK_ENV} set; keeping the first COW registration");
+            } else {
+                match agentvfs_cow_register(&mem) {
+                    Ok(reg) => {
+                        *memserve_reg = reg;
+                        info!("agentvfs: mem-table VMAs registered with COW coordinator ({AGENTVFS_COW_BACKEND_SOCK_ENV})");
+                    }
+                    Err(e) => {
+                        eprintln!("agentvfs: {AGENTVFS_COW_BACKEND_SOCK_ENV} is set but COW registration failed: {e} — exiting: an unregistered backend would silently corrupt the restored guest");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        } else if std::env::var_os(AGENTVFS_MEMSERVE_SOCK_ENV).is_some() {
             let mut memserve_reg = self.memserve_reg.lock().unwrap();
             if memserve_reg.is_some() {
                 warn!("agentvfs: second SET_MEM_TABLE with {AGENTVFS_MEMSERVE_SOCK_ENV} set; keeping the first uffd registration");
@@ -1744,9 +1993,7 @@ impl VhostUserBackend for VhostUserFsBackendHandler {
         // Channel-after-blob order: a state blob carrying DAX mappings is
         // still pending — re-establish them now (no-op otherwise).
         if be.dax_on() {
-            if let Err(e) =
-                maybe_restore_dax_mappings(&be.vu_req, &self.device_state.vfs)
-            {
+            if let Err(e) = maybe_restore_dax_mappings(&be.vu_req, &self.device_state.vfs) {
                 eprintln!("agentvfs: DAX mapping restore at channel setup failed: {e}");
             }
         }
@@ -2192,7 +2439,6 @@ pub fn create_virtiofs_daemon(
 }
 // === AGENTVFS LOCAL CHANGE BEGIN: multi-queue serving (Phase 15) ===
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2215,10 +2461,7 @@ mod tests {
         // N = 2: hiprio + req0 on worker 0, req1 on worker 1.
         assert_eq!(queue_worker_map(2), vec![0b11, 0b100]);
         // N = 4: one worker per request queue, hiprio folded into worker 0.
-        assert_eq!(
-            queue_worker_map(4),
-            vec![0b11, 0b100, 0b1000, 0b10000]
-        );
+        assert_eq!(queue_worker_map(4), vec![0b11, 0b100, 0b1000, 0b10000]);
         // Every queue covered exactly once across the map.
         for n in 1..=MAX_REQUEST_QUEUES {
             let map = queue_worker_map(n);
@@ -2248,11 +2491,7 @@ mod tests {
                 let queues: Vec<usize> = (0..mask.count_ones() as usize)
                     .map(|pos| queue_index_of(*mask, pos))
                     .collect();
-                let expect: Vec<usize> = if t == 0 {
-                    vec![0, 1]
-                } else {
-                    vec![t + 1]
-                };
+                let expect: Vec<usize> = if t == 0 { vec![0, 1] } else { vec![t + 1] };
                 assert_eq!(queues, expect);
             }
         }
@@ -2316,9 +2555,15 @@ mod notify_tests {
             assert_eq!(inner.pending.len(), 3);
             assert_eq!(
                 inner.pending[0].records()[0],
-                agentvfs::notify::NotifyRecord::InvalEntry { parent: 7, name: b"a".to_vec() }
+                agentvfs::notify::NotifyRecord::InvalEntry {
+                    parent: 7,
+                    name: b"a".to_vec()
+                }
             );
-            assert!(inner.pending[1].is_invalidate_all(), "the coarse escape stays");
+            assert!(
+                inner.pending[1].is_invalidate_all(),
+                "the coarse escape stays"
+            );
             assert!(!inner.pending[2].attr_only(), "mixed batches stay");
         }
         // A second drop is a no-op.
@@ -2344,9 +2589,8 @@ mod notify_tests {
         let ch2 = Arc::new(NotifyChannel::new());
         ch2.ack.delivered(1);
         let wch2 = Arc::clone(&ch2);
-        let waiter2 = std::thread::spawn(move || {
-            wch2.wait_applied(std::time::Duration::from_millis(2000))
-        });
+        let waiter2 =
+            std::thread::spawn(move || wch2.wait_applied(std::time::Duration::from_millis(2000)));
         std::thread::sleep(std::time::Duration::from_millis(20));
         ch2.ack.ack_one(&ch2.inner);
         assert!(waiter2.join().unwrap(), "the re-post ack wakes the waiter");
@@ -2355,12 +2599,14 @@ mod notify_tests {
         let ch3 = Arc::new(NotifyChannel::new());
         ch3.ack.delivered(1);
         let wch3 = Arc::clone(&ch3);
-        let waiter3 = std::thread::spawn(move || {
-            wch3.wait_applied(std::time::Duration::from_millis(2000))
-        });
+        let waiter3 =
+            std::thread::spawn(move || wch3.wait_applied(std::time::Duration::from_millis(2000)));
         std::thread::sleep(std::time::Duration::from_millis(20));
         ch3.ack.drain(&ch3.inner);
-        assert!(waiter3.join().unwrap(), "the teardown drain wakes the waiter");
+        assert!(
+            waiter3.join().unwrap(),
+            "the teardown drain wakes the waiter"
+        );
     }
 
     /// p124-ack: the INITIAL pool posts park with zero delivered debt —
@@ -2456,7 +2702,10 @@ mod notify_tests {
         // The vring-less teardown path (nothing ever completed through
         // queue 0) clears too.
         chan.teardown();
-        assert!(!chan.live.load(Ordering::Acquire), "teardown drops the lift");
+        assert!(
+            !chan.live.load(Ordering::Acquire),
+            "teardown drops the lift"
+        );
     }
 
     #[test]
@@ -2565,7 +2814,10 @@ mod notify_tests {
         );
         // Round-trips through the From<u32> clamp arm.
         let op = fuse_backend_rs::abi::fuse_abi::Opcode::from(0x4147_0002u32);
-        assert!(matches!(op, fuse_backend_rs::abi::fuse_abi::Opcode::AgentvfsNotifyListen));
+        assert!(matches!(
+            op,
+            fuse_backend_rs::abi::fuse_abi::Opcode::AgentvfsNotifyListen
+        ));
         let hdr = fuse_backend_rs::abi::fuse_abi::NotifyListenIn { max_payload: 64 };
         assert_eq!(hdr.max_payload, 64);
     }
@@ -2605,7 +2857,9 @@ mod notify_tests {
     }
 
     fn ack_in_flight(chan: &NotifyChannel) -> usize {
-        chan.ack.in_flight.load(std::sync::atomic::Ordering::Acquire)
+        chan.ack
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The cap's protocol shape: four concurrent LISTENs park (the
@@ -2628,7 +2882,10 @@ mod notify_tests {
         assert_eq!(parked_uniques(&chan), vec![100, 101, 102, 103]);
         assert!(chan.inner.lock().unwrap().pending.is_empty());
         assert_eq!(ack_in_flight(&chan), 0);
-        assert!(chan.live.load(Ordering::Acquire), "parking arms the live flag");
+        assert!(
+            chan.live.load(Ordering::Acquire),
+            "parking arms the live flag"
+        );
 
         // The 5th concurrent LISTEN (a malicious extra post): rejected.
         let fifth = park_listen(&chan, &vring, 999);
@@ -2655,7 +2912,10 @@ mod notify_tests {
         // direction: no batch was delivered, and a reject is not a
         // re-post proof.
         assert_eq!(ack_in_flight(&chan), 0);
-        assert!(chan.live.load(Ordering::Acquire), "a reject never disarms the channel");
+        assert!(
+            chan.live.load(Ordering::Acquire),
+            "a reject never disarms the channel"
+        );
 
         // Normal teardown still drains the full pool (the cap never
         // wedges the drain) and leaves zero apply-ack debt.
@@ -2669,7 +2929,10 @@ mod notify_tests {
             chan.wait_applied(std::time::Duration::from_millis(10)),
             "teardown leaves zero apply-ack debt"
         );
-        assert!(!chan.live.load(Ordering::Acquire), "teardown drops the lift");
+        assert!(
+            !chan.live.load(Ordering::Acquire),
+            "teardown drops the lift"
+        );
     }
 
     /// The reject leaves the delivery rotation and the apply-ack ledger
@@ -2741,7 +3004,11 @@ mod notify_tests {
             assert_eq!(inner.parked.len(), 3);
         }
         assert_eq!(parked_uniques(&chan), vec![21, 22, 23]);
-        assert_eq!(ack_in_flight(&chan), 1, "the drained batch is owed until its re-post");
+        assert_eq!(
+            ack_in_flight(&chan),
+            1,
+            "the drained batch is owed until its re-post"
+        );
     }
 
     /// The wire shape the reject rides: `encode_error` is the generic
@@ -2762,6 +3029,5 @@ mod notify_tests {
             agentvfs::notify::encode_error(42, -libc::ECONNABORTED)
         );
     }
-
 }
 // === AGENTVFS LOCAL CHANGE END ===

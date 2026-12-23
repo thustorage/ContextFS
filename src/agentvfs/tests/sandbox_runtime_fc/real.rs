@@ -1069,6 +1069,7 @@ fn real_kvm_fs_only_lifecycle_checkpoint_rollback_stop_recover() {
     live_config.firecracker = None;
     live_config.mem = MemPolicyV1 {
         capture: CaptureMode::LiveDeferred,
+        backend: None,
         land: Some(LandModeV1::Deferred),
         dirty: Some(DirtyMode::Union),
         prefault: Some(PrefaultMode::Required),

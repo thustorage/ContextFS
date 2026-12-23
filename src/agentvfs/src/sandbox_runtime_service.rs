@@ -305,6 +305,9 @@ pub struct BackendRecoverOutcome {
     /// pending record existed. Recovery never infers retryability from cached
     /// metadata alone.
     pub pending_artifact: Option<PendingArtifactState>,
+    /// Live process adoption restores the service to this state instead of
+    /// the generic post-cleanup `Stopped` state.
+    pub recovered_state: Option<SandboxState>,
 }
 
 /// Synchronous backend boundary for the Firecracker `fs_only` and
@@ -723,6 +726,7 @@ impl SandboxBackend for MockBackend {
             },
             processes: Vec::new(),
             pending_artifact,
+            recovered_state: None,
         })
     }
 }
@@ -2453,8 +2457,9 @@ impl RuntimeService {
             }
         }
         let receipt = Receipt::Recovery(report);
+        let recovered_state = outcome.recovered_state;
         let mut next = before.clone();
-        next.state = final_state;
+        next.state = recovered_state.unwrap_or(final_state);
         next.cached_head = cached_head;
         next.cached_checkpoints = cached_checkpoints;
         if cache_rebuilt {
@@ -2464,7 +2469,18 @@ impl RuntimeService {
         next.last_published = last_published;
         next.processes = outcome.processes;
         next.pending = next_pending;
-        next.memory_base = None;
+        next.memory_base = match recovered_state {
+            Some(SandboxState::Running) => before
+                .pending
+                .as_ref()
+                .map(|record| CheckpointMemoryBase {
+                    manifest: record.manifest,
+                    depth: record.manifest_depth,
+                })
+                .or(before.memory_base),
+            Some(SandboxState::CapturedPending) => before.memory_base,
+            _ => None,
+        };
         commit_operation(
             slot,
             &before,

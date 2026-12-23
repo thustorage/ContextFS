@@ -1552,6 +1552,73 @@ impl BrokeredGuestMem {
         })
     }
 
+    pub fn from_cow_upper(
+        identity: &FcProcessIdentity,
+        mem_size: u64,
+        memfd: File,
+        work_dir: &Path,
+    ) -> Result<Self, CaptureError> {
+        if !identity.is_valid() {
+            return Err(IdentityBindingError::InvalidIdentity.into());
+        }
+        if mem_size == 0 || !mem_size.is_multiple_of(PAGE_SIZE) {
+            return Err(invalid("invalid COW upper size"));
+        }
+        let metadata = memfd.metadata().map_err(|error| CaptureError::Broker {
+            detail: format!("COW upper metadata: {error}"),
+        })?;
+        if metadata.len() != mem_size {
+            return Err(CaptureError::Broker {
+                detail: "COW upper size mismatch".into(),
+            });
+        }
+        let vbase = 0x1_0000_0000u64;
+        let maps_text = format!(
+            "{vbase:016x}-{:016x} rw-s 00000000 00:05 {}        /memfd:guest_mem (deleted)\n",
+            vbase + mem_size,
+            metadata.ino()
+        );
+        let path = work_dir.join(format!(
+            "cow-upper-maps-{}-{}.txt",
+            identity.pid,
+            std::process::id()
+        ));
+        let mut maps_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| CaptureError::Io {
+                path: path.display().to_string(),
+                action: "create COW maps".into(),
+                reason: error.to_string(),
+            })?;
+        maps_file
+            .write_all(maps_text.as_bytes())
+            .map_err(|error| CaptureError::Io {
+                path: path.display().to_string(),
+                action: "write COW maps".into(),
+                reason: error.to_string(),
+            })?;
+        let _ = fs::remove_file(&path);
+        let region = LiveRegion {
+            file_off: 0,
+            len: mem_size,
+        };
+        Ok(Self {
+            identity: *identity,
+            mem_size,
+            inode: metadata.ino(),
+            memfd,
+            maps_file,
+            maps_text,
+            regions: vec![region],
+            regions_va: vec![LiveRegionVa { region, vbase }],
+        })
+    }
+
     pub fn identity(&self) -> FcProcessIdentity {
         self.identity
     }
@@ -3053,17 +3120,13 @@ fn validate_landed_manifest_layered_impl(
             ),
         });
     }
-    let layers = open_memory_layers_for_validation(store_dir, parent_stores).map_err(
-        |error| CaptureError::Manifest {
+    let layers = open_memory_layers_for_validation(store_dir, parent_stores).map_err(|error| {
+        CaptureError::Manifest {
             manifest: expectation.manifest,
             reason: format!("open memory store: {error}"),
-        },
-    )?;
-    let head = memserve::manifest_head_layered(
-        &layers[0],
-        &layers[1..],
-        &expectation.manifest,
-    )
+        }
+    })?;
+    let head = memserve::manifest_head_layered(&layers[0], &layers[1..], &expectation.manifest)
     .map_err(|error| CaptureError::Manifest {
         manifest: expectation.manifest,
         reason: format!("manifest head: {error}"),
@@ -3158,7 +3221,8 @@ fn validate_landed_manifest_layered_impl(
         });
     }
     let closure_records = if verify_closure {
-        let reader = memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
+        let reader =
+            memserve::layered_memory_reader(&layers[0], &layers[1..]).map_err(|error| {
             CaptureError::Manifest {
                 manifest: expectation.manifest,
                 reason: format!("memory closure layers: {error}"),
@@ -3411,21 +3475,18 @@ fn parent_depth_for_shape(
             store_dir.display()
         )));
     }
-    let layers = open_memory_layers_for_validation(store_dir, parent_stores).map_err(
-        |error| CaptureError::Manifest {
+    let layers = open_memory_layers_for_validation(store_dir, parent_stores).map_err(|error| {
+        CaptureError::Manifest {
             manifest: *parent_manifest,
             reason: format!("open store for parent head: {error}"),
-        },
-    )?;
-    let head = memserve::manifest_head_layered(
-        &layers[0],
-        &layers[1..],
-        parent_manifest,
-    )
-    .map_err(|error| CaptureError::Manifest {
+        }
+    })?;
+    let head = memserve::manifest_head_layered(&layers[0], &layers[1..], parent_manifest).map_err(
+        |error| CaptureError::Manifest {
         manifest: *parent_manifest,
         reason: format!("parent manifest head: {error}"),
-    })?;
+        },
+    )?;
     if !head.is_fc() {
         return Err(invalid("parent manifest is not a firecracker snapshot"));
     }
@@ -4378,7 +4439,10 @@ impl DeferredLiveCapture {
         if std::env::var_os("AGENTVFS_RUNTIME_PROFILE").is_some_and(|value| value == "1") {
             eprintln!(
                 "agentvfs-profile runtime land wait_us={} validate_us={}",
-                started.elapsed().as_micros().saturating_sub(validation_started.elapsed().as_micros()),
+                started
+                    .elapsed()
+                    .as_micros()
+                    .saturating_sub(validation_started.elapsed().as_micros()),
                 validation_started.elapsed().as_micros()
             );
         }
@@ -5578,8 +5642,9 @@ pub struct DiffCaptureRequest {
 /// its owned `Captured` artifact (the child blocks for explicit land/abort).
 /// `dirty=union` requires the already-fetched KVM∪LOG_SHMFD dirty union;
 /// `dirty=mincore` is the explicit opt-in and rejects a dirty bitmap.
-pub fn capture_diff_live(
+fn capture_diff_live_inner(
     request: &DiffCaptureRequest,
+    broker: &mut BrokeredGuestMem,
 ) -> Result<DeferredLiveCapture, CaptureError> {
     if !request.identity.is_valid() {
         return Err(invalid("diff capture requires a valid FC identity"));
@@ -5673,15 +5738,6 @@ pub fn capture_diff_live(
         }
         dirty_path = Some(path);
     }
-    let mut broker = match BrokeredGuestMem::broker(&request.identity, request.mem_size) {
-        Ok(broker) => broker,
-        Err(error) => {
-            if let Some(path) = &dirty_path {
-                remove_file_if_exists(path);
-            }
-            return Err(error);
-        }
-    };
     let sparse_env = matches!(shape, ManifestShape::DiffSparse { .. });
     let start = LiveCaptureStart {
         role: CaptureRole::Diff,
@@ -5708,5 +5764,30 @@ pub fn capture_diff_live(
         sparse_env,
         stderr_log: request.stderr_log.clone(),
     };
-    spawn_deferred_live(&start, &mut broker)
+    spawn_deferred_live(&start, broker)
+}
+
+pub fn capture_diff_live(
+    request: &DiffCaptureRequest,
+) -> Result<DeferredLiveCapture, CaptureError> {
+    let mut broker = BrokeredGuestMem::broker(&request.identity, request.mem_size)?;
+    capture_diff_live_inner(request, &mut broker)
+}
+
+pub fn capture_diff_live_cow(
+    request: &DiffCaptureRequest,
+    cow: &crate::cow::CowChildExport,
+) -> Result<DeferredLiveCapture, CaptureError> {
+    let upper = cow.upper().try_clone().map_err(|error| CaptureError::Io {
+        path: "COW upper".into(),
+        action: "clone upper fd".into(),
+        reason: error.to_string(),
+    })?;
+    let mut broker = BrokeredGuestMem::from_cow_upper(
+        &request.identity,
+        request.mem_size,
+        upper,
+        &request.work_dir,
+    )?;
+    capture_diff_live_inner(request, &mut broker)
 }

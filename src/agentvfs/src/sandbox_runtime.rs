@@ -259,10 +259,20 @@ pub struct NydusdSettings {
     pub cache_dir: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryBackendV1 {
+    #[default]
+    Uffd,
+    CowAdaptive,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemPolicyV1 {
     pub capture: CaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<MemoryBackendV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land: Option<LandModeV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +290,14 @@ pub struct MemPolicyV1 {
 impl MemPolicyV1 {
     pub fn is_live_deferred(&self) -> bool {
         self.capture == CaptureMode::LiveDeferred
+    }
+
+    pub fn backend(&self) -> MemoryBackendV1 {
+        self.backend.unwrap_or_default()
+    }
+
+    pub fn is_cow(&self) -> bool {
+        self.backend() == MemoryBackendV1::CowAdaptive
     }
 }
 
@@ -581,7 +599,9 @@ impl RuntimeConfigV1 {
         }
         self.validate_mem_policy()?;
         if let Some(target) = &self.execution_seed {
-            target.validate().map_err(|error| ConfigError::InvalidField {
+            target
+                .validate()
+                .map_err(|error| ConfigError::InvalidField {
                 field: "execution_seed".into(),
                 reason: error.to_string(),
             })?;
@@ -630,6 +650,7 @@ impl RuntimeConfigV1 {
         match mem.capture {
             CaptureMode::FsOnly => {
                 for (field, present) in [
+                    ("mem.backend", mem.backend.is_some()),
                     ("mem.land", mem.land.is_some()),
                     ("mem.dirty", mem.dirty.is_some()),
                     ("mem.prefault", mem.prefault.is_some()),
@@ -677,6 +698,26 @@ impl RuntimeConfigV1 {
                             reason: format!(
                                 "flatten cadence {flatten} exceeds the manifest parent-chain cap {MAX_PARENT_CHAIN_DEPTH}"
                             ),
+                        });
+                    }
+                }
+                if mem.is_cow() {
+                    if mem.dirty != Some(DirtyMode::Union) {
+                        return Err(ConfigError::InvalidField {
+                            field: "mem.dirty".into(),
+                            reason: "cow_adaptive requires dirty=union for the upper bitmap".into(),
+                        });
+                    }
+                    if mem.prefault != Some(PrefaultMode::OptOut) {
+                        return Err(ConfigError::InvalidField {
+                            field: "mem.prefault".into(),
+                            reason: "cow_adaptive requires prefault=opt_out".into(),
+                        });
+                    }
+                    if self.pool.fc_warm != 0 {
+                        return Err(ConfigError::InvalidField {
+                            field: "pool.fc_warm".into(),
+                            reason: "cow_adaptive requires a cold Firecracker per child".into(),
                         });
                     }
                 }

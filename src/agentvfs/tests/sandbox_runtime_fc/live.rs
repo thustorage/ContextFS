@@ -126,12 +126,12 @@ fn real_env() -> Option<RealEnv> {
     })
 }
 
-struct LiveDir {
+pub(crate) struct LiveDir {
     path: PathBuf,
 }
 
 impl LiveDir {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let root = std::env::var_os("AGENTVFS_LIVE_TEST_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(LIVE_TEST_ROOT));
@@ -143,11 +143,11 @@ impl LiveDir {
         Self { path }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn join(&self, name: &str) -> PathBuf {
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
 
@@ -1746,7 +1746,7 @@ if __name__ == "__main__":
     main()
 "#;
 
-fn write_fc_proxy(dir: &LiveDir, real_fc: &Path) -> (PathBuf, PathBuf, PathBuf) {
+pub(crate) fn write_fc_proxy(dir: &LiveDir, real_fc: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let proxy_script = dir.join("fc-proxy.py");
     let wrapper = dir.join("fc-wrapper.py");
     let fault = dir.join("fc-proxy-fault");
@@ -1767,7 +1767,7 @@ fn write_fc_proxy(dir: &LiveDir, real_fc: &Path) -> (PathBuf, PathBuf, PathBuf) 
     (wrapper, fault, log)
 }
 
-fn set_fc_resume_fault(fault: &Path, mode: &str, count: u32) {
+pub(crate) fn set_fc_resume_fault(fault: &Path, mode: &str, count: u32) {
     fs::write(fault, format!("{mode} {count}\n")).expect("write fc resume fault");
 }
 
@@ -1781,7 +1781,7 @@ fn proxy_patch_events(log: &Path) -> Vec<String> {
         .collect()
 }
 
-fn wait_proxy_ready(log: &Path) -> bool {
+pub(crate) fn wait_proxy_ready(log: &Path) -> bool {
     wait_until(Duration::from_secs(10), || {
         fs::read_to_string(log)
             .map(|text| text.contains("PROXY READY"))

@@ -1169,6 +1169,7 @@ impl SandboxBackend for TestBackend {
                 cas: cas.clone(),
                 processes,
                 pending_artifact,
+                recovered_state: None,
             });
         }
         Ok(BackendRecoverOutcome {
@@ -1180,6 +1181,7 @@ impl SandboxBackend for TestBackend {
             },
             processes,
             pending_artifact,
+            recovered_state: None,
         })
     }
 }

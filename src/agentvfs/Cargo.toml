@@ -42,6 +42,7 @@ nydus-api = { path = "../vendor/nydus/api" }
 nydus-rafs = { path = "../vendor/nydus/rafs" }
 nydus-storage = { path = "../vendor/nydus/storage" }
 nydus-utils = { path = "../vendor/nydus/utils" }
+vmm-sys-util = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

@@ -291,7 +291,10 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
         ]))
     };
     let version = le32(&mut pos, "version")?;
-    if version != MANIFEST_VERSION && version != MANIFEST_VERSION_BITMAP && version != MANIFEST_VERSION_FC {
+    if version != MANIFEST_VERSION
+        && version != MANIFEST_VERSION_BITMAP
+        && version != MANIFEST_VERSION_FC
+    {
         if version == MANIFEST_VERSION_FC_SPARSE {
             // Never a silent empty page map: a v4 body names only its Diff
             // slots — the dense form exists solely through the parent-chain
@@ -315,7 +318,9 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
         if !prefix.is_empty() {
             return Err(corrupt("manifest: firecracker form with a stream prefix"));
         }
-    } else if prefix.len() < 8 || be32_at(&prefix, 0)? != VM_FILE_MAGIC || be32_at(&prefix, 4)? != VM_FILE_VERSION
+    } else if prefix.len() < 8
+        || be32_at(&prefix, 0)? != VM_FILE_MAGIC
+        || be32_at(&prefix, 4)? != VM_FILE_VERSION
     {
         return Err(corrupt("manifest: prefix is not a v3 stream header"));
     }
@@ -349,11 +354,7 @@ pub fn decode_manifest(body: &[u8]) -> Result<Manifest> {
             }
         } else {
             // v2 bitmap: bit set -> next hash in the non-zero list.
-            let bitmap = take(
-                &mut pos,
-                (page_count as usize).div_ceil(8),
-                "slot bitmap",
-            )?;
+            let bitmap = take(&mut pos, (page_count as usize).div_ceil(8), "slot bitmap")?;
             page_hashes.resize(page_count as usize, zero);
             for (i, h) in page_hashes.iter_mut().enumerate() {
                 if bitmap[i / 8] >> (i % 8) & 1 == 1 {
@@ -610,7 +611,9 @@ pub fn decode_sparse_manifest(body: &[u8]) -> Result<SparseManifest> {
     let nz_count = le32(&mut pos, "nonzero_run_count")? as usize;
     let (nonzero_runs, nz_slots) = parse_sparse_runs(body, &mut pos, nz_count, page_count)?;
     if nz_slots > ((body.len() - pos) / 32) as u64 {
-        return Err(corrupt("manifest v4: hash count exceeds the remaining body"));
+        return Err(corrupt(
+            "manifest v4: hash count exceeds the remaining body",
+        ));
     }
     let mut hashes = Vec::with_capacity(nz_slots as usize);
     for _ in 0..nz_slots {
@@ -1304,9 +1307,8 @@ mod closure_identity_tests {
             assert_eq!(record.tag_body, [owned_tag, owned_body].concat());
 
             let (tag, decoded) = closure_identity_from_record(&record).unwrap();
-            let identity = Hash(
-                *blake3::hash(decoded.as_deref().unwrap_or(record.tag_body)).as_bytes(),
-            );
+            let identity =
+                Hash(*blake3::hash(decoded.as_deref().unwrap_or(record.tag_body)).as_bytes());
             let (plain_tag, plain_body) = closure_record_from_raw(&raw).unwrap();
             assert_eq!(tag, plain_tag);
             assert_eq!(identity, object_hash(&plain_tag, &plain_body));
@@ -1315,8 +1317,8 @@ mod closure_identity_tests {
 
     #[test]
     fn borrowed_parser_retains_checksum_and_framing_failures() {
-        let raw = crate::pack_store::encode_mem_record(CHUNK_TAG, &PAGE_SIZE.to_le_bytes())
-            .unwrap();
+        let raw =
+            crate::pack_store::encode_mem_record(CHUNK_TAG, &PAGE_SIZE.to_le_bytes()).unwrap();
         for index in [0, raw.len() - 1] {
             let mut damaged = raw.clone();
             damaged[index] ^= 1;
@@ -1369,11 +1371,7 @@ pub fn memory_closure_records(
                 crate::hash::hash_to_hex(&hash)
             )));
         }
-        out.push(MemClosureRecord {
-            hash,
-            tag,
-            body,
-        });
+        out.push(MemClosureRecord { hash, tag, body });
     }
     Ok(out)
 }
@@ -1429,9 +1427,8 @@ pub fn verify_memory_closure(store: &dyn MemoryRecordReader, refs: &[Hash]) -> R
                 String::from_utf8_lossy(tag)
             )));
         }
-        let identity = Hash(
-            *blake3::hash(decoded.as_deref().unwrap_or(record.tag_body)).as_bytes(),
-        );
+        let identity =
+            Hash(*blake3::hash(decoded.as_deref().unwrap_or(record.tag_body)).as_bytes());
         if let Some(started) = hash_started {
             profile.hash_us.fetch_add(
                 started.elapsed().as_micros() as u64,
@@ -1551,7 +1548,6 @@ pub(crate) fn runs_from_present_walked(
     }
     (nz_runs, hashes, z_runs)
 }
-
 
 // -- thint codec (Phase 11 Design item 4) --------------------------------------
 //
@@ -1750,7 +1746,11 @@ pub fn default_hash_threads() -> usize {
 /// are applied in parse order even though pages complete out of order. Only
 /// mem.pack's append order (semantically void — all reads are by-hash
 /// positional) may differ across widths.
-pub fn split_stream_with<R: Read>(r: &mut R, store: &mut MemStore, hash_threads: usize) -> Result<Hash> {
+pub fn split_stream_with<R: Read>(
+    r: &mut R,
+    store: &mut MemStore,
+    hash_threads: usize,
+) -> Result<Hash> {
     let zero = zero_chunk_hash();
     store.write_record(CHUNK_TAG, &zero_chunk_body())?;
     if hash_threads <= 1 {
@@ -1800,7 +1800,9 @@ fn parse_stream<R: Read>(r: &mut R, sink: &mut dyn PageSink) -> Result<ParsedStr
     // stream — the first parser revision wrongly demanded a full header).
     let t = rd_u8(r, "config section")?;
     if t != CONFIGURATION {
-        return Err(corrupt(format!("expected config section 0x07, got 0x{t:02x}")));
+        return Err(corrupt(format!(
+            "expected config section 0x07, got 0x{t:02x}"
+        )));
     }
     prefix.push(t);
     let nlen = rd_be32(r, "machine name len")?;
@@ -1851,7 +1853,15 @@ fn parse_stream<R: Read>(r: &mut R, sink: &mut dyn PageSink) -> Result<ParsedStr
                     section_id = Some(sid);
                     instance_id = inst;
                     version_id = ver;
-                    parse_ram_body(r, sid, true, &mut mem_size_seen, &mut blocks, &mut cur_block, sink)?;
+                    parse_ram_body(
+                        r,
+                        sid,
+                        true,
+                        &mut mem_size_seen,
+                        &mut blocks,
+                        &mut cur_block,
+                        sink,
+                    )?;
                 } else {
                     // First non-ram section header: the device tail starts
                     // here and runs to end of stream, never parsed.
@@ -1870,7 +1880,15 @@ fn parse_stream<R: Read>(r: &mut R, sink: &mut dyn PageSink) -> Result<ParsedStr
                 let sid = rd_be32(r, "section id")?;
                 match section_id {
                     Some(ram_sid) if sid == ram_sid && !ram_done => {
-                        parse_ram_body(r, sid, false, &mut mem_size_seen, &mut blocks, &mut cur_block, sink)?;
+                        parse_ram_body(
+                            r,
+                            sid,
+                            false,
+                            &mut mem_size_seen,
+                            &mut blocks,
+                            &mut cur_block,
+                            sink,
+                        )?;
                         if t == SECTION_END {
                             ram_done = true;
                         }
@@ -2075,7 +2093,13 @@ pub(crate) trait PageSink {
     /// A ramblock declaration from MEM_SIZE: the sink sizes the slot storage.
     fn declare(&mut self, block: &mut BlockManifest) -> Result<()>;
     /// A non-zero page record; body = le64(4096) ‖ page bytes.
-    fn page(&mut self, blocks: &mut [BlockManifest], block: usize, slot: usize, body: Vec<u8>) -> Result<()>;
+    fn page(
+        &mut self,
+        blocks: &mut [BlockManifest],
+        block: usize,
+        slot: usize,
+        body: Vec<u8>,
+    ) -> Result<()>;
     /// A zero slot assignment (ZERO record); never hashed, never stored.
     fn zero(&mut self, blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()>;
 }
@@ -2094,7 +2118,13 @@ impl PageSink for InlineSink<'_> {
         Ok(())
     }
 
-    fn page(&mut self, blocks: &mut [BlockManifest], block: usize, slot: usize, body: Vec<u8>) -> Result<()> {
+    fn page(
+        &mut self,
+        blocks: &mut [BlockManifest],
+        block: usize,
+        slot: usize,
+        body: Vec<u8>,
+    ) -> Result<()> {
         let h = self.store.write_record(CHUNK_TAG, &body)?;
         blocks[block].page_hashes[slot] = h; // duplicates: last writer wins
         Ok(())
@@ -2169,7 +2199,12 @@ pub(crate) trait PageSource: Send + Sync {
 /// batching cuts both 64×. Dispatch order never affects semantics: the
 /// writer's per-slot max-seq gate (p84) is arrival-order-independent.
 enum WorkMsg {
-    Body { seq: u64, block: usize, slot: usize, body: Vec<u8> },
+    Body {
+        seq: u64,
+        block: usize,
+        slot: usize,
+        body: Vec<u8>,
+    },
     /// (seq, block, slot) run, parse order preserved within the batch.
     RefBatch(Vec<(u64, usize, usize)>),
 }
@@ -2214,6 +2249,61 @@ impl LiveCtx {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RefCacheEntry {
+    fingerprint: u64,
+    source_slot: usize,
+    hash: Hash,
+    miss: bool,
+}
+
+/// Per-hasher hash reuse for one uncompressed deferred capture. Slots name
+/// immutable source pages; a fingerprint selects a candidate, but only a full
+/// page comparison permits reuse. Cached MISSes are claimed again so repeated
+/// content does not allocate duplicate arena spans.
+struct RefCache {
+    entries: [Option<RefCacheEntry>; 32],
+}
+
+impl RefCache {
+    fn new() -> Self {
+        Self {
+            entries: [None; 32],
+        }
+    }
+
+    fn get(&self, pages: &dyn PageSource, slot: usize, fingerprint: u64) -> Option<RefCacheEntry> {
+        let entry = self.entries[fingerprint as usize & 31]?;
+        if entry.fingerprint == fingerprint && pages.page(entry.source_slot) == pages.page(slot) {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, slot: usize, fingerprint: u64, hash: Hash, miss: bool) {
+        self.entries[fingerprint as usize & 31] = Some(RefCacheEntry {
+            fingerprint,
+            source_slot: slot,
+            hash,
+            miss,
+        });
+    }
+}
+
+fn ref_fingerprint(page: &[u8]) -> u64 {
+    let mut fingerprint = 0xcbf29ce484222325u64;
+    for (i, off) in [0, 1024, 2048, 3072, PAGE_SIZE as usize - 8]
+        .into_iter()
+        .enumerate()
+    {
+        let word = u64::from_le_bytes(page[off..off + 8].try_into().expect("page word"));
+        fingerprint ^= word.rotate_left((i * 13) as u32);
+        fingerprint = fingerprint.wrapping_mul(0x100000001b3);
+    }
+    fingerprint
+}
+
 /// Everything the writer thread learns, over one bounded channel. Block
 /// geometry rides Declare messages from the parse thread: MEM_SIZE
 /// structurally precedes every page record, and a Declare's send precedes
@@ -2226,7 +2316,9 @@ impl LiveCtx {
 /// The writer flattens batches into the same Declare/ZeroBatch/Completion
 /// handling; the dense-seq loudness count covers batched completions identically.
 enum DoneMsg {
-    Declare { pages: usize },
+    Declare {
+        pages: usize,
+    },
     /// Compressed zero-page completions. The default zero-filled slot map
     /// needs no per-slot write, but count and max-seq still cover every page.
     ZeroBatch {
@@ -2236,7 +2328,15 @@ enum DoneMsg {
     /// p82: on the defer arm a MISS ships `span` — the bytes are already
     /// in the arena (hasher-written) and body/record stay None; the
     /// streaming arms ship bytes as before.
-    Completion { seq: u64, block: usize, slot: usize, hash: Hash, body: Option<Vec<u8>>, record: Option<Vec<u8>>, span: Option<ArenaSpan> },
+    Completion {
+        seq: u64,
+        block: usize,
+        slot: usize,
+        hash: Hash,
+        body: Option<Vec<u8>>,
+        record: Option<Vec<u8>>,
+        span: Option<ArenaSpan>,
+    },
     Batch(Vec<DoneMsg>),
 }
 
@@ -2545,11 +2645,22 @@ impl PageSink for PoolSink {
             .map_err(|_| corrupt("hash pool: writer thread gone"))
     }
 
-    fn page(&mut self, _blocks: &mut [BlockManifest], block: usize, slot: usize, body: Vec<u8>) -> Result<()> {
+    fn page(
+        &mut self,
+        _blocks: &mut [BlockManifest],
+        block: usize,
+        slot: usize,
+        body: Vec<u8>,
+    ) -> Result<()> {
         let seq = self.seq;
         self.seq += 1;
         self.work
-            .send(WorkMsg::Body { seq, block, slot, body })
+            .send(WorkMsg::Body {
+                seq,
+                block,
+                slot,
+                body,
+            })
             .map_err(|_| corrupt("hash pool: hasher threads gone"))
     }
 
@@ -2557,7 +2668,15 @@ impl PageSink for PoolSink {
         let seq = self.seq;
         self.seq += 1;
         self.done
-            .send(DoneMsg::Completion { seq, block, slot, hash: self.zero, body: None, record: None, span: None })
+            .send(DoneMsg::Completion {
+                seq,
+                block,
+                slot,
+                hash: self.zero,
+                body: None,
+                record: None,
+                span: None,
+            })
             .map_err(|_| corrupt("hash pool: writer thread gone"))
     }
 }
@@ -2569,7 +2688,12 @@ impl PoolSink {
     /// space as page/zero.
     /// p85: buffered — refs cross the work channel as RefBatch runs of
     /// REF_BATCH; the pool scope calls flush_refs() when the feed ends.
-    pub(crate) fn page_ref(&mut self, _blocks: &mut [BlockManifest], block: usize, slot: usize) -> Result<()> {
+    pub(crate) fn page_ref(
+        &mut self,
+        _blocks: &mut [BlockManifest],
+        block: usize,
+        slot: usize,
+    ) -> Result<()> {
         let seq = self.seq;
         self.seq += 1;
         self.ref_buf.push((seq, block, slot));
@@ -2628,6 +2752,7 @@ fn hasher_loop(
     // after the loop drains (no completion lost; the writer's dense-seq
     // count stays exact).
     let mut out: Vec<DoneMsg> = Vec::with_capacity(REF_BATCH);
+    let mut ref_cache = RefCache::new();
     let mut chunk_hash_input = Vec::with_capacity(CHUNK_TAG.len() + 8 + PAGE_SIZE as usize);
     chunk_hash_input.extend_from_slice(CHUNK_TAG);
     chunk_hash_input.extend_from_slice(&PAGE_SIZE.to_le_bytes());
@@ -2641,27 +2766,68 @@ fn hasher_loop(
      -> Option<DoneMsg> {
         let live = live.as_ref()?;
         let page = live.pages.page(slot);
-        Some(if page.iter().all(|&b| b == 0) {
+        let zero_page = page.iter().all(|&b| b == 0);
+        Some(if zero_page {
             DoneMsg::ZeroBatch {
                 count: 1,
                 last_seq: seq,
             }
         } else {
+            let fingerprint = defer
+                .as_ref()
+                .filter(|_| !compress)
+                .map(|_| ref_fingerprint(page));
+            if let Some(fingerprint) = fingerprint {
+                if let Some(cached) = ref_cache.get(live.pages.as_ref(), slot, fingerprint) {
+                    let span = if cached.miss && live.miss_needs_record(&cached.hash) {
+                        Some(defer.as_ref()?.write(page, None))
+                    } else {
+                        None
+                    };
+                    return Some(DoneMsg::Completion {
+                        seq,
+                        block,
+                        slot,
+                        hash: cached.hash,
+                        body: None,
+                        record: None,
+                        span,
+                    });
+                }
+            }
             chunk_hash_input.truncate(CHUNK_TAG.len() + 8);
             chunk_hash_input.extend_from_slice(page);
             let hash = Hash(*blake3::hash(&chunk_hash_input).as_bytes());
             let hit = !live.miss_needs_record(&hash);
             if hit {
-                DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
-            } else if let Some(face) = &defer {
+                if let Some(fingerprint) = fingerprint {
+                    ref_cache.insert(slot, fingerprint, hash, false);
+                }
+                DoneMsg::Completion {
+                    seq,
+                    block,
+                    slot,
+                    hash,
+                    body: None,
+                    record: None,
+                    span: None,
+                }
+            } else {
+                let result = if let Some(face) = &defer {
                 // p82: the miss copy happens HERE, in the hasher — one
                 // reserved arena span, no body through the channel, no
                 // writer memcpy.
                 let record = if compress {
                     let mut body = PAGE_SIZE.to_le_bytes().to_vec();
                     body.extend_from_slice(page);
-                    crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
-                        .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                        crate::compress::maybe_encode_with(
+                            CHUNK_TAG,
+                            &body,
+                            crate::compress::ALGO_LZ4,
+                        )
+                        .and_then(|(ctag, cbody)| {
+                            crate::pack_store::encode_data_record(&ctag, &cbody).ok()
+                        })
                 } else {
                     None
                 };
@@ -2669,17 +2835,45 @@ fn hasher_loop(
                 // plaintext span, encoded at land by write_record_hashed's
                 // own encode point.
                 let span = face.write(page, record.as_deref());
-                DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: Some(span) }
+                    DoneMsg::Completion {
+                        seq,
+                        block,
+                        slot,
+                        hash,
+                        body: None,
+                        record: None,
+                        span: Some(span),
+                    }
             } else {
                 let mut body = PAGE_SIZE.to_le_bytes().to_vec();
                 body.extend_from_slice(page);
                 let record = if compress {
-                    crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
-                        .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                        crate::compress::maybe_encode_with(
+                            CHUNK_TAG,
+                            &body,
+                            crate::compress::ALGO_LZ4,
+                        )
+                        .and_then(|(ctag, cbody)| {
+                            crate::pack_store::encode_data_record(&ctag, &cbody).ok()
+                        })
                 } else {
                     None
                 };
-                DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None }
+                    DoneMsg::Completion {
+                        seq,
+                        block,
+                        slot,
+                        hash,
+                        body: Some(body),
+                        record,
+                        span: None,
+                    }
+                };
+                if let Some(fingerprint) = fingerprint {
+                    let miss = matches!(&result, DoneMsg::Completion { span: Some(_), .. });
+                    ref_cache.insert(slot, fingerprint, hash, miss);
+                }
+                result
             }
         })
     };
@@ -2695,7 +2889,12 @@ fn hasher_loop(
             break;
         };
         match msg {
-            WorkMsg::Body { seq, block, slot, body } => {
+            WorkMsg::Body {
+                seq,
+                block,
+                slot,
+                body,
+            } => {
                 let hash = object_hash(CHUNK_TAG, &body);
                 // P20-F1: on a compressed store the hasher also encodes the
                 // record (lz4, the mem policy codec). An encode failure
@@ -2703,11 +2902,21 @@ fn hasher_loop(
                 // retries and latches any error properly.
                 let record = if compress {
                     crate::compress::maybe_encode_with(CHUNK_TAG, &body, crate::compress::ALGO_LZ4)
-                        .and_then(|(ctag, cbody)| crate::pack_store::encode_data_record(&ctag, &cbody).ok())
+                        .and_then(|(ctag, cbody)| {
+                            crate::pack_store::encode_data_record(&ctag, &cbody).ok()
+                        })
                 } else {
                     None
                 };
-                out.push(DoneMsg::Completion { seq, block, slot, hash, body: Some(body), record, span: None });
+                out.push(DoneMsg::Completion {
+                    seq,
+                    block,
+                    slot,
+                    hash,
+                    body: Some(body),
+                    record,
+                    span: None,
+                });
             }
             WorkMsg::RefBatch(refs) => {
                 for (seq, block, slot) in refs {
@@ -2728,8 +2937,7 @@ fn hasher_loop(
                         None => break 'work,
                     }
                     if out.len() >= REF_BATCH {
-                        let batch =
-                            std::mem::replace(&mut out, Vec::with_capacity(REF_BATCH));
+                        let batch = std::mem::replace(&mut out, Vec::with_capacity(REF_BATCH));
                         if done.send(DoneMsg::Batch(batch)).is_err() {
                             break 'work; // the writer is gone; its join surfaces the failure
                         }
@@ -2810,7 +3018,15 @@ fn writer_loop(
                     received += count;
                     max_seq = Some(max_seq.map_or(last_seq, |m| m.max(last_seq)));
                 }
-                DoneMsg::Completion { seq, block, slot, hash, body, record, span } => {
+                DoneMsg::Completion {
+                    seq,
+                    block,
+                    slot,
+                    hash,
+                    body,
+                    record,
+                    span,
+                } => {
                     received += 1;
                     max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
                     if first_err.is_none() {
@@ -2830,7 +3046,9 @@ fn writer_loop(
                                     held.push_span(hash, span);
                                     Ok(hash)
                                 }
-                                Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
+                                Err(_) => {
+                                    Err(corrupt("hash pool: defer-land buffer lock poisoned"))
+                                }
                             },
                             // --defer-land capture, writer-copied shape (a Body
                             // item on a live pool): no store mutation — the
@@ -2842,10 +3060,14 @@ fn writer_loop(
                                     held.push(hash, record.as_deref(), body.as_deref());
                                     Ok(hash)
                                 }
-                                Err(_) => Err(corrupt("hash pool: defer-land buffer lock poisoned")),
+                                Err(_) => {
+                                    Err(corrupt("hash pool: defer-land buffer lock poisoned"))
+                                }
                             },
                             (None, _, Some(rec), _) => store.write_record_pre_encoded(hash, &rec),
-                            (None, _, None, Some(body)) => store.write_record_hashed(CHUNK_TAG, &body, hash),
+                            (None, _, None, Some(body)) => {
+                                store.write_record_hashed(CHUNK_TAG, &body, hash)
+                            }
                             (None, _, None, None) => Ok(hash), // zero/dedup-hit slot: nothing to append
                         };
                         if let Err(e) = appended_ok {
@@ -2857,8 +3079,9 @@ fn writer_loop(
                     // block's completions (same-channel order), so any
                     // violation is corruption, never a guess.
                     if block >= page_hashes.len() || slot >= page_hashes[block].len() {
-                        first_err
-                            .get_or_insert(corrupt("hash pool: completion names an undeclared slot"));
+                        first_err.get_or_insert(corrupt(
+                            "hash pool: completion names an undeclared slot",
+                        ));
                     } else if seq >= last_seq[block][slot] {
                         page_hashes[block][slot] = hash;
                         last_seq[block][slot] = seq;
@@ -2927,7 +3150,13 @@ pub(crate) fn hash_pool<T>(
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
         drop(shared_work);
-        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx, ref_buf: Vec::new() };
+        let mut sink = PoolSink {
+            seq: 0,
+            zero,
+            work: work_tx,
+            done: done_tx,
+            ref_buf: Vec::new(),
+        };
         let parsed = feed(&mut sink);
         // p85: flush the buffered Ref tail (a partial batch) before closing
         // the send halves. A send error here means the hashers are gone —
@@ -2998,7 +3227,13 @@ pub(crate) fn hash_pool_live<T>(
         // The frame's queue handle is no longer needed: once every hasher
         // is gone the receiver drops and blocked sends start failing.
         drop(shared_work);
-        let mut sink = PoolSink { seq: 0, zero, work: work_tx, done: done_tx, ref_buf: Vec::new() };
+        let mut sink = PoolSink {
+            seq: 0,
+            zero,
+            work: work_tx,
+            done: done_tx,
+            ref_buf: Vec::new(),
+        };
         let parsed = feed(&mut sink);
         // p85: flush the buffered Ref tail (a partial batch) before closing
         // the send halves. A send error here means the hashers are gone —
@@ -3127,7 +3362,11 @@ fn land_worker(
                 out.buf.extend_from_slice(deferred.slice(slot));
             } else {
                 // Lengths were bounded at capture; the framer cannot fail.
-                crate::pack_store::frame_data_record_into(CHUNK_TAG, deferred.slice(slot), &mut out.buf)
+                crate::pack_store::frame_data_record_into(
+                    CHUNK_TAG,
+                    deferred.slice(slot),
+                    &mut out.buf,
+                )
                     .expect("deferred slot exceeds the record framing bounds");
             }
             let len = out.buf.len() as u32 - off;
@@ -3156,7 +3395,11 @@ const LAND_PAR_WINDOW_CHUNKS: usize = 128;
 /// unchanged, so the landed mem.pack bytes and index envelopes are
 /// byte-identical to the serial replay — the parallelism is invisible to
 /// the store.
-fn replay_deferred_par(store: &mut MemStore, deferred: &DeferredArena, threads: usize) -> Result<()> {
+fn replay_deferred_par(
+    store: &mut MemStore,
+    deferred: &DeferredArena,
+    threads: usize,
+) -> Result<()> {
     let total_chunks = deferred.index.len().div_ceil(LAND_CHUNK_RECS);
     let probe = store.land_probe()?;
     let mut seen = std::collections::HashSet::new();
@@ -3194,7 +3437,9 @@ fn replay_deferred_par(store: &mut MemStore, deferred: &DeferredArena, threads: 
                 done_end = nend;
             }
             outcomes.sort_unstable_by_key(|o| o.id);
-            store.mem_append_framed(&mut seen, outcomes.iter().flat_map(|out| {
+            store.mem_append_framed(
+                &mut seen,
+                outcomes.iter().flat_map(|out| {
                 let base = out.id as usize * LAND_CHUNK_RECS;
                 out.items.iter().enumerate().filter_map(move |(i, item)| {
                     let LandSlotOut::Framed { off, len } = *item else {
@@ -3203,7 +3448,8 @@ fn replay_deferred_par(store: &mut MemStore, deferred: &DeferredArena, threads: 
                     let hash = deferred.index[base + i].hash;
                     Some((hash, &out.buf[off as usize..(off + len) as usize]))
                 })
-            }))?;
+                }),
+            )?;
             match next_inflight {
                 Some(handles) => inflight = handles,
                 None => return Ok(()),
@@ -3285,9 +3531,7 @@ pub(crate) fn read_page_chunk(store: &MemStore, h: &Hash) -> Result<Vec<u8>> {
     if chunk.len() != 8 + PAGE_SIZE as usize
         || u64::from_le_bytes(chunk[..8].try_into().unwrap_or([0u8; 8])) != PAGE_SIZE
     {
-        return Err(corrupt(format!(
-            "chunk {h}: stored length is not one page"
-        )));
+        return Err(corrupt(format!("chunk {h}: stored length is not one page")));
     }
     Ok(chunk)
 }
@@ -3319,7 +3563,12 @@ pub(crate) fn read_tail(store: &MemStore, hash: &Hash) -> Result<Vec<u8>> {
     Ok(tail[8..].to_vec())
 }
 
-fn join_impl<W: Write>(store: &MemStore, manifest: &Hash, w: &mut W, skip_block: Option<&[u8]>) -> Result<()> {
+fn join_impl<W: Write>(
+    store: &MemStore,
+    manifest: &Hash,
+    w: &mut W,
+    skip_block: Option<&[u8]>,
+) -> Result<()> {
     let mbody = store.read_record(MMAN_TAG, manifest)?;
     let m = decode_manifest(&mbody)?;
     if m.version == MANIFEST_VERSION_FC {
@@ -3812,10 +4061,11 @@ fn fetch_prefix_v2<S: RangeSource>(
     let combined = source.get_range(artifact_path, 8 + mman_len, mtail_len + table_len)?;
     stats.bytes_fetched += 8 + mtail_len + table_len;
     let mtail_len = mtail_len as usize;
-    let (ttag, tbody) =
-        crate::pack_store::parse_mem_record(combined.get(..mtail_len).ok_or_else(|| {
-            corrupt("artifact v2: short mtail record in combined GET")
-        })?)?;
+    let (ttag, tbody) = crate::pack_store::parse_mem_record(
+        combined
+            .get(..mtail_len)
+            .ok_or_else(|| corrupt("artifact v2: short mtail record in combined GET"))?,
+    )?;
     adopt_check(&ttag, &tbody, &m.tail_hash, MTAIL_TAG)?;
     let lens = parse_lengths_table(&combined[mtail_len..], count)?;
 
@@ -3900,15 +4150,17 @@ pub fn fetch_snapshot<S: RangeSource>(
         let mut pos = 0usize;
         for (j, h) in hashes.iter().enumerate() {
             let end = pos + area.record_len(start + j) as usize;
-            let slice = bytes.get(pos..end).ok_or_else(|| {
-                corrupt("coalesced fetch: short body for declared records")
-            })?;
+            let slice = bytes
+                .get(pos..end)
+                .ok_or_else(|| corrupt("coalesced fetch: short body for declared records"))?;
             adopt(slice, h, CHUNK_TAG, store)?;
             stats.records_fetched += 1;
             pos = end;
         }
         if pos != bytes.len() {
-            return Err(corrupt("coalesced fetch: trailing bytes past declared records"));
+            return Err(corrupt(
+                "coalesced fetch: trailing bytes past declared records",
+            ));
         }
     }
     store.commit()?;
@@ -3917,7 +4169,12 @@ pub fn fetch_snapshot<S: RangeSource>(
 
 /// Verify one fetched record slice and append it to the store.
 /// pub(crate): Phase 9.7's FetchingChunks adopts its fetch batches with it.
-pub(crate) fn adopt(slice: &[u8], hash: &Hash, want_tag: &[u8], store: &mut MemStore) -> Result<()> {
+pub(crate) fn adopt(
+    slice: &[u8],
+    hash: &Hash,
+    want_tag: &[u8],
+    store: &mut MemStore,
+) -> Result<()> {
     let (tag, body) = crate::pack_store::parse_mem_record(slice)?;
     // Phase 20: a fetched c-record carries compressed bytes (the wire
     // saving); identity is verified over the DECODED plaintext, then the
@@ -4045,13 +4302,18 @@ mod layer_open_tests {
         memory.write_record(b"chunk", b"page").unwrap();
         memory.commit().unwrap();
         drop(memory);
-        let orphan = dir.path().join(format!("{}.tmp.4194304.7", crate::pack_store::MEM_IDX_FILE));
+        let orphan = dir
+            .path()
+            .join(format!("{}.tmp.4194304.7", crate::pack_store::MEM_IDX_FILE));
         std::fs::write(&orphan, b"orphan").unwrap();
 
         let layers = open_memory_layers(&objects).unwrap().unwrap();
         assert!(!layers.is_empty());
         assert!(layers.iter().all(MemStore::is_read_only));
-        assert!(orphan.exists(), "readers must not sweep writer temporary files");
+        assert!(
+            orphan.exists(),
+            "readers must not sweep writer temporary files"
+        );
         drop(layers);
 
         let layers = open_memory_layers_for_publication(&objects)
@@ -4059,7 +4321,10 @@ mod layer_open_tests {
             .unwrap();
         assert!(!layers[0].is_read_only());
         assert!(layers[1..].iter().all(MemStore::is_read_only));
-        assert!(!orphan.exists(), "the publication primary keeps writer-open semantics");
+        assert!(
+            !orphan.exists(),
+            "the publication primary keeps writer-open semantics"
+        );
     }
 }
 
@@ -4100,7 +4365,11 @@ mod pool_compress_tests {
             .windows(6)
             .position(|w| w == b"cchunk")
             .expect("a cchunk record in mem.pack");
-        assert_eq!(pack[pos + 6 + 8], crate::compress::ALGO_LZ4, "mem policy codec");
+        assert_eq!(
+            pack[pos + 6 + 8],
+            crate::compress::ALGO_LZ4,
+            "mem policy codec"
+        );
         // Reads decode to the plaintext chunk bodies.
         for (i, h) in slots[0].iter().enumerate() {
             let body = mem.read_record(CHUNK_TAG, h).unwrap();
@@ -4139,9 +4408,31 @@ mod pool_live_tests {
     fn pages_from(fills: &[u8]) -> Arc<VecPages> {
         let mut flat = Vec::with_capacity(fills.len() * PAGE_SIZE as usize);
         for &f in fills {
-            flat.extend(std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8).into_iter().flatten());
+            flat.extend(
+                std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8)
+                    .into_iter()
+                    .flatten(),
+            );
         }
         Arc::new(VecPages(flat))
+    }
+
+    #[test]
+    fn ref_cache_reuses_only_byte_identical_pages() {
+        let mut pages = pages_from(&[7, 7, 7]);
+        let fingerprint = ref_fingerprint(pages.page(0));
+        let hash = Hash([9; 32]);
+        let mut cache = RefCache::new();
+        cache.insert(0, fingerprint, hash, true);
+        let hit = cache
+            .get(pages.as_ref(), 1, fingerprint)
+            .expect("same bytes");
+        assert_eq!(hit.hash, hash);
+        assert!(hit.miss);
+
+        Arc::get_mut(&mut pages).expect("unique page source").0[2 * PAGE_SIZE as usize + 16] ^= 1;
+        assert_eq!(ref_fingerprint(pages.page(2)), fingerprint);
+        assert!(cache.get(pages.as_ref(), 2, fingerprint).is_none());
     }
 
     fn seed_store(dir: &std::path::Path) -> MemStore {
@@ -4182,8 +4473,7 @@ mod pool_live_tests {
             let tmp2 = tempfile::tempdir().unwrap();
             let mut mem2 = seed_store(tmp2.path());
             let src = pages_from(&fills);
-            let ((), ref_slots) =
-                hash_pool_live(width, &mut mem2, src, None, |sink| {
+            let ((), ref_slots) = hash_pool_live(width, &mut mem2, src, None, |sink| {
                     let mut blocks = vec![BlockManifest {
                         name: b"pc.ram".to_vec(),
                         used_length: fills.len() as u64 * PAGE_SIZE,
@@ -4254,7 +4544,10 @@ mod pool_live_tests {
         assert_eq!(slots[0][1], h7);
         assert_eq!(slots[0][3], h7);
         assert_eq!(slots[0][4], zero_chunk_hash());
-        assert_eq!(slots[0][2], slots[0][5], "duplicate MISS dedups to one chunk");
+        assert_eq!(
+            slots[0][2], slots[0][5],
+            "duplicate MISS dedups to one chunk"
+        );
         // and every named hash reads back its page bytes
         for (i, &f) in fills.iter().enumerate() {
             if f == 0 {
@@ -4308,12 +4601,24 @@ mod pool_live_tests {
         let mut mem2 = prep(tmp2.path());
         assert_eq!(mem2.mem_len(), before, "identical warm stores");
         let buf: DeferredBuf = Arc::new(Mutex::new(DeferredArena::default()));
-        let ((), slots_defer) =
-            hash_pool_live(2, &mut mem2, pages_from(&fills), Some(Arc::clone(&buf)), feed)
+        let ((), slots_defer) = hash_pool_live(
+            2,
+            &mut mem2,
+            pages_from(&fills),
+            Some(Arc::clone(&buf)),
+            feed,
+        )
                 .expect("deferred capture");
         // The capture is pure: no appends, no growth.
-        assert_eq!(mem2.mem_len(), before, "the deferred capture must not grow mem.pack");
-        assert_eq!(slots_defer, slots_stream, "the slot map is final at capture");
+        assert_eq!(
+            mem2.mem_len(),
+            before,
+            "the deferred capture must not grow mem.pack"
+        );
+        assert_eq!(
+            slots_defer, slots_stream,
+            "the slot map is final at capture"
+        );
         // Land: one append epoch, the replay, the capture-skipped zero
         // prime (a dedup no-op in this warm store), the commit.
         let held = std::mem::take(&mut *buf.lock().unwrap());
@@ -4375,7 +4680,8 @@ mod pool_live_tests {
         // MISSes, no dedup collapse anywhere.
         let mut flat = vec![0u8; n * PAGE_SIZE as usize];
         for slot in 0..n {
-            flat[slot * PAGE_SIZE as usize..][..8].copy_from_slice(&((slot + 1) as u64).to_le_bytes());
+            flat[slot * PAGE_SIZE as usize..][..8]
+                .copy_from_slice(&((slot + 1) as u64).to_le_bytes());
         }
         let tmp = tempfile::tempdir().unwrap();
         let mut mem = seed_store(tmp.path());
@@ -4442,7 +4748,11 @@ mod pool_live_tests {
         assert!(mem.mem_len() > before, "10k novel records landed");
         for slot in [0usize, n / 2, n - 1] {
             let body = mem.read_record(CHUNK_TAG, &slots[0][slot]).unwrap();
-            assert_eq!(&body[8..16], &((slot + 1) as u64).to_le_bytes(), "slot {slot}");
+            assert_eq!(
+                &body[8..16],
+                &((slot + 1) as u64).to_le_bytes(),
+                "slot {slot}"
+            );
         }
     }
 
@@ -4490,13 +4800,21 @@ mod pool_live_tests {
         // production shape), then land through the replay.
         let tmp2 = tempfile::tempdir().unwrap();
         let mut mem2 = seed_store(tmp2.path());
-        let buf: DeferredBuf =
-            Arc::new(Mutex::new(DeferredArena::with_page_estimate(fills.len())));
+        let buf: DeferredBuf = Arc::new(Mutex::new(DeferredArena::with_page_estimate(fills.len())));
         let before = mem2.mem_len();
-        let ((), slots_defer) =
-            hash_pool_live(8, &mut mem2, pages_from(&fills), Some(Arc::clone(&buf)), feed)
+        let ((), slots_defer) = hash_pool_live(
+            8,
+            &mut mem2,
+            pages_from(&fills),
+            Some(Arc::clone(&buf)),
+            feed,
+        )
                 .expect("defer capture");
-        assert_eq!(mem2.mem_len(), before, "the capture leaves the store untouched");
+        assert_eq!(
+            mem2.mem_len(),
+            before,
+            "the capture leaves the store untouched"
+        );
         assert_eq!(slots_defer, slots_stream, "the slot map is arm-invariant");
         let held = std::mem::take(&mut *buf.lock().unwrap());
         // Each unique nonzero content is buffered once in the uncompressed
@@ -4568,10 +4886,14 @@ mod pool_live_tests {
 
         let tmp2 = tempfile::tempdir().unwrap();
         let mut mem2 = open_v3(tmp2.path());
-        let buf: DeferredBuf =
-            Arc::new(Mutex::new(DeferredArena::with_page_estimate(fills.len())));
-        let ((), slots_defer) =
-            hash_pool_live(4, &mut mem2, pages_from(&fills), Some(Arc::clone(&buf)), feed)
+        let buf: DeferredBuf = Arc::new(Mutex::new(DeferredArena::with_page_estimate(fills.len())));
+        let ((), slots_defer) = hash_pool_live(
+            4,
+            &mut mem2,
+            pages_from(&fills),
+            Some(Arc::clone(&buf)),
+            feed,
+        )
                 .expect("defer capture");
         assert_eq!(slots_defer, slots_stream, "the slot map is arm-invariant");
         let held = std::mem::take(&mut *buf.lock().unwrap());
@@ -4621,7 +4943,15 @@ mod pool_writer_gate_tests {
     }
 
     fn completion(seq: u64, block: usize, slot: usize, hash: Hash) -> DoneMsg {
-        DoneMsg::Completion { seq, block, slot, hash, body: None, record: None, span: None }
+        DoneMsg::Completion {
+            seq,
+            block,
+            slot,
+            hash,
+            body: None,
+            record: None,
+            span: None,
+        }
     }
 
     /// Permuted arrival with duplicate-slot re-assignments: every slot
@@ -4652,8 +4982,11 @@ mod pool_writer_gate_tests {
         drop(tx);
         let slots = writer_loop(&mut mem, rx, zero, None).expect("writer");
         // slot0: A(seq0) then C(seq2) -> C; slot1: B(seq1) then D(seq4) -> D.
-        assert_eq!(slots, vec![vec![c, d, zero, e]],
-            "every slot lands on its max-seq (parse-last) assignment");
+        assert_eq!(
+            slots,
+            vec![vec![c, d, zero, e]],
+            "every slot lands on its max-seq (parse-last) assignment"
+        );
     }
 
     /// The dense-seq count is the lost-completion alarm: a gap in the
@@ -4671,8 +5004,10 @@ mod pool_writer_gate_tests {
         }
         drop(tx);
         let err = writer_loop(&mut mem, rx, zero, None).unwrap_err();
-        assert!(matches!(err, CasError::Corrupt(_)),
-            "lost completion must stay loud, got {err:?}");
+        assert!(
+            matches!(err, CasError::Corrupt(_)),
+            "lost completion must stay loud, got {err:?}"
+        );
         // Complete dense set {0..=3}: green.
         let tmp2 = tempfile::tempdir().unwrap();
         let mut mem2 = store(tmp2.path());
@@ -4732,8 +5067,10 @@ mod pool_writer_gate_tests {
         tx.send(completion(0, 5, 0, zero)).unwrap(); // block 5 never declared
         drop(tx);
         let err = writer_loop(&mut mem, rx, zero, None).unwrap_err();
-        assert!(matches!(err, CasError::Corrupt(_)),
-            "undeclared block must stay loud, got {err:?}");
+        assert!(
+            matches!(err, CasError::Corrupt(_)),
+            "undeclared block must stay loud, got {err:?}"
+        );
     }
 
     /// p85: the writer flattens DoneMsg::Batch into the same per-message
@@ -4758,8 +5095,11 @@ mod pool_writer_gate_tests {
         tx.send(completion(1, 0, 1, b)).unwrap();
         drop(tx);
         let slots = writer_loop(&mut mem, rx, zero, None).expect("writer");
-        assert_eq!(slots, vec![vec![c, b]],
-            "batch flattening keeps parse-last (max-seq) semantics");
+        assert_eq!(
+            slots,
+            vec![vec![c, b]],
+            "batch flattening keeps parse-last (max-seq) semantics"
+        );
     }
 
     /// p85: the batched ref feed (150 pages = 2×REF_BATCH + 22, crossing
@@ -4785,7 +5125,11 @@ mod pool_writer_gate_tests {
             .collect();
         let mut flat = Vec::with_capacity(fills.len() * PAGE_SIZE as usize);
         for &f in &fills {
-            flat.extend(std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8).into_iter().flatten());
+            flat.extend(
+                std::iter::repeat_n([f; 8], PAGE_SIZE as usize / 8)
+                    .into_iter()
+                    .flatten(),
+            );
         }
         let src = Arc::new(VecPages(flat));
         let blocks = || {
@@ -4889,7 +5233,10 @@ mod p86_land_bench {
         }
         std::hint::black_box(sink);
         let encode_ms = t.elapsed().as_secs_f64() * 1e3;
-        println!("encode-only: {encode_ms:.1} ms ({:.2} us/record)", encode_ms / N as f64 * 1e3);
+        println!(
+            "encode-only: {encode_ms:.1} ms ({:.2} us/record)",
+            encode_ms / N as f64 * 1e3
+        );
 
         // p86 ablations: the batcher's per-record primitives in isolation
         // (50k samples each — the arena head exceeds L3, so the body reads
@@ -4906,7 +5253,10 @@ mod p86_land_bench {
             acc ^= u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap());
         }
         let incr_ms = t.elapsed().as_secs_f64() * 1e3;
-        println!("(a) incremental blake3: {incr_ms:.1} ms ({:.2} us/record)", incr_ms / m as f64 * 1e3);
+        println!(
+            "(a) incremental blake3: {incr_ms:.1} ms ({:.2} us/record)",
+            incr_ms / m as f64 * 1e3
+        );
         std::hint::black_box(acc);
         // (b) one-shot blake3 over the same bodies (checksum8's shape)
         let t = Instant::now();
@@ -4915,7 +5265,10 @@ mod p86_land_bench {
             acc ^= u64::from_le_bytes(d.as_bytes()[..8].try_into().unwrap());
         }
         let oneshot_ms = t.elapsed().as_secs_f64() * 1e3;
-        println!("(b) one-shot blake3: {oneshot_ms:.1} ms ({:.2} us/record)", oneshot_ms / m as f64 * 1e3);
+        println!(
+            "(b) one-shot blake3: {oneshot_ms:.1} ms ({:.2} us/record)",
+            oneshot_ms / m as f64 * 1e3
+        );
         std::hint::black_box(acc);
         // (c) the intra-batch pending set: insert+contains per record
         let mut set = std::collections::HashSet::new();
@@ -4927,12 +5280,19 @@ mod p86_land_bench {
             }
         }
         let set_ms = t.elapsed().as_secs_f64() * 1e3;
-        println!("(c) pending-set insert: {set_ms:.1} ms ({:.2} us/record)", set_ms / m as f64 * 1e3);
+        println!(
+            "(c) pending-set insert: {set_ms:.1} ms ({:.2} us/record)",
+            set_ms / m as f64 * 1e3
+        );
         std::hint::black_box(set.len());
         // (d) the write shape on this fs: 200 MiB as 1 MiB writes vs 4104 B writes
         let tmpw = tempfile::tempdir_in("/mnt/disk/tmp").unwrap();
         let wpath = tmpw.path().join("w.bin");
-        let mut w = std::fs::OpenOptions::new().append(true).create_new(true).open(&wpath).unwrap();
+        let mut w = std::fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .open(&wpath)
+            .unwrap();
         let mib = vec![7u8; 1 << 20];
         let t = Instant::now();
         for _ in 0..200 {
@@ -4955,7 +5315,10 @@ mod p86_land_bench {
         let t = Instant::now();
         replay_deferred(&mut mem, &arena).unwrap();
         let full_ms = t.elapsed().as_secs_f64() * 1e3;
-        println!("all-MISS replay: {full_ms:.1} ms ({:.2} us/record)", full_ms / N as f64 * 1e3);
+        println!(
+            "all-MISS replay: {full_ms:.1} ms ({:.2} us/record)",
+            full_ms / N as f64 * 1e3
+        );
 
         // The commit = the fsync floor at ~2 GiB appended.
         let t = Instant::now();
@@ -4967,7 +5330,10 @@ mod p86_land_bench {
         let t = Instant::now();
         replay_deferred(&mut mem, &arena).unwrap();
         let hit_ms = t.elapsed().as_secs_f64() * 1e3;
-        println!("all-HIT replay (pure probe): {hit_ms:.1} ms ({:.2} us/record)", hit_ms / N as f64 * 1e3);
+        println!(
+            "all-HIT replay (pure probe): {hit_ms:.1} ms ({:.2} us/record)",
+            hit_ms / N as f64 * 1e3
+        );
 
         println!(
             "derived per-record: write-side {:.2} us = encode {:.2} + syscalls/envelope/insert ~{:.2} (us)",
@@ -5009,17 +5375,20 @@ mod p88_capture_bench {
         {
             let mut mem = bench_store(tmp.path());
             for i in 0..P {
-                mem.write_record(b"tst", format!("probe-seed-{i}").as_bytes()).unwrap();
+                mem.write_record(b"tst", format!("probe-seed-{i}").as_bytes())
+                    .unwrap();
             }
             mem.commit().unwrap();
         }
         // Reopen: the seeded records sit behind the adopted base table.
         let mem = bench_store(tmp.path());
         let index = mem.shared_index();
-        let present: Vec<Hash> =
-            (0..P).map(|i| object_hash(b"tst", format!("probe-seed-{i}").as_bytes())).collect();
-        let absent: Vec<Hash> =
-            (0..P).map(|i| object_hash(b"tst", format!("probe-absent-{i}").as_bytes())).collect();
+        let present: Vec<Hash> = (0..P)
+            .map(|i| object_hash(b"tst", format!("probe-seed-{i}").as_bytes()))
+            .collect();
+        let absent: Vec<Hash> = (0..P)
+            .map(|i| object_hash(b"tst", format!("probe-absent-{i}").as_bytes()))
+            .collect();
         for width in [1usize, 4, 16] {
             let t = Instant::now();
             std::thread::scope(|s| {
@@ -5070,8 +5439,7 @@ mod p88_capture_bench {
         for width in [1usize, 4, 16] {
             let tmp = tempfile::tempdir_in("/mnt/disk/tmp").unwrap();
             let mut mem = bench_store(tmp.path());
-            let buf: DeferredBuf =
-                Arc::new(Mutex::new(DeferredArena::with_page_estimate(PAGES)));
+            let buf: DeferredBuf = Arc::new(Mutex::new(DeferredArena::with_page_estimate(PAGES)));
             let src = Arc::clone(&src);
             let t = Instant::now();
             let ((), slots) = hash_pool_live(width, &mut mem, src, Some(buf), |sink| {
@@ -5202,18 +5570,14 @@ mod p108_parallel_land_tests {
         assert_eq!(par4.mem_len(), pre_len, "identical pre-land stores");
 
         land_with(&mut serial_store, &arena, replay_deferred_serial);
-        land_with(&mut par4, &arena, |m, a| {
-            replay_deferred_par(m, a, 4)
-        });
+        land_with(&mut par4, &arena, |m, a| replay_deferred_par(m, a, 4));
         assert_stores_identical(ta.path(), tb.path());
 
         // A wider pool (reorder coverage) and the env-dispatched default.
         let tc = tempfile::tempdir().unwrap();
         let mut par8 = p108_seed(tc.path());
         let _ = build_arena(unique, &mut par8);
-        land_with(&mut par8, &arena, |m, a| {
-            replay_deferred_par(m, a, 8)
-        });
+        land_with(&mut par8, &arena, |m, a| replay_deferred_par(m, a, 8));
         assert_stores_identical(ta.path(), tc.path());
 
         let td = tempfile::tempdir().unwrap();
@@ -5243,7 +5607,6 @@ mod p108_parallel_land_tests {
         assert_stores_identical(ta.path(), tb.path());
     }
 }
-
 
 #[cfg(test)]
 mod sparse_tests {
@@ -5823,16 +6186,25 @@ mod sparse_tests {
         for version in [MANIFEST_VERSION, MANIFEST_VERSION_BITMAP] {
             let body = qemu(version);
             let h = object_hash(b"mman", format!("qemu-v{version}").as_bytes());
-            let store = FakeStore { bodies: [(h, body.clone())].into_iter().collect() };
+            let store = FakeStore {
+                bodies: [(h, body.clone())].into_iter().collect(),
+            };
             let m = resolve_manifest(&mut |hh| store.read(hh), &h)
                 .unwrap_or_else(|e| panic!("v{version} dense anchor must load: {e}"));
             assert_eq!(m.version, version);
             if version == MANIFEST_VERSION_BITMAP {
                 // v1 is write-only-2/3 on encode, so the identity check is
                 // v2's; v1 is checked by decode equality on the slot map.
-                assert_eq!(encode_manifest(&m).expect("re-encode"), body, "identity round trip");
+                assert_eq!(
+                    encode_manifest(&m).expect("re-encode"),
+                    body,
+                    "identity round trip"
+                );
             }
-            assert_eq!(m.blocks[0].page_hashes, pages, "v{version} slots decode as written");
+            assert_eq!(
+                m.blocks[0].page_hashes, pages,
+                "v{version} slots decode as written"
+            );
             // The GC walk keeps the whole record set for a dense anchor.
             let live = manifest_gc_live(&mut |hh| store.read(hh), &h).expect("gc walk");
             assert!(live.contains(&h));

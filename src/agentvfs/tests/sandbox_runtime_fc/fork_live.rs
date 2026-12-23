@@ -25,9 +25,10 @@ use agentvfs::sandbox_runtime::sandbox_runtime_service::{
     RuntimeService, RuntimeServiceConfig, SandboxBackend,
 };
 use agentvfs::sandbox_runtime::{
-    CaptureMode, CheckpointRef, ChildForkOutcome, ForkReceipt, ForkServeMode, OperationBody,
-    PendingState, Receipt, RestoreReceipt, ResumeMode, RollbackReceipt, RuntimeConfigV1,
-    RuntimeError, SandboxHandle, SandboxState,
+    CaptureMode, CheckpointRef, ChildForkOutcome, ForkReceipt, ForkServeMode, MemoryBackendV1,
+    OperationBody, PendingRecoveryOutcome, PendingState, PrefaultMode, Receipt, RestoreReceipt,
+    ResumeMode,
+    RollbackReceipt, RuntimeConfigV1, RuntimeError, SandboxHandle, SandboxState,
 };
 use agentvfs::sandbox_runtime_process::{
     observe_process, process_identity, ProcessIdentity, ProcessObservation, ProcessRecord,
@@ -987,6 +988,1169 @@ fn real_kvm_live_fork_per_child_serve_and_layered_restore() {
     );
 }
 
+fn run_cow_fork_private_diff_restore_and_cleanup(fork_serve: ForkServeMode) {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new("cow");
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let mut parent_config =
+        build_parent_config(&env, &dir, &initrd, &bootstrap, 0, fork_serve, 3_000);
+    parent_config.mem.backend = Some(MemoryBackendV1::CowAdaptive);
+    parent_config.mem.prefault = Some(PrefaultMode::OptOut);
+    parent_config.firecracker.as_mut().unwrap().vcpu_count = 2;
+    let state_dir = dir.join("state");
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &dir, &parent_config, &state_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "COW_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "COW_RAM",
+        "COW_PARENT_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "p-cow-root", &parent);
+    let root_commit = root.commit.unwrap();
+    let root_manifest = root.manifest.unwrap();
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+    let child_a = handle("sb-cow-a", 1);
+    let child_b = handle("sb-cow-b", 1);
+    let cfg_a = child_config(&parent_config, dir.path(), 0, 0);
+    let cfg_b = child_config(&parent_config, dir.path(), 1, 0);
+    for (op, child, config) in [
+        ("cow-a-create", &child_a, &cfg_a),
+        ("cow-b-create", &child_b, &cfg_b),
+    ] {
+        expect_lifecycle(expect_ok(service.handle_request(request(
+            op,
+            child,
+            OperationBody::Create {
+                config: Box::new(config.clone()),
+            },
+        ))));
+    }
+    let fork = fork_children(
+        &service,
+        "p-cow-fork",
+        &parent,
+        &root_target,
+        &[child_a.clone(), child_b.clone()],
+    );
+    if fork_serve == ForkServeMode::PerChild {
+        assert!(fork.family_serve.is_none());
+    } else {
+        assert!(fork.family_serve.is_some());
+    }
+    assert!(fork
+        .children
+        .iter()
+        .all(|child| matches!(child.outcome, ChildForkOutcome::Loaded { .. })));
+    let serve_a = process_record_identity(&state_dir, "sb-cow-a", "serve");
+    let serve_b = process_record_identity(&state_dir, "sb-cow-b", "serve");
+    let (a_fifo, a_log, _) = fc_guest_paths(&state_dir, "sb-cow-a");
+    let (b_fifo, b_log, _) = fc_guest_paths(&state_dir, "sb-cow-b");
+    let mut a_scanner = send_child_go(&a_fifo, &a_log, &quiesce, 2);
+    let mut b_scanner = send_child_go(&b_fifo, &b_log, &quiesce, 2);
+    guest_ping(&a_fifo, &mut a_scanner, Duration::from_secs(10));
+    guest_ping(&b_fifo, &mut b_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &a_fifo,
+            &mut a_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "COW_ROOT"
+    );
+    assert_eq!(
+        guest_read(
+            &b_fifo,
+            &mut b_scanner,
+            "/root.txt",
+            Duration::from_secs(10)
+        ),
+        "COW_ROOT"
+    );
+    guest_write(
+        &a_fifo,
+        &mut a_scanner,
+        "/private.txt",
+        "COW_PRIVATE_A",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &a_fifo,
+        &mut a_scanner,
+        "COW_RAM",
+        "COW_PRIVATE_RAM_A",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        guest_ram_get(&b_fifo, &mut b_scanner, "COW_RAM", Duration::from_secs(10)),
+        "COW_PARENT_RAM"
+    );
+    assert_eq!(
+        guest_read(
+            &b_fifo,
+            &mut b_scanner,
+            "/private.txt",
+            Duration::from_secs(10)
+        ),
+        "<missing>"
+    );
+    let export_a = agentvfs::cow::CowChildExport::open_at(serve_a.pid, 0, 512 * 1024 * 1024)
+        .expect("open child A COW state");
+    let export_b = agentvfs::cow::CowChildExport::open_at(
+        serve_b.pid,
+        if fork_serve == ForkServeMode::Family {
+            1
+        } else {
+            0
+        },
+        512 * 1024 * 1024,
+    )
+    .expect("open child B COW state");
+    let copy_ups_a = export_a.copy_ups().unwrap();
+    let copy_ups_b = export_b.copy_ups().unwrap();
+    assert!(copy_ups_a > 0);
+    assert!(copy_ups_b > 0);
+    assert_ne!(
+        export_a.dirty_log_json().unwrap(),
+        export_b.dirty_log_json().unwrap()
+    );
+
+    let diff = checkpoint_sandbox(&service, "cow-a-diff", &child_a);
+    let diff_commit = diff.commit.unwrap();
+    let diff_manifest = diff.manifest.unwrap();
+    assert!(diff
+        .runtime_compat
+        .as_ref()
+        .unwrap()
+        .machine
+        .contains("cow_adaptive_v1"));
+    let head = manifest_head(&MemStore::open(&cfg_a.store).unwrap(), &diff_manifest).unwrap();
+    assert_eq!(head.parent, Some(root_manifest));
+    let restore = expect_restore(expect_ok(service.handle_request(request(
+        "cow-a-restore",
+        &child_a,
+        OperationBody::Restore {
+            target: child_checkpoint_ref(diff_commit, diff_manifest, 1),
+        },
+    ))));
+    restore.validate().unwrap();
+    let (a_fifo, a_log, _) = fc_guest_paths(&state_dir, "sb-cow-a");
+    let mut a_restore_scanner = LogScanner::from_end(&a_log);
+    guest_ping(&a_fifo, &mut a_restore_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &a_fifo,
+            &mut a_restore_scanner,
+            "/private.txt",
+            Duration::from_secs(10)
+        ),
+        "COW_PRIVATE_A"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &a_fifo,
+            &mut a_restore_scanner,
+            "COW_RAM",
+            Duration::from_secs(10)
+        ),
+        "COW_PRIVATE_RAM_A"
+    );
+    guest_write(
+        &a_fifo,
+        &mut a_restore_scanner,
+        "/private-two.txt",
+        "COW_PRIVATE_TWO",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &a_fifo,
+        &mut a_restore_scanner,
+        "COW_RAM",
+        "COW_PRIVATE_RAM_TWO",
+        Duration::from_secs(10),
+    );
+    let diff_two = checkpoint_sandbox(&service, "cow-a-diff-two", &child_a);
+    let diff_two_commit = diff_two.commit.unwrap();
+    let diff_two_manifest = diff_two.manifest.unwrap();
+    let head_two =
+        manifest_head(&MemStore::open(&cfg_a.store).unwrap(), &diff_two_manifest).unwrap();
+    assert_eq!(head_two.parent, Some(diff_manifest));
+    let restore_two = expect_restore(expect_ok(service.handle_request(request(
+        "cow-a-restore-two",
+        &child_a,
+        OperationBody::Restore {
+            target: child_checkpoint_ref(diff_two_commit, diff_two_manifest, 1),
+        },
+    ))));
+    restore_two.validate().unwrap();
+    let (a_fifo, a_log, _) = fc_guest_paths(&state_dir, "sb-cow-a");
+    let mut a_restore_two_scanner = LogScanner::from_end(&a_log);
+    guest_ping(&a_fifo, &mut a_restore_two_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &a_fifo,
+            &mut a_restore_two_scanner,
+            "/private-two.txt",
+            Duration::from_secs(10)
+        ),
+        "COW_PRIVATE_TWO"
+    );
+    assert_eq!(
+        guest_ram_get(
+            &a_fifo,
+            &mut a_restore_two_scanner,
+            "COW_RAM",
+            Duration::from_secs(10)
+        ),
+        "COW_PRIVATE_RAM_TWO"
+    );
+
+    stop_sandbox(&service, "cow-a-stop", &child_a);
+    stop_sandbox(&service, "cow-b-stop", &child_b);
+    wait_identity_not_running(serve_a);
+    wait_identity_not_running(serve_b);
+    stop_sandbox(&service, "p-cow-stop", &parent);
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "cow-fork-private-diff-restore",
+        json!({
+            "test": "real_kvm_live_cow_fork_private_diff_restore_and_cleanup",
+            "root_commit": hash_to_hex(&root_commit),
+            "root_manifest": hash_to_hex(&root_manifest),
+            "diff_commit": hash_to_hex(&diff_commit),
+            "diff_manifest": hash_to_hex(&diff_manifest),
+            "diff_two_commit": hash_to_hex(&diff_two_commit),
+            "diff_two_manifest": hash_to_hex(&diff_two_manifest),
+            "copy_ups_a": copy_ups_a,
+            "copy_ups_b": copy_ups_b,
+            "timings_us": fork.timings_us,
+        }),
+    );
+}
+
+#[test]
+fn real_kvm_live_cow_fork_private_diff_restore_and_cleanup() {
+    run_cow_fork_private_diff_restore_and_cleanup(ForkServeMode::PerChild);
+}
+
+#[test]
+fn real_kvm_live_cow_family_private_diff_restore_and_cleanup() {
+    run_cow_fork_private_diff_restore_and_cleanup(ForkServeMode::Family);
+}
+
+fn run_cow_crash_resume(fork_serve: ForkServeMode, stop_unrecovered_sibling: bool) {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new(match fork_serve {
+        ForkServeMode::PerChild => "cwr",
+        ForkServeMode::Family => "cwf",
+    });
+    let _initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let state_dir = dir.join("state");
+    let helper_log = dir.join("cow-crash-helper.log");
+    let mut helper = Command::new(std::env::current_exe().expect("current test exe"))
+        .args([
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "fork_live::fork_cow_crash_resume_helper",
+        ])
+        .env("AGENTVFS_FORK_COW_CRASH_DIR", dir.path())
+        .env(
+            "AGENTVFS_FORK_COW_CRASH_MODE",
+            match fork_serve {
+                ForkServeMode::PerChild => "per_child",
+                ForkServeMode::Family => "family",
+            },
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&helper_log)
+                .expect("helper log"),
+        ))
+        .stderr(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("cow-crash-helper.err"))
+                .expect("helper err"),
+        ))
+        .spawn()
+        .expect("spawn COW crash helper");
+    let ready_path = dir.join("cow-crash-ready.json");
+    assert!(wait_until(Duration::from_secs(120), || {
+        ready_path.exists() || matches!(helper.try_wait(), Ok(Some(_)))
+    }));
+    assert!(
+        ready_path.exists(),
+        "COW crash helper did not set up; log: {}; err: {}",
+        fs::read_to_string(&helper_log).unwrap_or_default(),
+        fs::read_to_string(dir.join("cow-crash-helper.err")).unwrap_or_default()
+    );
+    let ready: Value =
+        serde_json::from_slice(&fs::read(&ready_path).expect("read ready")).expect("parse ready");
+    let root_commit =
+        agentvfs::hash::hex_to_hash_strict(ready["root_commit"].as_str().expect("root commit"))
+            .expect("root commit hex");
+    let root_manifest = agentvfs::hash::hex_to_hash_strict(
+        ready["root_manifest"].as_str().expect("root manifest"),
+    )
+    .expect("root manifest hex");
+    assert!(ready["seed_build_us"].as_u64().expect("seed build") > 0);
+    if fork_serve == ForkServeMode::Family {
+        assert_eq!(ready["prewarm_claimed"], json!(true));
+        for (sandbox_id, pair_index) in [("sb-cow-a", 0), ("sb-cow-b", 1)] {
+            let record = process_record_for(&state_dir, sandbox_id, "serve");
+            let extra = record.extra.expect("family serve extra");
+            assert_eq!(extra["pair_index"], json!(pair_index));
+            assert!(extra["pair_count"].as_u64().expect("pair count") >= 2);
+        }
+    }
+
+    let child_a = handle("sb-cow-a", 1);
+    let child_b = handle("sb-cow-b", 1);
+    let identities = |sandbox_id: &str| {
+        ["firecracker", "nydusd", "serve"]
+            .map(|role| process_record_identity(&state_dir, sandbox_id, role))
+    };
+    let a_identities = identities("sb-cow-a");
+    let b_identities = identities("sb-cow-b");
+    if fork_serve == ForkServeMode::Family {
+        assert_eq!(a_identities[2], b_identities[2]);
+    } else {
+        assert_ne!(a_identities[2], b_identities[2]);
+    }
+    let parent_identities = ["firecracker", "nydusd"]
+        .map(|role| process_record_identity(&state_dir, "sb-parent", role));
+    let parent_seed = state_process_value_identity(&state_dir, "sb-parent", "serve");
+
+    kill_pid(helper.id(), libc::SIGKILL);
+    assert!(!helper.wait().expect("wait crashed helper").success());
+    for identity in a_identities
+        .iter()
+        .chain(b_identities.iter())
+        .chain(parent_identities.iter())
+    {
+        assert!(matches!(
+            observe_process(identity).expect("observe orphan"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+
+    let a_state_path = state_file_for(&state_dir, "sb-cow-a");
+    let original_a_state = fs::read(&a_state_path).expect("read original child state");
+    let mut injected_a_state = process_state_value(&state_dir, "sb-cow-a");
+    if fork_serve == ForkServeMode::Family {
+        for process in injected_a_state["processes"]
+            .as_array_mut()
+            .expect("process array")
+        {
+            if process["key"] == json!("serve") {
+                process["extra"]["pair_index"] = json!(99);
+            }
+        }
+    } else {
+        injected_a_state["cache"]["config"]["firecracker"]["vcpu_count"] = json!(1);
+    }
+    fs::write(&a_state_path, serde_json::to_vec(&injected_a_state).unwrap())
+        .expect("inject recovery failure");
+    let backend_bad = Arc::new(FirecrackerBackend::new());
+    let service_bad = open_service(&state_dir, Arc::clone(&backend_bad));
+    expect_error(service_bad.handle_request(request(
+        "cow-crash-rejected-recover-a",
+        &child_a,
+        OperationBody::Recover,
+    )));
+    drop(service_bad);
+    drop(backend_bad);
+    for identity in a_identities.iter().chain(b_identities.iter()) {
+        assert!(
+            matches!(
+                observe_process(identity).expect("observe process after rejected adoption"),
+                ProcessObservation::Running { .. }
+            ),
+            "failed adoption must not kill pid {}",
+            identity.pid
+        );
+    }
+    fs::write(&a_state_path, original_a_state).expect("restore child state");
+
+    let backend2 = Arc::new(FirecrackerBackend::new());
+    let service2 = Arc::new(open_service(&state_dir, Arc::clone(&backend2)));
+    if stop_unrecovered_sibling {
+        assert_eq!(fork_serve, ForkServeMode::Family);
+        let recovered = expect_recovery(expect_ok(service2.handle_request(request(
+            "cow-crash-recover-a-before-sibling-stop",
+            &child_a,
+            OperationBody::Recover,
+        ))));
+        assert_eq!(recovered.head, Some(root_commit));
+        stop_sandbox(&service2, "cow-crash-stop-unrecovered-b", &child_b);
+        wait_identity_not_running(b_identities[0]);
+        wait_identity_not_running(b_identities[1]);
+        for identity in a_identities {
+            assert!(
+                matches!(
+                    observe_process(&identity).expect("observe recovered child and family"),
+                    ProcessObservation::Running { .. }
+                ),
+                "recovered child/family pid {} is no longer running",
+                identity.pid
+            );
+        }
+        let (a_fifo, a_log, _) = fc_guest_paths(&state_dir, "sb-cow-a");
+        let mut a_scanner = LogScanner::from_end(&a_log);
+        guest_ping(&a_fifo, &mut a_scanner, Duration::from_secs(10));
+        assert_eq!(
+            guest_read(
+                &a_fifo,
+                &mut a_scanner,
+                "/private.txt",
+                Duration::from_secs(10)
+            ),
+            "COW_PRIVATE_A"
+        );
+        assert_eq!(
+            guest_ram_get(&a_fifo, &mut a_scanner, "COW_RAM", Duration::from_secs(10)),
+            "COW_PRIVATE_RAM_A"
+        );
+        let diff = checkpoint_sandbox(&service2, "cow-crash-sibling-stop-diff-a", &child_a);
+        let head = manifest_head(
+            &MemStore::open(&dir.join("c0store")).expect("open child store"),
+            &diff.manifest.expect("diff manifest"),
+        )
+        .expect("diff head");
+        assert_eq!(head.parent, Some(root_manifest));
+        stop_sandbox(&service2, "cow-crash-sibling-stop-a", &child_a);
+        for identity in a_identities {
+            wait_identity_not_running(identity);
+        }
+        for identity in parent_identities
+            .into_iter()
+            .chain(parent_seed.into_iter())
+        {
+            kill_and_wait_gone(identity.pid);
+        }
+        assert_no_workdir_processes(&dir);
+        dir.finish(
+            "cow-crash-resume",
+            json!({
+                "test": "real_kvm_cow_family_recover_stop_unrecovered_sibling",
+                "fork_serve": "family",
+                "root_commit": hash_to_hex(&root_commit),
+                "resumed_commit": hash_to_hex(&diff.commit.expect("resumed commit")),
+                "a_identities": a_identities,
+                "b_identities": b_identities,
+                "seed_build_us": ready["seed_build_us"],
+                "prewarm_claimed": ready["prewarm_claimed"],
+                "unrecovered_sibling_stop_preserved_family": true,
+            }),
+        );
+        return;
+    }
+    if fork_serve == ForkServeMode::Family {
+        let service_a = Arc::clone(&service2);
+        let child_a_request = child_a.clone();
+        let service_b = Arc::clone(&service2);
+        let child_b_request = child_b.clone();
+        let recover_a = std::thread::spawn(move || {
+            service_a.handle_request(request(
+                "cow-crash-concurrent-recover-a",
+                &child_a_request,
+                OperationBody::Recover,
+            ))
+        });
+        let recover_b = std::thread::spawn(move || {
+            service_b.handle_request(request(
+                "cow-crash-concurrent-recover-b",
+                &child_b_request,
+                OperationBody::Recover,
+            ))
+        });
+        for (response, child, expected) in [
+            (recover_a.join().expect("join recover A"), &child_a, a_identities),
+            (recover_b.join().expect("join recover B"), &child_b, b_identities),
+        ] {
+            let recovered = expect_recovery(expect_ok(response));
+            assert_eq!(recovered.head, Some(root_commit));
+            assert_eq!(identities(child.sandbox_id.as_str()), expected);
+        }
+    } else {
+        for (op, child, expected) in [
+            ("cow-crash-recover-a", &child_a, a_identities),
+            ("cow-crash-recover-b", &child_b, b_identities),
+        ] {
+            let recovered = expect_recovery(expect_ok(service2.handle_request(request(
+                op,
+                child,
+                OperationBody::Recover,
+            ))));
+            assert_eq!(recovered.head, Some(root_commit));
+            let actual = identities(child.sandbox_id.as_str());
+            assert_eq!(actual, expected, "recover must preserve process identities");
+        }
+    }
+    assert_eq!(backend2.tracked_runtime_count(), 2);
+
+    let (a_fifo, a_log, _) = fc_guest_paths(&state_dir, "sb-cow-a");
+    let (b_fifo, b_log, _) = fc_guest_paths(&state_dir, "sb-cow-b");
+    let mut a_scanner = LogScanner::from_end(&a_log);
+    let mut b_scanner = LogScanner::from_end(&b_log);
+    guest_ping(&a_fifo, &mut a_scanner, Duration::from_secs(10));
+    guest_ping(&b_fifo, &mut b_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &a_fifo,
+            &mut a_scanner,
+            "/private.txt",
+            Duration::from_secs(10)
+        ),
+        "COW_PRIVATE_A"
+    );
+    assert_eq!(
+        guest_read(
+            &b_fifo,
+            &mut b_scanner,
+            "/private.txt",
+            Duration::from_secs(10)
+        ),
+        "COW_PRIVATE_B"
+    );
+    assert_eq!(
+        guest_ram_get(&a_fifo, &mut a_scanner, "COW_RAM", Duration::from_secs(10)),
+        "COW_PRIVATE_RAM_A"
+    );
+    assert_eq!(
+        guest_ram_get(&b_fifo, &mut b_scanner, "COW_RAM", Duration::from_secs(10)),
+        "COW_PRIVATE_RAM_B"
+    );
+    guest_write(
+        &a_fifo,
+        &mut a_scanner,
+        "/after-resume.txt",
+        "COW_AFTER_RESUME_A",
+        Duration::from_secs(10),
+    );
+    let diff = checkpoint_sandbox(&service2, "cow-crash-diff-a", &child_a);
+    let diff_head = manifest_head(
+        &MemStore::open(&dir.join("c0store")).expect("open child store"),
+        &diff.manifest.expect("diff manifest"),
+    )
+    .expect("diff head");
+    assert_eq!(diff_head.parent, Some(root_manifest));
+    let status = expect_status(expect_ok(service2.handle_request(request(
+        "cow-crash-status-a",
+        &child_a,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert_eq!(
+        identities("sb-cow-a"),
+        a_identities,
+        "checkpoint after resume must not restart processes"
+    );
+
+    stop_sandbox(&service2, "cow-crash-stop-a", &child_a);
+    wait_identity_not_running(a_identities[0]);
+    wait_identity_not_running(a_identities[1]);
+    assert!(matches!(
+        observe_process(&b_identities[2]).expect("observe surviving family"),
+        ProcessObservation::Running { .. }
+    ));
+    let mut b_after_a_stop = LogScanner::from_end(&b_log);
+    guest_ping(&b_fifo, &mut b_after_a_stop, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(
+            &b_fifo,
+            &mut b_after_a_stop,
+            "/private.txt",
+            Duration::from_secs(10)
+        ),
+        "COW_PRIVATE_B"
+    );
+    stop_sandbox(&service2, "cow-crash-stop-b", &child_b);
+    for identity in b_identities {
+        wait_identity_not_running(identity);
+    }
+    if fork_serve == ForkServeMode::PerChild {
+        wait_identity_not_running(a_identities[2]);
+    }
+
+    for identity in parent_identities.into_iter().chain(parent_seed.into_iter()) {
+        kill_and_wait_gone(identity.pid);
+    }
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "cow-crash-resume",
+        json!({
+            "test": "real_kvm_cow_crash_resume",
+            "fork_serve": match fork_serve {
+                ForkServeMode::PerChild => "per_child",
+                ForkServeMode::Family => "family",
+            },
+            "root_commit": hash_to_hex(&root_commit),
+            "resumed_commit": hash_to_hex(&diff.commit.expect("resumed commit")),
+            "a_identities": a_identities,
+            "b_identities": b_identities,
+            "seed_build_us": ready["seed_build_us"],
+            "prewarm_claimed": ready["prewarm_claimed"],
+            "rejected_adoption_preserved_processes": true,
+            "concurrent_family_recover": fork_serve == ForkServeMode::Family,
+        }),
+    );
+}
+
+#[test]
+fn real_kvm_cow_per_child_crash_resume() {
+    run_cow_crash_resume(ForkServeMode::PerChild, false);
+}
+
+#[test]
+fn real_kvm_cow_family_crash_resume() {
+    run_cow_crash_resume(ForkServeMode::Family, false);
+}
+
+#[test]
+fn real_kvm_cow_family_recover_stop_unrecovered_sibling() {
+    run_cow_crash_resume(ForkServeMode::Family, true);
+}
+
+#[test]
+#[ignore]
+fn fork_cow_crash_resume_helper() {
+    let Ok(base) = std::env::var("AGENTVFS_FORK_COW_CRASH_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let fork_serve = match std::env::var("AGENTVFS_FORK_COW_CRASH_MODE").as_deref() {
+        Ok("family") => ForkServeMode::Family,
+        _ => ForkServeMode::PerChild,
+    };
+    let Some(env) = real_env() else {
+        return;
+    };
+    let initrd = base.join("initramfs.cpio.gz");
+    let bootstrap = base.join("boot.rafs");
+    let mut parent_config =
+        build_parent_config_at(&env, &base, &initrd, &bootstrap, 0, fork_serve, 3_000);
+    parent_config.mem.backend = Some(MemoryBackendV1::CowAdaptive);
+    parent_config.mem.prefault = Some(PrefaultMode::OptOut);
+    parent_config.firecracker.as_mut().unwrap().vcpu_count = 2;
+    let state_dir = base.join("state");
+    let helper_dir = ForkDir {
+        path: base.clone(),
+        transcript: Vec::new(),
+    };
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &helper_dir, &parent_config, &state_dir);
+    std::mem::forget(helper_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "COW_CRASH_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "COW_RAM",
+        "COW_CRASH_PARENT_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "cow-crash-root", &parent);
+    let root_commit = root.commit.expect("root commit");
+    let root_manifest = root.manifest.expect("root manifest");
+    let target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+    let seed_serve = if fork_serve == ForkServeMode::Family {
+        assert!(wait_until(Duration::from_secs(30), || {
+            state_process_value_identity(&state_dir, "sb-parent", "serve").is_some()
+        }));
+        state_process_value_identity(&state_dir, "sb-parent", "serve")
+    } else {
+        None
+    };
+    let child_a = handle("sb-cow-a", 1);
+    let child_b = handle("sb-cow-b", 1);
+    let cfg_a = child_config(&parent_config, &base, 0, 0);
+    let cfg_b = child_config(&parent_config, &base, 1, 0);
+    for (op, child, config) in [
+        ("cow-crash-create-a", &child_a, &cfg_a),
+        ("cow-crash-create-b", &child_b, &cfg_b),
+    ] {
+        expect_lifecycle(expect_ok(service.handle_request(request(
+            op,
+            child,
+            OperationBody::Create {
+                config: Box::new(config.clone()),
+            },
+        ))));
+    }
+    let fork = fork_children(
+        &service,
+        "cow-crash-fork",
+        &parent,
+        &target,
+        &[child_a, child_b],
+    );
+    assert!(
+        fork.children
+            .iter()
+            .all(|child| matches!(child.outcome, ChildForkOutcome::Loaded { .. })),
+        "COW crash fork failed: {fork:?}"
+    );
+    let prewarm_claimed = seed_serve.is_some()
+        && process_record_identity(&state_dir, "sb-cow-a", "serve") == seed_serve.unwrap();
+    for (sandbox_id, suffix, quiesce_seq) in [("sb-cow-a", "A", 2), ("sb-cow-b", "B", 2)] {
+        let (fifo, log, _) = fc_guest_paths(&state_dir, sandbox_id);
+        let mut scanner = send_child_go(&fifo, &log, &quiesce, quiesce_seq);
+        guest_ping(&fifo, &mut scanner, Duration::from_secs(10));
+        guest_write(
+            &fifo,
+            &mut scanner,
+            "/private.txt",
+            &format!("COW_PRIVATE_{suffix}"),
+            Duration::from_secs(10),
+        );
+        guest_ram_set(
+            &fifo,
+            &mut scanner,
+            "COW_RAM",
+            &format!("COW_PRIVATE_RAM_{suffix}"),
+            Duration::from_secs(10),
+        );
+    }
+    let ready = json!({
+        "root_commit": hash_to_hex(&root_commit),
+        "root_manifest": hash_to_hex(&root_manifest),
+        "seed_build_us": fork.timings.seed_build_us,
+        "seed_wait_us": fork.timings.seed_wait_us,
+        "prewarm_claimed": prewarm_claimed,
+    });
+    let tmp = base.join("cow-crash-ready.tmp");
+    fs::write(&tmp, serde_json::to_vec(&ready).unwrap()).expect("write ready");
+    fs::rename(tmp, base.join("cow-crash-ready.json")).expect("publish ready");
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+fn pending_artifact_json(pending: &Value) -> Value {
+    json!({
+        "operation_id": pending["operation_id"],
+        "manifest": pending["manifest"],
+        "manifest_depth": pending["manifest_depth"],
+    })
+}
+
+fn pause_pending_fc(fc_api: &Path) {
+    let pause = Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import socket\ns=socket.socket(socket.AF_UNIX)\ns.connect({:?})\ns.sendall(b'PATCH /vm HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: 18\\r\\n\\r\\n{{\"state\":\"Paused\"}}')\nprint(s.recv(4096).decode())",
+            fc_api.to_string_lossy().as_ref()
+        ))
+        .output()
+        .expect("pause pending FC before crash");
+    assert!(pause.status.success(), "pause FC failed: {pause:?}");
+}
+
+fn run_cow_pending_crash_resume(landed: bool) {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let live_dir = crate::live::LiveDir::new(if landed { "cow-pl" } else { "cow-pc" });
+    let mut dir = ForkDir {
+        path: live_dir.path().to_path_buf(),
+        transcript: Vec::new(),
+    };
+    let _initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let (proxy, _fault, proxy_log) = crate::live::write_fc_proxy(&live_dir, &env.firecracker);
+    let state_dir = dir.join("state");
+    let helper_log = dir.join("pending-crash-helper.log");
+    let mut helper = Command::new(std::env::current_exe().expect("current test exe"))
+        .args([
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "fork_live::fork_cow_pending_crash_resume_helper",
+        ])
+        .env("AGENTVFS_FORK_PENDING_CRASH_DIR", dir.path())
+        .env(
+            "AGENTVFS_FORK_PENDING_CRASH_MODE",
+            if landed { "landed" } else { "captured" },
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&helper_log)
+                .expect("helper log"),
+        ))
+        .stderr(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("pending-crash-helper.err"))
+                .expect("helper err"),
+        ))
+        .spawn()
+        .expect("spawn pending crash helper");
+    let ready_path = dir.join("pending-crash-ready.json");
+    assert!(wait_until(Duration::from_secs(120), || {
+        ready_path.exists() || matches!(helper.try_wait(), Ok(Some(_)))
+    }));
+    assert!(
+        ready_path.exists(),
+        "pending crash helper failed: {}; {}",
+        fs::read_to_string(&helper_log).unwrap_or_default(),
+        fs::read_to_string(dir.join("pending-crash-helper.err")).unwrap_or_default()
+    );
+    assert!(crate::live::wait_proxy_ready(&proxy_log));
+    let ready: Value = serde_json::from_slice(&fs::read(&ready_path).expect("read ready"))
+        .expect("parse ready");
+    let root_commit = agentvfs::hash::hex_to_hash_strict(
+        ready["root_commit"].as_str().expect("root commit"),
+    )
+    .expect("root commit hex");
+    let artifact: agentvfs::sandbox_runtime::CapturedArtifactRef =
+        serde_json::from_value(pending_artifact_json(&ready["pending"]))
+            .expect("pending artifact");
+    let child = handle("sb-pending-cow", 1);
+    let identities = ["firecracker", "nydusd", "serve"]
+        .map(|role| process_record_identity(&state_dir, "sb-pending-cow", role));
+    if !landed {
+        let (_, _, fc_api) = fc_guest_paths(&state_dir, "sb-pending-cow");
+        pause_pending_fc(&fc_api);
+        let export = agentvfs::cow::CowChildExport::open(
+            identities[2].pid,
+            512 * 1024 * 1024,
+        )
+        .expect("open pending COW export");
+        export
+            .freeze(Duration::from_secs(5))
+            .expect("freeze pending coordinator before crash");
+        let needle = dir.path().to_string_lossy().to_string();
+        for entry in fs::read_dir("/proc").expect("read /proc").flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = raw
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect();
+            if args.first().is_some_and(|arg| arg.ends_with("memsnap"))
+                && args.iter().any(|arg| arg == "split")
+                && args.iter().any(|arg| arg == "--defer-land")
+                && args.iter().any(|arg| arg.contains(&needle))
+            {
+                eprintln!("killing deferred capture child {pid}");
+                kill_pid(pid, libc::SIGKILL);
+            }
+        }
+    }
+    kill_pid(helper.id(), libc::SIGKILL);
+    assert!(!helper.wait().expect("wait crashed helper").success());
+    for identity in identities {
+        assert!(matches!(
+            observe_process(&identity).expect("observe pending orphan"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+    let child_store = dir.join("c0store");
+    if !landed {
+        assert!(
+            manifest_head(&MemStore::open(&child_store).expect("open child store"), &artifact.manifest)
+                .is_err(),
+            "captured fixture must start without a landed manifest"
+        );
+    }
+
+    let backend2 = Arc::new(FirecrackerBackend::new());
+    let service2 = open_service(&state_dir, Arc::clone(&backend2));
+    let recovered = expect_recovery(expect_ok(service2.handle_request(request(
+        "pending-crash-recover",
+        &child,
+        OperationBody::Recover,
+    ))));
+    let published_commit = if landed {
+        assert!(matches!(
+            recovered.pending,
+            PendingRecoveryOutcome::Committed { manifest, .. }
+                if manifest == artifact.manifest
+        ));
+        recovered.head.expect("committed pending head")
+    } else {
+        assert!(matches!(
+            recovered.pending,
+            PendingRecoveryOutcome::Retryable { ref operation_id, .. }
+                if operation_id == &artifact.operation_id
+        ));
+        let status = expect_status(expect_ok(service2.handle_request(request(
+            "pending-crash-status",
+            &child,
+            OperationBody::Status,
+        ))));
+        assert_eq!(status.state, SandboxState::CapturedPending);
+        let pending = status.pending.expect("recovered pending");
+        assert_eq!(pending.state, PendingState::Uncertain);
+        assert_eq!(
+            process_state_value(&state_dir, "sb-pending-cow")["cache"]["pending"]
+                ["capture_retained"],
+            json!(true)
+        );
+        let op_id = artifact.operation_id.clone();
+        let landed_receipt = expect_checkpoint(expect_ok(service2.handle_request(request(
+            op_id.as_str(),
+            &child,
+            OperationBody::Land { artifact },
+        ))));
+        landed_receipt.validate(CaptureMode::LiveDeferred).unwrap();
+        assert_eq!(landed_receipt.state, SandboxState::CapturedLanded);
+        landed_receipt.commit.expect("landed commit")
+    };
+    assert_eq!(
+        ["firecracker", "nydusd", "serve"]
+            .map(|role| process_record_identity(&state_dir, "sb-pending-cow", role)),
+        identities
+    );
+    let status = expect_status(expect_ok(service2.handle_request(request(
+        "pending-crash-status-landed",
+        &child,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::Running);
+    assert!(status.pending.is_none());
+    let (fifo, log, _) = fc_guest_paths(&state_dir, "sb-pending-cow");
+    let mut scanner = LogScanner::from_end(&log);
+    guest_ping(&fifo, &mut scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(&fifo, &mut scanner, "/pending.txt", Duration::from_secs(10)),
+        "PENDING_PRIVATE"
+    );
+    assert_eq!(
+        guest_ram_get(&fifo, &mut scanner, "PENDING_RAM", Duration::from_secs(10)),
+        "PENDING_PRIVATE_RAM"
+    );
+    checkpoint_sandbox(&service2, "pending-crash-next-checkpoint", &child);
+    stop_sandbox(&service2, "pending-crash-stop-child", &child);
+    let parent = handle("sb-parent", 1);
+    stop_sandbox(&service2, "pending-crash-stop-parent", &parent);
+    let _ = fs::remove_file(proxy);
+    let _ = fs::remove_file(dir.join("c0s/fc.sock.real"));
+    let _ = fs::remove_file(dir.join("ps/fc.sock.real"));
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "cow-pending-crash-resume",
+        json!({
+            "test": if landed {
+                "real_kvm_cow_uncertain_pending_crash_resume"
+            } else {
+                "real_kvm_cow_captured_pending_crash_resume"
+            },
+            "root_commit": hash_to_hex(&root_commit),
+            "landed_commit": hash_to_hex(&published_commit),
+            "identities": identities,
+            "recapture": !landed,
+            "pending_cleared": true,
+            "subsequent_checkpoint": true,
+        }),
+    );
+}
+
+#[test]
+fn real_kvm_cow_captured_pending_crash_resume() {
+    run_cow_pending_crash_resume(false);
+}
+
+#[test]
+fn real_kvm_cow_uncertain_pending_crash_resume() {
+    run_cow_pending_crash_resume(true);
+}
+
+#[test]
+#[ignore]
+fn fork_cow_pending_crash_resume_helper() {
+    let Ok(base) = std::env::var("AGENTVFS_FORK_PENDING_CRASH_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let landed = std::env::var("AGENTVFS_FORK_PENDING_CRASH_MODE").as_deref() == Ok("landed");
+    let Some(env) = real_env() else {
+        return;
+    };
+    let initrd = base.join("initramfs.cpio.gz");
+    let bootstrap = base.join("boot.rafs");
+    let mut parent_config = build_parent_config_at(
+        &env,
+        &base,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::PerChild,
+        3_000,
+    );
+    parent_config.mem.backend = Some(MemoryBackendV1::CowAdaptive);
+    parent_config.mem.prefault = Some(PrefaultMode::OptOut);
+    parent_config.firecracker.as_mut().unwrap().vcpu_count = 2;
+    parent_config.firecracker.as_mut().unwrap().binary = base.join("fc-wrapper.py");
+    let state_dir = base.join("state");
+    let helper_dir = ForkDir {
+        path: base.clone(),
+        transcript: Vec::new(),
+    };
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &helper_dir, &parent_config, &state_dir);
+    std::mem::forget(helper_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "PENDING_ROOT",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "pending-crash-root", &parent);
+    let root_commit = root.commit.expect("root commit");
+    let root_manifest = root.manifest.expect("root manifest");
+    let target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+    let child = handle("sb-pending-cow", 1);
+    let child_cfg = child_config(&parent_config, &base, 0, 0);
+    expect_lifecycle(expect_ok(service.handle_request(request(
+        "pending-crash-create",
+        &child,
+        OperationBody::Create {
+            config: Box::new(child_cfg),
+        },
+    ))));
+    let fork = fork_children(
+        &service,
+        "pending-crash-fork",
+        &parent,
+        &target,
+        std::slice::from_ref(&child),
+    );
+    assert!(fork.children.iter().all(|child| {
+        matches!(child.outcome, ChildForkOutcome::Loaded { .. })
+    }));
+    let (fifo, log, _) = fc_guest_paths(&state_dir, "sb-pending-cow");
+    let mut scanner = send_child_go(&fifo, &log, &quiesce, 1);
+    guest_write(
+        &fifo,
+        &mut scanner,
+        "/pending.txt",
+        "PENDING_PRIVATE",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &fifo,
+        &mut scanner,
+        "PENDING_RAM",
+        "PENDING_PRIVATE_RAM",
+        Duration::from_secs(10),
+    );
+    crate::live::set_fc_resume_fault(
+        &base.join("fc-proxy-fault"),
+        if landed { "drop_resume" } else { "fail_resume" },
+        1,
+    );
+    let error = expect_error(service.handle_request(request(
+        "pending-crash-checkpoint",
+        &child,
+        OperationBody::Checkpoint,
+    )));
+    assert!(format!("{error:?}").contains("firecracker-resume"));
+    let status = expect_status(expect_ok(service.handle_request(request(
+        "pending-crash-status-before",
+        &child,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.state, SandboxState::CapturedPending);
+    if !landed {
+        let (_, _, fc_api) = fc_guest_paths(&state_dir, "sb-pending-cow");
+        pause_pending_fc(&fc_api);
+        let serve = process_record_identity(&state_dir, "sb-pending-cow", "serve");
+        let export = agentvfs::cow::CowChildExport::open(serve.pid, 512 * 1024 * 1024)
+            .expect("open pending COW export");
+        export
+            .freeze(Duration::from_secs(5))
+            .expect("freeze pending coordinator before crash");
+    }
+    let pending = process_state_value(&state_dir, "sb-pending-cow")["cache"]["pending"].clone();
+    if landed {
+        let artifact: agentvfs::sandbox_runtime::CapturedArtifactRef =
+            serde_json::from_value(pending_artifact_json(&pending)).expect("pending artifact");
+        let op_id = artifact.operation_id.clone();
+        expect_checkpoint(expect_ok(service.handle_request(request(
+            op_id.as_str(),
+            &child,
+            OperationBody::Land { artifact },
+        ))));
+        let mut state = process_state_value(&state_dir, "sb-pending-cow");
+        state["cache"]["state"] = json!("captured_pending");
+        state["cache"]["pending"] = pending.clone();
+        state["cache"]["pending"]["state"] = json!("uncertain");
+        state["cache"]["last_published"] = serde_json::to_value(&target).unwrap();
+        state["cache"]["cached_head"] = json!(hash_to_hex(&root_commit));
+        state["cache"]["memory_base"] = json!({
+            "manifest": hash_to_hex(&root_manifest),
+            "depth": 0,
+        });
+        fs::write(
+            state_file_for(&state_dir, "sb-pending-cow"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .expect("persist landed pending fixture");
+    }
+    let ready = json!({
+        "root_commit": hash_to_hex(&root_commit),
+        "pending": pending,
+    });
+    let tmp = base.join("pending-crash-ready.tmp");
+    fs::write(&tmp, serde_json::to_vec(&ready).unwrap()).expect("write ready");
+    fs::rename(tmp, base.join("pending-crash-ready.json")).expect("publish ready");
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
 #[test]
 fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() {
     let _guard = serial_guard();
@@ -1139,12 +2303,12 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
         state_process_value_identity(&state_dir, "sb-memsnap-fail", "serve").is_none(),
         "failed child must not retain shared family serve ownership"
     );
-    assert!(
-        !child_nydusd_pins(&parent_config.store.join("pins"))
+    assert!(!child_nydusd_pins(&parent_config.store.join("pins"))
             .iter()
-            .any(|path| path.file_name().and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(&failed_nydusd.pid.to_string())))
-    );
+        .any(|path| path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(&failed_nydusd.pid.to_string()))));
     stop_sandbox(&service, "execution-memsnap-fail-stop", &memsnap_failure);
     let intent_status = expect_status(expect_ok(service.handle_request(request(
         "c0-intent-status",
@@ -1210,17 +2374,25 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
                 config: Box::new(failed_cfg.clone()),
             },
         )));
-        assert!(matches!(error, RuntimeError::ChildExited { .. } | RuntimeError::Timeout { .. }));
+        assert!(matches!(
+            error,
+            RuntimeError::ChildExited { .. } | RuntimeError::Timeout { .. }
+        ));
         assert!(!failed_cfg.sandbox_dir.join("fifo").exists());
         assert!(!failed_cfg.socket_dir.join("pool").exists());
-        stop_sandbox(&service, &format!("execution-prepare-fail-{name}-stop"), &failed);
+        stop_sandbox(
+            &service,
+            &format!("execution-prepare-fail-{name}-stop"),
+            &failed,
+        );
     }
     let nydusd_failure = handle("sb-nydusd-fail", 1);
     let mut nydusd_failure_cfg = child_config(&parent_config, dir.path(), 6, 0);
     nydusd_failure_cfg.execution_seed = Some(root_target.clone());
     nydusd_failure_cfg.timeouts.ready_ms = 1_000;
     let killer = dir.join("kill-nydusd.sh");
-    let real_nydusd = serde_json::to_string(&parent_config.nydusd.binary.to_string_lossy().as_ref())
+    let real_nydusd =
+        serde_json::to_string(&parent_config.nydusd.binary.to_string_lossy().as_ref())
         .expect("quote real nydusd");
     fs::write(
         &killer,
@@ -1250,7 +2422,9 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
     assert!(
         !child_nydusd_pins(&parent_config.store.join("pins"))
             .iter()
-            .any(|path| path.file_name().and_then(|name| name.to_str())
+            .any(|path| path
+                .file_name()
+                .and_then(|name| name.to_str())
                 .is_some_and(|name| name.ends_with(&failed_nydusd.pid.to_string()))),
         "failed Create must remove the dead nydusd direct pin"
     );
@@ -1358,11 +2532,12 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
         OperationBody::Status,
     ))));
     assert_eq!(parent_status.state, SandboxState::Running);
+    let family_identity_proc = process_record_identity(&state_dir, "sb-c0", "serve");
     assert!(
-        !crate::common::state_processes(&state_dir)
+        crate::common::state_processes(&state_dir)
             .iter()
-            .any(|record| record.key == "seed_serve"),
-        "claimed family must have child ownership without a parent seed alias"
+            .any(|record| record.key == "seed_serve" && record.identity == Some(family_identity_proc)),
+        "claimed execution family must retain its recoverable parent seed owner"
     );
 
     // Child local vmstate/quiesce materialization and pins.
@@ -1785,8 +2960,7 @@ fn real_kvm_live_fork_root_diff_family_layered_checkpoint_restore_and_cleanup() 
     );
 }
 
-#[test]
-fn real_kvm_execution_family_reused_across_fork_batches() {
+fn run_execution_family_reused_across_fork_batches(cow_adaptive: bool) {
     use std::os::unix::fs::MetadataExt;
 
     let _guard = serial_guard();
@@ -1797,7 +2971,7 @@ fn real_kvm_execution_family_reused_across_fork_batches() {
     let initrd = build_initramfs(&env, &dir);
     let bootstrap = dir.join("boot.rafs");
     fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
-    let parent_config = build_parent_config(
+    let mut parent_config = build_parent_config(
         &env,
         &dir,
         &initrd,
@@ -1806,6 +2980,11 @@ fn real_kvm_execution_family_reused_across_fork_batches() {
         ForkServeMode::Family,
         3_000,
     );
+    if cow_adaptive {
+        parent_config.mem.backend = Some(MemoryBackendV1::CowAdaptive);
+        parent_config.mem.prefault = Some(PrefaultMode::OptOut);
+        parent_config.firecracker.as_mut().unwrap().vcpu_count = 2;
+    }
     let state_dir = dir.join("state");
     let backend = Arc::new(FirecrackerBackend::new());
     let service = open_service(&state_dir, backend);
@@ -1841,11 +3020,7 @@ fn real_kvm_execution_family_reused_across_fork_batches() {
     );
     let root = checkpoint_sandbox(&service, "p-root", &parent);
     let root_manifest = root.manifest.expect("root manifest");
-    let target = child_checkpoint_ref(
-        root.commit.expect("root commit"),
-        root_manifest,
-        1,
-    );
+    let target = child_checkpoint_ref(root.commit.expect("root commit"), root_manifest, 1);
     let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
     let seed_front = parent_config
         .sandbox_dir
@@ -1915,6 +3090,37 @@ fn real_kvm_execution_family_reused_across_fork_batches() {
             guest_ram_get(&fifo, &mut scanner, "BATCH_RAM", Duration::from_secs(10)),
             "BATCH_RAM_VALUE"
         );
+        if cow_adaptive && batch == 0 {
+            guest_ram_set(
+                &fifo,
+                &mut scanner,
+                "BATCH_RAM",
+                "BATCH_PRIVATE_ZERO",
+                Duration::from_secs(10),
+            );
+            guest_write(
+                &fifo,
+                &mut scanner,
+                "/batch-private.txt",
+                "BATCH_PRIVATE_ZERO",
+                Duration::from_secs(10),
+            );
+        }
+        if cow_adaptive && batch == 1 {
+            assert_eq!(
+                guest_ram_get(&fifo, &mut scanner, "BATCH_RAM", Duration::from_secs(10)),
+                "BATCH_RAM_VALUE"
+            );
+            assert_eq!(
+                guest_read(
+                    &fifo,
+                    &mut scanner,
+                    "/batch-private.txt",
+                    Duration::from_secs(10)
+                ),
+                "<missing>"
+            );
+        }
         batch_timings.push(json!({
             "create": "execution preload",
             "fork_wall_us": fork.timings_us,
@@ -1959,7 +3165,10 @@ fn real_kvm_execution_family_reused_across_fork_batches() {
                     .is_some_and(|name| name.starts_with("runtime-family-seed-"))
             })
             .count();
-        assert_eq!(owner_count, 1, "family pin owner must be crash-discoverable");
+        assert_eq!(
+            owner_count, 1,
+            "family pin owner must be crash-discoverable"
+        );
         guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
     }
 
@@ -1973,7 +3182,8 @@ fn real_kvm_execution_family_reused_across_fork_batches() {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| {
-                        name.starts_with("runtime-seed-") || name.starts_with("runtime-family-seed-")
+                        name.starts_with("runtime-seed-")
+                            || name.starts_with("runtime-family-seed-")
                     })
             })
     }));
@@ -1985,6 +3195,435 @@ fn real_kvm_execution_family_reused_across_fork_batches() {
             "batches": batch_timings,
         }),
     );
+}
+
+#[test]
+fn real_kvm_execution_family_reused_across_fork_batches() {
+    run_execution_family_reused_across_fork_batches(false);
+}
+
+#[test]
+fn real_kvm_cow_execution_family_reused_across_fork_batches() {
+    run_execution_family_reused_across_fork_batches(true);
+}
+
+fn run_cow_seed_crash_resume(execution_children: bool) {
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let mut dir = ForkDir::new(if execution_children { "esc" } else { "psc" });
+    let _initrd = build_initramfs(&env, &dir);
+    let bootstrap = dir.join("boot.rafs");
+    fs::copy(env.p0.join("boot.rafs"), &bootstrap).expect("copy boot.rafs");
+    let state_dir = dir.join("state");
+    let helper_log = dir.join("seed-crash-helper.log");
+    let mut helper = Command::new(std::env::current_exe().expect("current test exe"))
+        .args([
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "fork_live::fork_cow_seed_crash_resume_helper",
+        ])
+        .env("AGENTVFS_FORK_SEED_CRASH_DIR", dir.path())
+        .env(
+            "AGENTVFS_FORK_SEED_CRASH_MODE",
+            if execution_children { "execution" } else { "prewarm" },
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&helper_log)
+                .expect("helper log"),
+        ))
+        .stderr(Stdio::from(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dir.join("seed-crash-helper.err"))
+                .expect("helper err"),
+        ))
+        .spawn()
+        .expect("spawn seed crash helper");
+    let ready_path = dir.join("seed-crash-ready.json");
+    assert!(wait_until(Duration::from_secs(120), || {
+        ready_path.exists() || matches!(helper.try_wait(), Ok(Some(_)))
+    }));
+    assert!(
+        ready_path.exists(),
+        "seed crash helper failed: {}; {}",
+        fs::read_to_string(&helper_log).unwrap_or_default(),
+        fs::read_to_string(dir.join("seed-crash-helper.err")).unwrap_or_default()
+    );
+    let ready: Value = serde_json::from_slice(&fs::read(&ready_path).expect("read ready"))
+        .expect("parse ready");
+    let root_commit = agentvfs::hash::hex_to_hash_strict(
+        ready["root_commit"].as_str().expect("root commit"),
+    )
+    .expect("root commit hex");
+    let root_manifest = agentvfs::hash::hex_to_hash_strict(
+        ready["root_manifest"].as_str().expect("root manifest"),
+    )
+    .expect("root manifest hex");
+    let root_target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    let parent = handle("sb-parent", 1);
+    let child_a = handle("sb-exec-a", 1);
+    let child_b = handle("sb-exec-b", 1);
+    let parent_identities = ["firecracker", "nydusd", "serve"]
+        .map(|role| process_record_identity(&state_dir, "sb-parent", role));
+    let identities = |sandbox_id: &str| {
+        ["firecracker", "nydusd", "serve"]
+            .map(|role| process_record_identity(&state_dir, sandbox_id, role))
+    };
+    let a_identities = execution_children.then(|| identities("sb-exec-a"));
+    let b_identities = execution_children.then(|| identities("sb-exec-b"));
+    let seed_record = process_record_for(&state_dir, "sb-parent", "serve");
+    assert_eq!(
+        process_state_value(&state_dir, "sb-parent")["cache"]["state"],
+        json!("running")
+    );
+    assert_eq!(
+        seed_record.extra.expect("seed extra")["execution_seed"],
+        json!(execution_children)
+    );
+
+    kill_pid(helper.id(), libc::SIGKILL);
+    assert!(!helper.wait().expect("wait crashed helper").success());
+    for identity in parent_identities
+        .iter()
+        .chain(a_identities.iter().flatten())
+        .chain(b_identities.iter().flatten())
+    {
+        assert!(matches!(
+            observe_process(identity).expect("observe orphan"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+
+    let parent_config = {
+        let initrd = dir.join("initramfs.cpio.gz");
+        let mut config = build_parent_config(
+            &env,
+            &dir,
+            &initrd,
+            &bootstrap,
+            0,
+            ForkServeMode::Family,
+            3_000,
+        );
+        config.mem.backend = Some(MemoryBackendV1::CowAdaptive);
+        config.mem.prefault = Some(PrefaultMode::OptOut);
+        config.firecracker.as_mut().unwrap().vcpu_count = 2;
+        config
+    };
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+    let backend2 = Arc::new(FirecrackerBackend::new());
+    let service2 = open_service(&state_dir, Arc::clone(&backend2));
+    if execution_children {
+        let recovered_b = expect_recovery(expect_ok(service2.handle_request(request(
+            "seed-crash-recover-preparing-b",
+            &child_b,
+            OperationBody::Recover,
+        ))));
+        assert_eq!(recovered_b.head, Some(root_commit));
+        let status_b = expect_status(expect_ok(service2.handle_request(request(
+            "seed-crash-status-preparing-b",
+            &child_b,
+            OperationBody::Status,
+        ))));
+        assert_eq!(status_b.state, SandboxState::Preparing);
+        assert_eq!(identities("sb-exec-b"), b_identities.unwrap());
+    }
+    let recovered_parent = expect_recovery(expect_ok(service2.handle_request(request(
+        "seed-crash-recover-parent",
+        &parent,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(recovered_parent.head, Some(root_commit));
+    assert_eq!(
+        process_record_identity(&state_dir, "sb-parent", "serve"),
+        parent_identities[2]
+    );
+    if execution_children {
+        let recovered_a = expect_recovery(expect_ok(service2.handle_request(request(
+            "seed-crash-recover-running-a",
+            &child_a,
+            OperationBody::Recover,
+        ))));
+        assert_eq!(recovered_a.head, Some(root_commit));
+        assert_eq!(identities("sb-exec-a"), a_identities.unwrap());
+    }
+    let (p_fifo, p_log, _) = fc_guest_paths(&state_dir, "sb-parent");
+    let mut p_scanner = LogScanner::from_end(&p_log);
+    guest_ping(&p_fifo, &mut p_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(&p_fifo, &mut p_scanner, "/root.txt", Duration::from_secs(10)),
+        "SEED_CRASH_ROOT"
+    );
+    assert_eq!(
+        guest_ram_get(&p_fifo, &mut p_scanner, "SEED_RAM", Duration::from_secs(10)),
+        "SEED_PARENT_PRIVATE_RAM"
+    );
+    let family_pins = runtime_pin_files(&parent_config.store.join("pins"));
+    assert!(family_pins.iter().any(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with("runtime-seed-") || name.starts_with("runtime-family-seed-")
+            })
+            && pin_live_locked(path)
+    }));
+
+    if execution_children {
+        let started = expect_lifecycle(expect_ok(service2.handle_request(request(
+            "seed-crash-start-b",
+            &child_b,
+            OperationBody::Start,
+        ))));
+        assert_eq!(started.state, SandboxState::Running);
+        assert_eq!(started.timings.fc_spawn_us, 0);
+        assert_eq!(started.timings.guest_ready_us, 0);
+        assert_eq!(identities("sb-exec-b"), b_identities.unwrap());
+        let (a_fifo, a_log, _) = fc_guest_paths(&state_dir, "sb-exec-a");
+        let mut a_scanner = LogScanner::from_end(&a_log);
+        guest_ping(&a_fifo, &mut a_scanner, Duration::from_secs(10));
+        assert_eq!(
+            guest_read(
+                &a_fifo,
+                &mut a_scanner,
+                "/exec-private.txt",
+                Duration::from_secs(10)
+            ),
+            "EXEC_PRIVATE_A"
+        );
+        assert_eq!(
+            guest_ram_get(&a_fifo, &mut a_scanner, "EXEC_RAM", Duration::from_secs(10)),
+            "EXEC_PRIVATE_RAM_A"
+        );
+        let (b_fifo, b_log, _) = fc_guest_paths(&state_dir, "sb-exec-b");
+        let mut b_scanner = send_child_go(&b_fifo, &b_log, &quiesce, 1);
+        guest_ping(&b_fifo, &mut b_scanner, Duration::from_secs(10));
+        assert_eq!(
+            guest_read(&b_fifo, &mut b_scanner, "/root.txt", Duration::from_secs(10)),
+            "SEED_CRASH_ROOT"
+        );
+        stop_sandbox(&service2, "seed-crash-stop-a", &child_a);
+        stop_sandbox(&service2, "seed-crash-stop-b", &child_b);
+        assert!(matches!(
+            observe_process(&parent_identities[2]).expect("observe retained execution family"),
+            ProcessObservation::Running { .. }
+        ));
+    }
+
+    let child_c = handle("sb-exec-c", 1);
+    let mut cfg_c = child_config(&parent_config, dir.path(), 2, 0);
+    cfg_c.execution_seed = Some(root_target);
+    let created_c = expect_lifecycle(expect_ok(service2.handle_request(request(
+        "seed-crash-create-c",
+        &child_c,
+        OperationBody::Create {
+            config: Box::new(cfg_c),
+        },
+    ))));
+    assert_eq!(created_c.state, SandboxState::Preparing);
+    assert_eq!(
+        process_record_identity(&state_dir, "sb-exec-c", "serve"),
+        parent_identities[2],
+        "recovered parent must supply the same execution family"
+    );
+    let started_c = expect_lifecycle(expect_ok(service2.handle_request(request(
+        "seed-crash-start-c",
+        &child_c,
+        OperationBody::Start,
+    ))));
+    assert_eq!(started_c.state, SandboxState::Running);
+    assert_eq!(started_c.timings.fc_spawn_us, 0);
+    assert_eq!(started_c.timings.guest_ready_us, 0);
+    let (c_fifo, c_log, _) = fc_guest_paths(&state_dir, "sb-exec-c");
+    let mut c_scanner = send_child_go(&c_fifo, &c_log, &quiesce, 1);
+    guest_ping(&c_fifo, &mut c_scanner, Duration::from_secs(10));
+    assert_eq!(
+        guest_read(&c_fifo, &mut c_scanner, "/root.txt", Duration::from_secs(10)),
+        "SEED_CRASH_ROOT"
+    );
+    assert_eq!(
+        guest_read(
+            &c_fifo,
+            &mut c_scanner,
+            "/exec-private.txt",
+            Duration::from_secs(10)
+        ),
+        "<missing>"
+    );
+    assert_eq!(
+        guest_ram_get(&c_fifo, &mut c_scanner, "EXEC_RAM", Duration::from_secs(10)),
+        "EXEC_PARENT_RAM"
+    );
+    stop_sandbox(&service2, "seed-crash-stop-c", &child_c);
+    stop_sandbox(&service2, "seed-crash-stop-parent", &parent);
+    for identity in parent_identities
+        .into_iter()
+        .chain(a_identities.into_iter().flatten())
+        .chain(b_identities.into_iter().flatten())
+    {
+        wait_identity_not_running(identity);
+    }
+    for pin in runtime_pin_files(&parent_config.store.join("pins")) {
+        assert!(!pin_live_locked(&pin), "pin {} remained locked", pin.display());
+    }
+    assert_no_workdir_processes(&dir);
+    dir.finish(
+        "cow-seed-crash-resume",
+        json!({
+            "test": if execution_children {
+                "real_kvm_cow_execution_seed_crash_resume"
+            } else {
+                "real_kvm_cow_parent_prewarm_crash_resume"
+            },
+            "root_commit": hash_to_hex(&root_commit),
+            "root_manifest": hash_to_hex(&root_manifest),
+            "parent_identities": parent_identities,
+            "a_identities": a_identities,
+            "b_identities": b_identities,
+            "preparing_recovered": execution_children,
+            "post_recovery_warm_start": true,
+            "post_recovery_family_reused": true,
+            "pins_released": true,
+        }),
+    );
+}
+
+#[test]
+fn real_kvm_cow_parent_prewarm_crash_resume() {
+    run_cow_seed_crash_resume(false);
+}
+
+#[test]
+fn real_kvm_cow_execution_seed_crash_resume() {
+    run_cow_seed_crash_resume(true);
+}
+
+#[test]
+#[ignore]
+fn fork_cow_seed_crash_resume_helper() {
+    let Ok(base) = std::env::var("AGENTVFS_FORK_SEED_CRASH_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let execution_children = std::env::var("AGENTVFS_FORK_SEED_CRASH_MODE").as_deref()
+        == Ok("execution");
+    let Some(env) = real_env() else {
+        return;
+    };
+    let initrd = base.join("initramfs.cpio.gz");
+    let bootstrap = base.join("boot.rafs");
+    let mut parent_config = build_parent_config_at(
+        &env,
+        &base,
+        &initrd,
+        &bootstrap,
+        0,
+        ForkServeMode::Family,
+        3_000,
+    );
+    parent_config.mem.backend = Some(MemoryBackendV1::CowAdaptive);
+    parent_config.mem.prefault = Some(PrefaultMode::OptOut);
+    parent_config.firecracker.as_mut().unwrap().vcpu_count = 2;
+    let state_dir = base.join("state");
+    let helper_dir = ForkDir {
+        path: base.clone(),
+        transcript: Vec::new(),
+    };
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
+        load_test_parent(&env, &helper_dir, &parent_config, &state_dir);
+    std::mem::forget(helper_dir);
+    guest_write(
+        &p_fifo,
+        &mut p_scanner,
+        "/root.txt",
+        "SEED_CRASH_ROOT",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "SEED_RAM",
+        "SEED_PARENT_PRIVATE_RAM",
+        Duration::from_secs(10),
+    );
+    guest_ram_set(
+        &p_fifo,
+        &mut p_scanner,
+        "EXEC_RAM",
+        "EXEC_PARENT_RAM",
+        Duration::from_secs(10),
+    );
+    let root = checkpoint_sandbox(&service, "seed-crash-root", &parent);
+    let root_commit = root.commit.expect("root commit");
+    let root_manifest = root.manifest.expect("root manifest");
+    let target = child_checkpoint_ref(root_commit, root_manifest, 1);
+    assert!(wait_until(Duration::from_secs(30), || {
+        process_state_value(&state_dir, "sb-parent")["processes"]
+            .as_array()
+            .is_some_and(|processes| {
+                processes.iter().any(|record| {
+                    record["key"] == json!("seed_serve")
+                        && record["status"] == json!("running")
+                })
+            })
+    }));
+    let quiesce = read_quiesce_sidecar(&parent_config, &root_manifest);
+    if execution_children {
+        for (index, name) in [(0, "sb-exec-a"), (1, "sb-exec-b")] {
+            let child = handle(name, 1);
+            let mut config = child_config(&parent_config, &base, index, 0);
+            config.execution_seed = Some(target.clone());
+            let created = expect_lifecycle(expect_ok(service.handle_request(request(
+                &format!("seed-crash-create-{name}"),
+                &child,
+                OperationBody::Create {
+                    config: Box::new(config),
+                },
+            ))));
+            assert_eq!(created.state, SandboxState::Preparing);
+        }
+        let child_a = handle("sb-exec-a", 1);
+        expect_lifecycle(expect_ok(service.handle_request(request(
+            "seed-crash-start-a",
+            &child_a,
+            OperationBody::Start,
+        ))));
+        let (a_fifo, a_log, _) = fc_guest_paths(&state_dir, "sb-exec-a");
+        let mut a_scanner = send_child_go(&a_fifo, &a_log, &quiesce, 1);
+        guest_ping(&a_fifo, &mut a_scanner, Duration::from_secs(10));
+        guest_write(
+            &a_fifo,
+            &mut a_scanner,
+            "/exec-private.txt",
+            "EXEC_PRIVATE_A",
+            Duration::from_secs(10),
+        );
+        guest_ram_set(
+            &a_fifo,
+            &mut a_scanner,
+            "EXEC_RAM",
+            "EXEC_PRIVATE_RAM_A",
+            Duration::from_secs(10),
+        );
+    }
+    let ready = json!({
+        "root_commit": hash_to_hex(&root_commit),
+        "root_manifest": hash_to_hex(&root_manifest),
+    });
+    let tmp = base.join("seed-crash-ready.tmp");
+    fs::write(&tmp, serde_json::to_vec(&ready).unwrap()).expect("write ready");
+    fs::rename(tmp, base.join("seed-crash-ready.json")).expect("publish ready");
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+    }
 }
 
 #[test]
@@ -3017,8 +4656,7 @@ fn real_kvm_live_fork_child_forks_before_checkpoint_layered_chain() {
         "fresh leaf must not have a mem.pack before its own land"
     );
     let leaf_nydusd_cfg: Value = serde_json::from_slice(
-        &fs::read(leaf_cfg.sandbox_dir.join("nydusd-cfg.json"))
-            .expect("read leaf nydusd config"),
+        &fs::read(leaf_cfg.sandbox_dir.join("nydusd-cfg.json")).expect("read leaf nydusd config"),
     )
     .expect("leaf nydusd config JSON");
     assert_eq!(
@@ -3079,7 +4717,9 @@ fn real_kvm_live_fork_child_forks_before_checkpoint_layered_chain() {
     let great = handle("sb-great", 1);
     let mut great_cfg = child_config(&parent_config, dir.path(), 2, 0);
     great_cfg.parent_store = Some(leaf_cfg.store.clone());
-    great_cfg.validate().expect("great-grandchild config validates");
+    great_cfg
+        .validate()
+        .expect("great-grandchild config validates");
     expect_lifecycle(expect_ok(service.handle_request(request(
         "great-create",
         &great,
@@ -3103,8 +4743,7 @@ fn real_kvm_live_fork_child_forks_before_checkpoint_layered_chain() {
         fork_great.children[0].outcome
     );
     let great_nydusd_cfg: Value = serde_json::from_slice(
-        &fs::read(great_cfg.sandbox_dir.join("nydusd-cfg.json"))
-            .expect("read great nydusd config"),
+        &fs::read(great_cfg.sandbox_dir.join("nydusd-cfg.json")).expect("read great nydusd config"),
     )
     .expect("great nydusd config JSON");
     assert_eq!(
@@ -3801,9 +5440,8 @@ fn write_slow_fc_wrapper(dir: &Path, real_fc: &Path) -> PathBuf {
     let wrapper = dir.join("slow-fc-wrapper.py");
     let sentinel = dir.join(SLOW_FC_HELPER_SENTINEL);
     let started = dir.join(SLOW_FC_HELPER_STARTED);
-    let quote = |path: &Path| {
-        serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote path")
-    };
+    let quote =
+        |path: &Path| serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote path");
     let script = format!(
         "#!/usr/bin/env python3\nimport os, sys, time\nREAL={}\nSENTINEL={}\nSTARTED={}\nargs=sys.argv[1:]\nif os.path.exists(SENTINEL):\n    with open(STARTED, 'w') as handle:\n        handle.write(str(os.getpid()))\n    time.sleep(30)\nos.execv(REAL, [REAL] + args)\n",
         quote(real_fc),
@@ -3811,7 +5449,8 @@ fn write_slow_fc_wrapper(dir: &Path, real_fc: &Path) -> PathBuf {
         quote(&started)
     );
     fs::write(&wrapper, script).expect("write slow fc wrapper");
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod slow fc wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("chmod slow fc wrapper");
     wrapper
 }
 
@@ -3832,9 +5471,8 @@ fn write_slow_memsnap_wrapper(dir: &Path, real_memsnap: &Path) -> PathBuf {
     let wrapper = dir.join("slow-memsnap-wrapper.py");
     let sentinel = dir.join(SLOW_MEM_HELPER_SENTINEL);
     let started = dir.join(SLOW_MEM_HELPER_STARTED);
-    let quote = |path: &Path| {
-        serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote path")
-    };
+    let quote =
+        |path: &Path| serde_json::to_string(path.to_string_lossy().as_ref()).expect("quote path");
     let script = format!(
         "#!/usr/bin/env python3\nimport os, sys, time\nREAL={}\nSENTINEL={}\nSTARTED={}\nargs=sys.argv[1:]\nif os.path.exists(SENTINEL) and any(arg.endswith('/c0s/srv.sock') for arg in args):\n    with open(STARTED, 'w') as handle:\n        handle.write(str(os.getpid()))\n    time.sleep(30)\nos.execv(REAL, [REAL] + args)\n",
         quote(real_memsnap),
@@ -3915,8 +5553,7 @@ fn real_kvm_live_cold_fc_pre_ready_crash_recovery() {
         fs::read_to_string(&helper_log).unwrap_or_default()
     );
     let setup: Value =
-        serde_json::from_slice(&fs::read(&setup_path).expect("read setup"))
-            .expect("setup JSON");
+        serde_json::from_slice(&fs::read(&setup_path).expect("read setup")).expect("setup JSON");
     let root_commit =
         agentvfs::hash::hex_to_hash_strict(setup["root_commit"].as_str().expect("commit"))
             .expect("commit hex");
@@ -3942,8 +5579,7 @@ fn real_kvm_live_cold_fc_pre_ready_crash_recovery() {
         ForkServeMode::Family,
         3_000,
     );
-    parent_config.firecracker.as_mut().unwrap().binary =
-        dir.path().join("slow-fc-wrapper.py");
+    parent_config.firecracker.as_mut().unwrap().binary = dir.path().join("slow-fc-wrapper.py");
     let parent_default_fc = parent_config
         .derived_sockets()
         .expect("parent sockets")
@@ -4011,12 +5647,7 @@ fn real_kvm_live_cold_fc_pre_ready_crash_recovery() {
         "PRE_READY_ROOT"
     );
     assert_eq!(
-        guest_ram_get(
-            &p_fifo,
-            &mut p_scanner,
-            "ROOT_RAM",
-            Duration::from_secs(10)
-        ),
+        guest_ram_get(&p_fifo, &mut p_scanner, "ROOT_RAM", Duration::from_secs(10)),
         "PRE_READY_RAM"
     );
     stop_sandbox(&service2, "pre-ready-fc-stop", &parent);
@@ -4056,8 +5687,15 @@ fn fork_pre_ready_fc_helper() {
     parent_config.firecracker.as_mut().unwrap().binary = base.join("slow-fc-wrapper.py");
     parent_config.validate().expect("helper config validates");
     let state_dir = base.join("state");
-    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
-        load_test_parent(&env, &ForkDir { path: PathBuf::from("/nonexistent-fork-helper-dir"), transcript: Vec::new() }, &parent_config, &state_dir);
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) = load_test_parent(
+        &env,
+        &ForkDir {
+            path: PathBuf::from("/nonexistent-fork-helper-dir"),
+            transcript: Vec::new(),
+        },
+        &parent_config,
+        &state_dir,
+    );
     guest_write(
         &p_fifo,
         &mut p_scanner,
@@ -4090,7 +5728,10 @@ fn fork_pre_ready_fc_helper() {
         OperationBody::Restore { target },
     ));
     let error = json!({"response": format!("{result:?}")});
-    let _ = fs::write(base.join("pre-ready-fc-result.json"), serde_json::to_vec(&error).unwrap());
+    let _ = fs::write(
+        base.join("pre-ready-fc-result.json"),
+        serde_json::to_vec(&error).unwrap(),
+    );
     loop {
         std::thread::sleep(Duration::from_secs(30));
     }
@@ -4146,8 +5787,7 @@ fn real_kvm_live_family_serve_pre_ready_crash_recovery() {
         fs::read_to_string(&helper_log).unwrap_or_default()
     );
     let setup: Value =
-        serde_json::from_slice(&fs::read(&setup_path).expect("read setup"))
-            .expect("setup JSON");
+        serde_json::from_slice(&fs::read(&setup_path).expect("read setup")).expect("setup JSON");
     let root_commit =
         agentvfs::hash::hex_to_hash_strict(setup["root_commit"].as_str().expect("commit"))
             .expect("commit hex");
@@ -4186,8 +5826,7 @@ fn real_kvm_live_family_serve_pre_ready_crash_recovery() {
     );
     assert_socket_absent(&child_cfg.socket_dir.join("srv.sock"));
     assert_socket_absent(&child_cfg.socket_dir.join("srvb.sock"));
-    let precreated_nydusd =
-        state_process_value_identity(&state_dir, "sb-child", "nydusd")
+    let precreated_nydusd = state_process_value_identity(&state_dir, "sb-child", "nydusd")
             .expect("pre-created child nydusd record");
 
     kill_pid(helper.id(), libc::SIGKILL);
@@ -4319,8 +5958,15 @@ fn fork_pre_ready_family_helper() {
     );
     parent_config.timeouts.ready_ms = 60_000;
     let state_dir = base.join("state");
-    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) =
-        load_test_parent(&env, &ForkDir { path: PathBuf::from("/nonexistent-fork-helper-dir"), transcript: Vec::new() }, &parent_config, &state_dir);
+    let (_backend, service, parent, p_fifo, _p_log, mut p_scanner) = load_test_parent(
+        &env,
+        &ForkDir {
+            path: PathBuf::from("/nonexistent-fork-helper-dir"),
+            transcript: Vec::new(),
+        },
+        &parent_config,
+        &state_dir,
+    );
     guest_write(
         &p_fifo,
         &mut p_scanner,
@@ -4494,7 +6140,10 @@ fn real_kvm_live_family_last_child_pin_barrier_and_gc_reclaim() {
             outcome.outcome
         );
     }
-    assert!(fork.family_serve.is_some(), "family-mode fork must share a serve");
+    assert!(
+        fork.family_serve.is_some(),
+        "family-mode fork must share a serve"
+    );
     let family_serve_identity = process_record_identity(&state_dir, "sb-bar0", "serve");
     assert_eq!(
         family_serve_identity,
@@ -4714,15 +6363,13 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
         "nested gc helper did not become ready; log: {}",
         fs::read_to_string(&helper_log).unwrap_or_default()
     );
-    let ready: Value =
-        serde_json::from_slice(&fs::read(&ready_path).expect("read gc ready"))
+    let ready: Value = serde_json::from_slice(&fs::read(&ready_path).expect("read gc ready"))
             .expect("gc ready JSON");
     let root_commit =
         agentvfs::hash::hex_to_hash_strict(ready["root_commit"].as_str().expect("root commit"))
             .expect("root commit hex");
-    let root_manifest = agentvfs::hash::hex_to_hash_strict(
-        ready["root_manifest"].as_str().expect("root manifest"),
-    )
+    let root_manifest =
+        agentvfs::hash::hex_to_hash_strict(ready["root_manifest"].as_str().expect("root manifest"))
     .expect("root manifest hex");
     let base_commit =
         agentvfs::hash::hex_to_hash_strict(ready["base_commit"].as_str().expect("base commit"))
@@ -4814,7 +6461,11 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
             "runtime crash must release the pin flock: {}",
             pin.display()
         );
-        assert!(pin.is_file(), "stale pin file must remain protected: {}", pin.display());
+        assert!(
+            pin.is_file(),
+            "stale pin file must remain protected: {}",
+            pin.display()
+        );
     }
     assert!(
         fs::read_dir(&leaf_owner_dir)
@@ -4824,8 +6475,7 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
     );
     // Simulate SIGKILL between writing the atomic ownership temp file and
     // renaming it to `<id>.json`: truncated JSON with the exact temp shape.
-    let crash_tmp_owner =
-        leaf_owner_dir.join("runtime-restore-999999-1.tmp.999999");
+    let crash_tmp_owner = leaf_owner_dir.join("runtime-restore-999999-1.tmp.999999");
     fs::write(&crash_tmp_owner, b"{\"format\":1,\"id\":\"runtime-restore-")
         .expect("write kill-before-rename temp sidecar");
 
@@ -4890,7 +6540,9 @@ fn real_kvm_live_nested_target_pins_stop_mid_rollback_gc_crash_recovery() {
         root_ro.object_exists(&root_commit),
         "root target commit must survive stale-pin GC"
     );
-    let root_commit_obj = root_ro.read_commit(&root_commit).expect("read root target commit");
+    let root_commit_obj = root_ro
+        .read_commit(&root_commit)
+        .expect("read root target commit");
     assert!(
         root_ro.object_exists(&root_commit_obj.tree),
         "root target tree must survive stale-pin GC"
@@ -5142,7 +6794,13 @@ fn fork_nested_gc_helper() {
             config: Box::new(mid_cfg.clone()),
         },
     ))));
-    let fork_mid = fork_children(&service, "gc-mid-fork", &parent, &root_target, &[mid.clone()]);
+    let fork_mid = fork_children(
+        &service,
+        "gc-mid-fork",
+        &parent,
+        &root_target,
+        &[mid.clone()],
+    );
     assert!(matches!(
         fork_mid.children[0].outcome,
         ChildForkOutcome::Loaded { .. }
@@ -5266,7 +6924,9 @@ fn fork_nested_gc_helper() {
     for (name, target) in root_writer.list_refs().expect("list root refs") {
         if name != "main" && target == root_commit {
             assert!(
-                root_writer.delete_ref(&name).expect("delete root target history ref"),
+                root_writer
+                    .delete_ref(&name)
+                    .expect("delete root target history ref"),
                 "history ref {name} missing during delete"
             );
         }
@@ -5297,9 +6957,7 @@ fn fork_nested_gc_helper() {
         "unexpected GC error: {gc_refused}"
     );
 
-    let identity_json = |identity: ProcessIdentity| {
-        json!({"pid": identity.pid, "start_time_ticks": identity.start_time_ticks})
-    };
+    let identity_json = |identity: ProcessIdentity| json!({"pid": identity.pid, "start_time_ticks": identity.start_time_ticks});
     let ready = json!({
         "base_commit": hash_to_hex(&base_commit),
         "root_commit": hash_to_hex(&root_commit),

@@ -28,13 +28,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::commit::{RuntimeCompat, COMMIT_TAG};
+use crate::cow::{CowTemplate, COW_LOWER_FD};
 use crate::hash::{hash_to_hex, Hash};
 use crate::memserve;
 use crate::memsnap::{
@@ -1285,6 +1288,7 @@ pub struct FamilyServeConfig {
     pub ready_poll_ms: u64,
     pub max_log_tail_bytes: usize,
     pub stop_policy: StopPolicy,
+    pub cow_template: Option<Arc<CowTemplate>>,
 }
 
 impl FamilyServeConfig {
@@ -1297,6 +1301,7 @@ impl FamilyServeConfig {
             ready_poll_ms: 20,
             max_log_tail_bytes: MAX_FAMILY_SERVE_LOG_TAIL_BYTES,
             stop_policy: StopPolicy::default(),
+            cow_template: None,
         }
     }
 
@@ -1335,6 +1340,11 @@ impl FamilyServeConfig {
 
     pub fn with_stop_policy(mut self, policy: StopPolicy) -> Self {
         self.stop_policy = policy;
+        self
+    }
+
+    pub fn with_cow_template(mut self, template: Arc<CowTemplate>) -> Self {
+        self.cow_template = Some(template);
         self
     }
 
@@ -1439,6 +1449,32 @@ pub fn memsnap_family_serve_spec(
     }
     spec.validate().map_err(RuntimeError::from)?;
     Ok(spec)
+}
+
+pub fn memsnap_cow_family_serve_spec(
+    plan: &ForkFamilyPlan,
+    memsnap_binary: &Path,
+    log_path: &Path,
+    working_dir: Option<&Path>,
+    template: &Arc<CowTemplate>,
+) -> Result<ProcessSpec, RuntimeError> {
+    if template.manifest() != plan.identity.manifest {
+        return Err(invalid("COW family template manifest mismatch"));
+    }
+    if template.mem_size() != plan.checkpoint.mem_size() {
+        return Err(invalid("COW family template memory size mismatch"));
+    }
+    Ok(
+        memsnap_family_serve_spec(plan, memsnap_binary, log_path, working_dir)?
+            .arg("--cow")
+            .arg("--cow-lower-fd")
+            .arg(COW_LOWER_FD.to_string())
+            .arg("--cow-mem-size")
+            .arg(template.mem_size().to_string())
+            .arg("--cow-vcpus")
+            .arg(plan.checkpoint.runtime_compat().vcpus.to_string())
+            .inherit_fd(template.lower().as_raw_fd(), COW_LOWER_FD),
+    )
 }
 
 /// Per-child rollup parsed from one `SERVED_CHILD` line.
@@ -1695,6 +1731,7 @@ pub struct MemsnapFamilyServe {
     log_path: PathBuf,
     max_log_tail_bytes: usize,
     stop_policy: StopPolicy,
+    kill_on_drop: bool,
     ready: ReadyInfo,
 }
 
@@ -1880,12 +1917,22 @@ impl MemsnapFamilyServe {
             return Err(error.into());
         }
 
-        let spec = match memsnap_family_serve_spec(
+        let spec = match if let Some(template) = &config.cow_template {
+            memsnap_cow_family_serve_spec(
+                plan,
+                &config.memsnap_binary,
+                &config.log_path,
+                config.working_dir.as_deref(),
+                template,
+            )
+        } else {
+            memsnap_family_serve_spec(
             plan,
             &config.memsnap_binary,
             &config.log_path,
             config.working_dir.as_deref(),
-        ) {
+            )
+        } {
             Ok(spec) => spec,
             Err(error) => {
                 remove_created_dirs(&created_dirs);
@@ -1918,6 +1965,7 @@ impl MemsnapFamilyServe {
                     log_path: config.log_path,
                     max_log_tail_bytes: config.max_log_tail_bytes,
                     stop_policy: config.stop_policy,
+                    kill_on_drop: true,
                     ready: ReadyInfo {
                         waited_ms: 0,
                         attempts: 0,
@@ -1965,6 +2013,7 @@ impl MemsnapFamilyServe {
                 log_path: config.log_path,
                 max_log_tail_bytes: config.max_log_tail_bytes,
                 stop_policy: config.stop_policy,
+                kill_on_drop: true,
                 ready: info,
             }),
             Err(error) => {
@@ -1990,6 +2039,7 @@ impl MemsnapFamilyServe {
                         log_path: config.log_path,
                         max_log_tail_bytes: config.max_log_tail_bytes,
                         stop_policy: config.stop_policy,
+                        kill_on_drop: true,
                         ready: ReadyInfo {
                             waited_ms: 0,
                             attempts: 0,
@@ -2010,6 +2060,49 @@ impl MemsnapFamilyServe {
                 }))
             }
         }
+    }
+
+    pub fn adopt(
+        handle: ProcessHandle,
+        identity: FamilyServeIdentity,
+        child_handles: Vec<crate::sandbox_runtime::SandboxHandle>,
+        sockets: Vec<ChildSocketPair>,
+        log_path: PathBuf,
+        stop_policy: StopPolicy,
+    ) -> Result<Self, RuntimeError> {
+        let mut supervisor = ProcessSupervisor::new();
+        supervisor.adopt(handle)?;
+        let socket_paths = sockets
+            .iter()
+            .flat_map(|pair| [pair.front.clone(), pair.backend.clone()])
+            .collect();
+        Ok(Self {
+            supervisor,
+            handle,
+            identity,
+            child_handles,
+            sockets,
+            socket_paths,
+            created_dirs: Vec::new(),
+            log_path,
+            max_log_tail_bytes: MAX_FAMILY_SERVE_LOG_TAIL_BYTES,
+            stop_policy,
+            kill_on_drop: false,
+            ready: ReadyInfo {
+                waited_ms: 0,
+                attempts: 0,
+            },
+        })
+    }
+
+    pub fn activate_adopted(&mut self) -> Result<(), RuntimeError> {
+        self.supervisor.activate_adopted(self.handle)?;
+        self.kill_on_drop = true;
+        Ok(())
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.kill_on_drop
     }
 
     pub fn identity(&self) -> &FamilyServeIdentity {
@@ -2189,6 +2282,9 @@ impl std::fmt::Debug for MemsnapFamilyServe {
 
 impl Drop for MemsnapFamilyServe {
     fn drop(&mut self) {
+        if !self.kill_on_drop {
+            return;
+        }
         if self.supervisor.is_live(self.handle) {
             if let Err(error) = self
                 .supervisor

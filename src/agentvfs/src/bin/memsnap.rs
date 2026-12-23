@@ -196,26 +196,27 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agentvfs::hash::{hash_to_hex, hex_to_hash_strict, Hash, ZERO_HASH};
+use agentvfs::memserve;
+use agentvfs::memserve_fc;
 use agentvfs::memsnap::{
-    adopt_thint_record, decode_manifest, default_hash_threads, export_artifact, export_thint_record,
-    extract_tail, fetch_prefix, fetch_snapshot, join_stream, join_stream_light, load_thint,
-    split_stream_with, zero_chunk_hash, CurlSource, Manifest, Thint, MMAN_TAG, PAGE_SIZE,
+    adopt_thint_record, decode_manifest, default_hash_threads, export_artifact,
+    export_thint_record, extract_tail, fetch_prefix, fetch_snapshot, join_stream,
+    join_stream_light, load_thint, split_stream_with, zero_chunk_hash, CurlSource, Manifest, Thint,
+    MMAN_TAG, PAGE_SIZE,
 };
 use agentvfs::memsnap_fc::{
     join_firecracker_layered, parse_guest_mem_maps, parse_guest_mem_maps_va,
     split_firecracker_incremental_layered, split_firecracker_live_dirty_layered,
     split_firecracker_live_layered, split_firecracker_with, LiveSplit,
 };
+use agentvfs::memsnap_mapped::{
+    join_mapped, join_mapped_light, prefix_has_mapped_ram, sniff_config, split_mapped,
+};
 use agentvfs::memsnap_prefault::{
     decide_swap_proof, guest_smaps_path, prefault_census, prefault_max_bytes_from_env,
     prefault_proc_root, prefault_swap_floor_mib_from_env, read_guest_smaps_swap,
     read_swap_evidence, SwapProof, PREFAULT_MAX_MIB_ENV, PREFAULT_SWAP_FLOOR_MIB_ENV,
 };
-use agentvfs::memsnap_mapped::{
-    join_mapped, join_mapped_light, prefix_has_mapped_ram, sniff_config, split_mapped,
-};
-use agentvfs::memserve;
-use agentvfs::memserve_fc;
 use agentvfs::object_store::ObjectStore;
 use agentvfs::pack_store::{CompactMetaOutcome, MemStore};
 use agentvfs::{CasError, Result};
@@ -272,7 +273,9 @@ fn read_inherited_maps_fd(fd: i32) -> Result<String> {
         .read_to_end(&mut bytes)
         .map_err(CasError::Io)?;
     if bytes.len() as u64 > INHERITED_MAPS_READ_LIMIT {
-        return Err(fc_bad_usage("--maps-fd: maps text exceeds the bounded read"));
+        return Err(fc_bad_usage(
+            "--maps-fd: maps text exceeds the bounded read",
+        ));
     }
     String::from_utf8(bytes)
         .map_err(|e| fc_bad_usage(&format!("--maps-fd: non-UTF-8 maps text: {e}")))
@@ -298,7 +301,10 @@ fn load_serve_hints(
         })?,
         (None, Some(path)) => {
             let bytes = std::fs::read(path).map_err(|e| {
-                CasError::InvalidInput(format!("memsnap serve: --hints-file {}: {e}", path.display()))
+                CasError::InvalidInput(format!(
+                    "memsnap serve: --hints-file {}: {e}",
+                    path.display()
+                ))
             })?;
             adopt_thint_record(store, &bytes)?
         }
@@ -510,7 +516,9 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         (false, None, None, None) => None,
         (true, Some(pid), Some(fd), Some(size)) => {
             if pid == 0 || fd < 0 || size == 0 || size % PAGE_SIZE != 0 {
-                return Err(fc_bad_usage("--live: --pid/--memfd-fd/--mem-size out of range"));
+                return Err(fc_bad_usage(
+                    "--live: --pid/--memfd-fd/--mem-size out of range",
+                ));
             }
             Some((pid, fd, size))
         }
@@ -532,8 +540,9 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
             ))
         }
         Some("none") => ZERO_HASH,
-        Some(hex) => hex_to_hash_strict(hex)
-            .ok_or_else(|| fc_bad_usage("--fs-root: invalid hash hex"))?,
+        Some(hex) => {
+            hex_to_hash_strict(hex).ok_or_else(|| fc_bad_usage("--fs-root: invalid hash hex"))?
+        }
     };
     let parent = match parent {
         None => None,
@@ -559,7 +568,9 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         ));
     }
     if defer_land && live.is_none() {
-        return Err(fc_bad_usage("--defer-land requires --live (the two-phase live split)"));
+        return Err(fc_bad_usage(
+            "--defer-land requires --live (the two-phase live split)",
+        ));
     }
     if defer_land && !incremental {
         return Err(fc_bad_usage(
@@ -567,13 +578,16 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         ));
     }
     if defer_land && mem_file.is_some() {
-        return Err(fc_bad_usage("--defer-land is a live-split mode; --mem-file is the file source"));
+        return Err(fc_bad_usage(
+            "--defer-land is a live-split mode; --mem-file is the file source",
+        ));
     }
     let dirty_log = match &dirty_bitmap {
         None => None,
-        Some(path) => Some(std::fs::read(path).map_err(|e| {
-            CasError::InvalidInput(format!("read {}: {e}", path.display()))
-        })?),
+        Some(path) => Some(
+            std::fs::read(path)
+                .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", path.display())))?,
+        ),
     };
     let vmstate_bytes = std::fs::read(&vmstate)
         .map_err(|e| CasError::InvalidInput(format!("read {}: {e}", vmstate.display())))?;
@@ -660,10 +674,13 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
     // The file page source: present unless --live replaced it with the
     // brokered memfd (handled above).
     let f = match mem_file {
-        Some(p) => std::fs::File::open(&p).map_err(|e| {
-            CasError::InvalidInput(format!("open {}: {e}", p.display()))
-        })?,
-        None => return Err(fc_bad_usage("missing --mem-file (or --live for the memfd source)")),
+        Some(p) => std::fs::File::open(&p)
+            .map_err(|e| CasError::InvalidInput(format!("open {}: {e}", p.display())))?,
+        None => {
+            return Err(fc_bad_usage(
+                "missing --mem-file (or --live for the memfd source)",
+            ))
+        }
     };
     let mem_size = f.metadata().map_err(CasError::Io)?.len();
     let h = if incremental {
@@ -679,7 +696,14 @@ fn fc_split_cmd(args: &[String]) -> Result<()> {
         )?
     } else {
         let mut r = BufReader::new(f);
-        split_firecracker_with(&mut r, mem_size, &vmstate_bytes, fs_root, &mut store, threads)?
+        split_firecracker_with(
+            &mut r,
+            mem_size,
+            &vmstate_bytes,
+            fs_root,
+            &mut store,
+            threads,
+        )?
     };
     drop(parent_layers);
     println!("{h}");
@@ -722,17 +746,27 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
         };
         match args[i].as_str() {
             "--pid" => {
-                pid = Some(val(i)?.parse().map_err(|_| fc_bad_usage("--pid: not a number"))?);
+                pid = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--pid: not a number"))?,
+                );
                 i += 2;
             }
             "--memfd-fd" => {
-                memfd_fd =
-                    Some(val(i)?.parse().map_err(|_| fc_bad_usage("--memfd-fd: not a number"))?);
+                memfd_fd = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--memfd-fd: not a number"))?,
+                );
                 i += 2;
             }
             "--mem-size" => {
-                mem_size =
-                    Some(val(i)?.parse().map_err(|_| fc_bad_usage("--mem-size: not a number"))?);
+                mem_size = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--mem-size: not a number"))?,
+                );
                 i += 2;
             }
             "--maps-fd" => {
@@ -911,7 +945,14 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
             ))
         })?,
     };
-    let census = prefault_census(&pagemap, &memfd, &spans, mem_size, max_bytes, parent.as_deref())?;
+    let census = prefault_census(
+        &pagemap,
+        &memfd,
+        &spans,
+        mem_size,
+        max_bytes,
+        parent.as_deref(),
+    )?;
     let s = &census.stats;
     eprintln!(
         "PREFAULT-PLAN {} swap-used={}KiB guest-swap={}KiB floor={floor_mib}MiB \
@@ -932,7 +973,10 @@ fn prefault_plan_cmd(args: &[String]) -> Result<()> {
         s.bytes,
         max_bytes / (1 << 20),
     );
-    println!("{}", serde_json::to_string(&census.plan).map_err(|e| CasError::Io(e.into()))?);
+    println!(
+        "{}",
+        serde_json::to_string(&census.plan).map_err(|e| CasError::Io(e.into()))?
+    );
     Ok(())
 }
 
@@ -1141,9 +1185,13 @@ fn spawn_fc_prefetch(
         match pf_pairs {
             Some(pairs) => {
                 for (bi, bitmap) in &pairs {
-                    if let Err(e) =
-                        memserve::prefetch_hints(&pf_chunks, &pf_m.blocks[*bi], bitmap, prefetch_min_run, &mut plog)
-                    {
+                    if let Err(e) = memserve::prefetch_hints(
+                        &pf_chunks,
+                        &pf_m.blocks[*bi],
+                        bitmap,
+                        prefetch_min_run,
+                        &mut plog,
+                    ) {
                         // A hint is an optimization: the fault path re-hits any
                         // real failure loudly, so a stopped prefetch just logs.
                         plog(&format!("hint prefetch stopped: {e}"));
@@ -1153,7 +1201,9 @@ fn spawn_fc_prefetch(
                 plog("hint prefetch done");
             }
             None => {
-                if let Err(e) = memserve::prefetch_drive(&pf_chunks, prefetch_min_run, None, &mut plog) {
+                if let Err(e) =
+                    memserve::prefetch_drive(&pf_chunks, prefetch_min_run, None, &mut plog)
+                {
                     plog(&format!("prefetch stopped: {e}"));
                 }
             }
@@ -1203,7 +1253,12 @@ fn fc_serve_tail(
         // One rollup per child (1-based, pair order), aggregating that
         // child's streams. Children with no established stream print
         // zeros — the absence is the evidence.
-        let n = stats.streams.iter().map(|s| s.child).max().map_or(0, |c| c + 1);
+        let n = stats
+            .streams
+            .iter()
+            .map(|s| s.child)
+            .max()
+            .map_or(0, |c| c + 1);
         for i in 0..n {
             let (mut f, mut p, mut b, mut e) = (0u64, 0u64, 0u64, 0u64);
             for s in stats.streams.iter().filter(|s| s.child == i) {
@@ -1280,6 +1335,11 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
     let mut prefetch_all = false;
     let mut echo = false;
     let mut echo_queue = 64usize;
+    let mut cow = false;
+    let mut cow_lower_fd = None;
+    let mut cow_mem_size = None;
+    let mut cow_fc_api = None;
+    let mut cow_vcpus = 1usize;
     let mut i = 3; // args[1] = "serve", args[2] = "--firecracker"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
@@ -1353,6 +1413,36 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
                 prefetch_all = true;
                 i += 1;
             }
+            "--cow" => {
+                cow = true;
+                i += 1;
+            }
+            "--cow-lower-fd" => {
+                cow_lower_fd = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--cow-lower-fd: not a number"))?,
+                );
+                i += 2;
+            }
+            "--cow-mem-size" => {
+                cow_mem_size = Some(
+                    val(i)?
+                        .parse()
+                        .map_err(|_| fc_bad_usage("--cow-mem-size: not a number"))?,
+                );
+                i += 2;
+            }
+            "--cow-fc-api" => {
+                cow_fc_api = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--cow-vcpus" => {
+                cow_vcpus = val(i)?
+                    .parse()
+                    .map_err(|_| fc_bad_usage("--cow-vcpus: not a number"))?;
+                i += 2;
+            }
             "--echo" => {
                 echo = true;
                 i += 1;
@@ -1414,7 +1504,28 @@ fn fc_serve_cmd(args: &[String]) -> Result<()> {
         }
     }
     if echo && socks.len() == 1 {
-        return Err(fc_bad_usage("--echo requires a family serve (repeat --sock/--backend-sock)"));
+        return Err(fc_bad_usage(
+            "--echo requires a family serve (repeat --sock/--backend-sock)",
+        ));
+    }
+    if cow {
+        if assign_sock.is_some() {
+            return Err(fc_bad_usage("--cow requires eager socket pairs"));
+        }
+        let manifest = manifest
+            .as_deref()
+            .ok_or_else(|| fc_bad_usage("--cow requires --manifest"))?;
+        hex_to_hash_strict(manifest).ok_or_else(|| fc_bad_usage("--manifest: invalid hash hex"))?;
+        let lower_fd = cow_lower_fd.ok_or_else(|| fc_bad_usage("--cow requires --cow-lower-fd"))?;
+        let mem_size = cow_mem_size.ok_or_else(|| fc_bad_usage("--cow requires --cow-mem-size"))?;
+        let default_fc_api = cow_fc_api.unwrap_or_default();
+        let fc_apis: Vec<&Path> = socks.iter().map(|_| default_fc_api.as_path()).collect();
+        let pairs: Vec<(PathBuf, PathBuf)> = socks
+            .iter()
+            .cloned()
+            .zip(backend_socks.iter().cloned())
+            .collect();
+        return agentvfs::cow::serve_cow_family(lower_fd, mem_size, &fc_apis, cow_vcpus, &pairs);
     }
     let mut log = |line: &str| eprintln!("memsnap serve: {line}");
     // The two manifest modes: --manifest up front (the Phase 9d behavior —
@@ -1624,15 +1735,22 @@ fn fc_serve_deferred(
         let _ = w.flush();
         e
     };
-    let assign = match memserve::read_ctl_line(&mut cr).and_then(|l| memserve_fc::FcAssign::parse(&l)) {
+    let assign =
+        match memserve::read_ctl_line(&mut cr).and_then(|l| memserve_fc::FcAssign::parse(&l)) {
         Ok(a) => a,
         Err(e) => return Err(reply_err(&mut cw, e)),
     };
     if assign.prefault && assign.hints.is_none() && assign.hints_file.is_none() {
-        return Err(reply_err(&mut cw, fc_bad_usage("assign.prefault requires hints or hints_file")));
+        return Err(reply_err(
+            &mut cw,
+            fc_bad_usage("assign.prefault requires hints or hints_file"),
+        ));
     }
     let Some(mhash) = hex_to_hash_strict(&assign.manifest) else {
-        return Err(reply_err(&mut cw, fc_bad_usage("assign.manifest: invalid hash hex")));
+        return Err(reply_err(
+            &mut cw,
+            fc_bad_usage("assign.manifest: invalid hash hex"),
+        ));
     };
     let built = fc_resolve(
         &store,
@@ -1665,7 +1783,10 @@ fn fc_serve_deferred(
     let _ = cw.flush();
     // A handshake that beat the assign has been parked in the kernel
     // backlog since its connect; say so, then serve it like any other.
-    for (listener, role) in [(&front_listener, "firecracker"), (&back_listener, "backend")] {
+    for (listener, role) in [
+        (&front_listener, "firecracker"),
+        (&back_listener, "backend"),
+    ] {
         if memserve_fc::accept_pending(listener) {
             log(&format!(
                 "{role} handshake arrived before the assign; processing now that the manifest is resolved"
@@ -1844,7 +1965,13 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         // Pre-warm: manifest + tail eagerly (the serve cannot map one
         // fault without the manifest); chunks lazily, on fault.
         let (m, area, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
-        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
+        let hints = load_serve_hints(
+            &mut store,
+            hints_hex.as_deref(),
+            hints_file.as_deref(),
+            &mhash,
+            &m,
+        )?;
         log(&format!(
             "pre-warm: manifest+tail (fetched {} present {} bytes {})",
             pre.records_fetched, pre.already_present, pre.bytes_fetched
@@ -1867,8 +1994,19 @@ fn serve_cmd(args: &[String]) -> Result<()> {
         }
         let mut store = MemStore::open(&root)?;
         let m = memserve::load_manifest(&store, &mhash)?;
-        let hints = load_serve_hints(&mut store, hints_hex.as_deref(), hints_file.as_deref(), &mhash, &m)?;
-        (m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None, hints)
+        let hints = load_serve_hints(
+            &mut store,
+            hints_hex.as_deref(),
+            hints_file.as_deref(),
+            &mhash,
+            &m,
+        )?;
+        (
+            m,
+            memserve::shared_chunks(memserve::LocalChunks::new(store)),
+            None,
+            hints,
+        )
     };
     let opts = memserve::ServeChildOpts {
         readahead,
@@ -1890,7 +2028,9 @@ fn serve_cmd(args: &[String]) -> Result<()> {
     )?;
     println!(
         "SERVED faults={} pages={} bytes={} extents={}",
-        outcome.stats.faults, outcome.stats.pages_served, outcome.stats.bytes_served,
+        outcome.stats.faults,
+        outcome.stats.pages_served,
+        outcome.stats.bytes_served,
         outcome.stats.extents_served
     );
     let th = memserve::write_thint(&chunks, &m, &mhash, &outcome.touched)?;
@@ -1906,7 +2046,11 @@ fn serve_cmd(args: &[String]) -> Result<()> {
 /// on the ctl connection (best effort — the pool manager may be gone),
 /// kill the registered-but-unserved child, and propagate the error (the
 /// process then exits nonzero).
-fn pool_die(w: Option<&mut UnixStream>, prefix: &mut memserve::ServePrefix, e: CasError) -> CasError {
+fn pool_die(
+    w: Option<&mut UnixStream>,
+    prefix: &mut memserve::ServePrefix,
+    e: CasError,
+) -> CasError {
     if let Some(w) = w {
         let line = memserve::pool_reply_err(&e.to_string());
         let _ = w.write_all(line.as_bytes());
@@ -2053,7 +2197,8 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
     // Pool phase c: the assign. Everything up to the serve loop validates
     // loud — the child has been registered-but-unserved since the prefix,
     // so an assign that can't serve must kill it, never stall it.
-    let assign = match memserve::read_ctl_line(&mut cr).and_then(|l| memserve::PoolAssign::parse(&l)) {
+    let assign =
+        match memserve::read_ctl_line(&mut cr).and_then(|l| memserve::PoolAssign::parse(&l)) {
         Ok(a) => a,
         Err(e) => return Err(pool_die(Some(&mut cw), &mut prefix, e)),
     };
@@ -2113,8 +2258,13 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
             // Pre-warm: manifest + tail eagerly (the serve cannot map one
             // fault without the manifest); chunks lazily, on fault.
             let (m, area, pre) = fetch_prefix(&mhash, name, &src, &mut store)?;
-            let hints =
-                load_serve_hints(&mut store, assign.hints.as_deref(), assign.hints_file.as_deref(), &mhash, &m)?;
+            let hints = load_serve_hints(
+                &mut store,
+                assign.hints.as_deref(),
+                assign.hints_file.as_deref(),
+                &mhash,
+                &m,
+            )?;
             log(&format!(
                 "pre-warm: manifest+tail (fetched {} present {} bytes {})",
                 pre.records_fetched, pre.already_present, pre.bytes_fetched
@@ -2134,9 +2284,19 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
         } else {
             let mut store = MemStore::open(&assign.store)?;
             let m = memserve::load_manifest(&store, &mhash)?;
-            let hints =
-                load_serve_hints(&mut store, assign.hints.as_deref(), assign.hints_file.as_deref(), &mhash, &m)?;
-            Ok((m, memserve::shared_chunks(memserve::LocalChunks::new(store)), None, hints))
+            let hints = load_serve_hints(
+                &mut store,
+                assign.hints.as_deref(),
+                assign.hints_file.as_deref(),
+                &mhash,
+                &m,
+            )?;
+            Ok((
+                m,
+                memserve::shared_chunks(memserve::LocalChunks::new(store)),
+                None,
+                hints,
+            ))
         }
     })();
     let (m, chunks, fetch_stats, hints) = match built {
@@ -2144,7 +2304,11 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
         Err(e) => return Err(pool_die(Some(&mut cw), &mut prefix, e)),
     };
 
-    let Some(blk) = m.blocks.iter().find(|b| b.name == assign.lazy_block.as_bytes()) else {
+    let Some(blk) = m
+        .blocks
+        .iter()
+        .find(|b| b.name == assign.lazy_block.as_bytes())
+    else {
         return Err(pool_die(
             Some(&mut cw),
             &mut prefix,
@@ -2239,7 +2403,9 @@ fn serve_pool_cmd(args: &[String]) -> Result<()> {
     };
     println!(
         "SERVED faults={} pages={} bytes={} extents={}",
-        outcome.stats.faults, outcome.stats.pages_served, outcome.stats.bytes_served,
+        outcome.stats.faults,
+        outcome.stats.pages_served,
+        outcome.stats.bytes_served,
         outcome.stats.extents_served
     );
     let th = memserve::write_thint(&chunks, &m, &mhash, &outcome.touched)?;
@@ -2267,14 +2433,14 @@ fn split_cmd(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--hash-threads" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| CasError::InvalidInput("memsnap split: flag missing its value".into()))?;
-                threads = v
-                    .parse()
-                    .ok()
-                    .filter(|n| *n >= 1)
-                    .ok_or_else(|| CasError::InvalidInput("memsnap split: --hash-threads wants a number >= 1".into()))?;
+                let v = args.get(i + 1).ok_or_else(|| {
+                    CasError::InvalidInput("memsnap split: flag missing its value".into())
+                })?;
+                threads = v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                    CasError::InvalidInput(
+                        "memsnap split: --hash-threads wants a number >= 1".into(),
+                    )
+                })?;
                 i += 2;
             }
             other => {
@@ -2365,8 +2531,9 @@ fn join_cmd(args: &[String]) -> Result<()> {
     while i < args.len() {
         let a = args[i].as_str();
         let val = |i: usize| -> Result<&String> {
-            args.get(i + 1)
-                .ok_or_else(|| CasError::InvalidInput("memsnap join: flag missing its value".into()))
+            args.get(i + 1).ok_or_else(|| {
+                CasError::InvalidInput("memsnap join: flag missing its value".into())
+            })
         };
         match a {
             "--light" => {
@@ -2441,7 +2608,8 @@ fn compact_meta_cmd(args: &[String]) -> Result<()> {
     let mut i = 2; // args[1] = "compact-meta"
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
-            args.get(i + 1).ok_or_else(|| cm_bad_usage("flag missing its value"))
+            args.get(i + 1)
+                .ok_or_else(|| cm_bad_usage("flag missing its value"))
         };
         match args[i].as_str() {
             "--store" => {
@@ -2492,8 +2660,9 @@ fn bundle_export_cmd(args: &[String]) -> Result<()> {
         Some(slice) => [slice[0].as_str(), slice[1].as_str(), slice[2].as_str()],
         None => usage(),
     };
-    let root_hash = hex_to_hash_strict(commit_hex)
-        .ok_or_else(|| CasError::InvalidInput("memsnap bundle-export: invalid commit hash hex".into()))?;
+    let root_hash = hex_to_hash_strict(commit_hex).ok_or_else(|| {
+        CasError::InvalidInput("memsnap bundle-export: invalid commit hash hex".into())
+    })?;
     let out = std::fs::File::create(out_path)
         .map_err(|e| CasError::InvalidInput(format!("create {out_path}: {e}")))?;
     let mut w = BufWriter::new(out);
@@ -2502,7 +2671,10 @@ fn bundle_export_cmd(args: &[String]) -> Result<()> {
     let outcome = agentvfs::transfer::export_commit_bundle(&store, &mem, &root_hash, &mut w)?;
     println!(
         "BUNDLE bytes={} fs_objects={} mem_records={} refs={}",
-        outcome.bundle_bytes, outcome.fs.stats.objects, outcome.mem_records, outcome.runtime_refs.len()
+        outcome.bundle_bytes,
+        outcome.fs.stats.objects,
+        outcome.mem_records,
+        outcome.runtime_refs.len()
     );
     Ok(())
 }
@@ -2520,14 +2692,17 @@ fn bundle_fetch_cmd(args: &[String]) -> Result<()> {
     let mut i = 2;
     while i < args.len() {
         let val = |i: usize| -> Result<&String> {
-            args.get(i + 1)
-                .ok_or_else(|| CasError::InvalidInput("memsnap bundle-fetch: flag missing its value".into()))
+            args.get(i + 1).ok_or_else(|| {
+                CasError::InvalidInput("memsnap bundle-fetch: flag missing its value".into())
+            })
         };
         match args[i].as_str() {
             "--expected-old" => {
                 let v = val(i)?.clone();
                 expected_old = Some(hex_to_hash_strict(&v).ok_or_else(|| {
-                    CasError::InvalidInput("memsnap bundle-fetch: --expected-old: invalid hash hex".into())
+                    CasError::InvalidInput(
+                        "memsnap bundle-fetch: --expected-old: invalid hash hex".into(),
+                    )
                 })?);
                 i += 2;
             }
@@ -2551,8 +2726,9 @@ fn bundle_fetch_cmd(args: &[String]) -> Result<()> {
         [a, b, c, d] => [*a, *b, *c, *d],
         _ => usage(),
     };
-    let root_hash = hex_to_hash_strict(commit_hex)
-        .ok_or_else(|| CasError::InvalidInput("memsnap bundle-fetch: invalid commit hash hex".into()))?;
+    let root_hash = hex_to_hash_strict(commit_hex).ok_or_else(|| {
+        CasError::InvalidInput("memsnap bundle-fetch: invalid commit hash hex".into())
+    })?;
     let store = ObjectStore::new_pack(Path::new(root));
     let mut mem = MemStore::open(Path::new(root))?;
     // The fetch appends records: hold the p70 append epoch so this
@@ -2667,10 +2843,9 @@ fn main() -> ExitCode {
     if args.len() < 2 {
         usage();
     }
-    let result = match args[1].as_str() {        "split" if args.len() > 2 && args[2] == "--firecracker" => fc_split_cmd(&args),
-        "prefault-plan" if args.len() > 2 && args[2] == "--firecracker" => {
-            prefault_plan_cmd(&args)
-        }
+    let result = match args[1].as_str() {
+        "split" if args.len() > 2 && args[2] == "--firecracker" => fc_split_cmd(&args),
+        "prefault-plan" if args.len() > 2 && args[2] == "--firecracker" => prefault_plan_cmd(&args),
         "join" if args.len() > 2 && args[2] == "--firecracker" => fc_join_cmd(&args),
         "split" => split_cmd(&args),
         "join" => join_cmd(&args),
@@ -2842,9 +3017,17 @@ mod tests {
     #[test]
     fn dirty_bitmap_requires_live() {
         let e = run(&[
-            "split", "--firecracker", "--dirty-bitmap", "/tmp/dirty.json",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none", "--incremental",
+            "split",
+            "--firecracker",
+            "--dirty-bitmap",
+            "/tmp/dirty.json",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
+            "--incremental",
         ]);
         assert!(e.contains("--dirty-bitmap requires --live"), "{e}");
     }
@@ -2852,11 +3035,23 @@ mod tests {
     #[test]
     fn dirty_bitmap_requires_incremental() {
         let e = run(&[
-            "split", "--firecracker", "--live", "--pid", "1",
-            "--memfd-fd", "3", "--mem-size", "4096",
-            "--dirty-bitmap", "/tmp/dirty.json",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none",
+            "split",
+            "--firecracker",
+            "--live",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
+            "--dirty-bitmap",
+            "/tmp/dirty.json",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
         ]);
         assert!(e.contains("--dirty-bitmap requires --incremental"), "{e}");
     }
@@ -2864,22 +3059,50 @@ mod tests {
     #[test]
     fn dirty_bitmap_requires_parent_manifest() {
         let e = run(&[
-            "split", "--firecracker", "--live", "--pid", "1",
-            "--memfd-fd", "3", "--mem-size", "4096",
-            "--dirty-bitmap", "/tmp/dirty.json",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none", "--incremental",
+            "split",
+            "--firecracker",
+            "--live",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
+            "--dirty-bitmap",
+            "/tmp/dirty.json",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
+            "--incremental",
         ]);
-        assert!(e.contains("--dirty-bitmap requires --parent-manifest"), "{e}");
+        assert!(
+            e.contains("--dirty-bitmap requires --parent-manifest"),
+            "{e}"
+        );
     }
 
     #[test]
     fn dirty_bitmap_requires_its_value() {
         let e = run(&[
-            "split", "--firecracker", "--live", "--pid", "1",
-            "--memfd-fd", "3", "--mem-size", "4096",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none", "--dirty-bitmap",
+            "split",
+            "--firecracker",
+            "--live",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
+            "--dirty-bitmap",
         ]);
         assert!(e.contains("flag missing its value"), "{e}");
     }
@@ -2888,22 +3111,43 @@ mod tests {
     fn parent_manifest_still_requires_incremental() {
         // the pre-existing rule is unchanged by the new flag
         let e = run(&[
-            "split", "--firecracker", "--live", "--pid", "1",
-            "--memfd-fd", "3", "--mem-size", "4096",
+            "split",
+            "--firecracker",
+            "--live",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
             "--parent-manifest",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
         ]);
-        assert!(e.contains("--parent-manifest requires --incremental"), "{e}");
+        assert!(
+            e.contains("--parent-manifest requires --incremental"),
+            "{e}"
+        );
     }
 
     #[test]
     fn defer_land_requires_live() {
         let e = run(&[
-            "split", "--firecracker", "--defer-land",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none", "--incremental",
+            "split",
+            "--firecracker",
+            "--defer-land",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
+            "--incremental",
         ]);
         assert!(e.contains("--defer-land requires --live"), "{e}");
     }
@@ -2911,10 +3155,22 @@ mod tests {
     #[test]
     fn defer_land_requires_incremental() {
         let e = run(&[
-            "split", "--firecracker", "--live", "--pid", "1",
-            "--memfd-fd", "3", "--mem-size", "4096", "--defer-land",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none",
+            "split",
+            "--firecracker",
+            "--live",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
+            "--defer-land",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
         ]);
         assert!(e.contains("--defer-land requires --incremental"), "{e}");
     }
@@ -2922,9 +3178,17 @@ mod tests {
     #[test]
     fn maps_fd_requires_live() {
         let e = run(&[
-            "split", "--firecracker", "--maps-fd", "3",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none", "--incremental",
+            "split",
+            "--firecracker",
+            "--maps-fd",
+            "3",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
+            "--incremental",
         ]);
         assert!(e.contains("--maps-fd requires --live"), "{e}");
     }
@@ -2932,10 +3196,23 @@ mod tests {
     #[test]
     fn maps_fd_requires_its_value() {
         let e = run(&[
-            "split", "--firecracker", "--live", "--pid", "1",
-            "--memfd-fd", "3", "--mem-size", "4096",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none", "--incremental", "--maps-fd",
+            "split",
+            "--firecracker",
+            "--live",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
+            "--incremental",
+            "--maps-fd",
         ]);
         assert!(e.contains("flag missing its value"), "{e}");
     }
@@ -2943,11 +3220,25 @@ mod tests {
     #[test]
     fn defer_land_rejects_the_mem_file_source() {
         let e = run(&[
-            "split", "--firecracker", "--live", "--pid", "1",
-            "--memfd-fd", "3", "--mem-size", "4096", "--defer-land",
-            "--mem-file", "/tmp/mem",
-            "--vmstate", "/tmp/vmstate", "--store", "/tmp/store",
-            "--fs-root", "none", "--incremental",
+            "split",
+            "--firecracker",
+            "--live",
+            "--pid",
+            "1",
+            "--memfd-fd",
+            "3",
+            "--mem-size",
+            "4096",
+            "--defer-land",
+            "--mem-file",
+            "/tmp/mem",
+            "--vmstate",
+            "/tmp/vmstate",
+            "--store",
+            "/tmp/store",
+            "--fs-root",
+            "none",
+            "--incremental",
         ]);
         assert!(e.contains("--defer-land is a live-split mode"), "{e}");
     }

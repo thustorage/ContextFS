@@ -325,6 +325,8 @@ pub struct PackStore {
 struct SyncState {
     /// Every append with a sequence at or below this is durable.
     synced_seq: u64,
+    /// The data file identity and length covered by the last successful batch.
+    synced_data: Option<(u64, u64, u64)>,
     /// A batch is running; other callers wait instead of starting one.
     syncing: bool,
     /// A batch failed: the store refuses every further mutation.
@@ -2793,8 +2795,9 @@ impl PackStore {
                 continue;
             }
             st.syncing = true;
+            let synced_data = st.synced_data;
             drop(st);
-            let batch = (|| -> Result<u64> {
+            let batch = (|| -> Result<(u64, (u64, u64, u64))> {
                 let ap_lk = self
                     .append
                     .lock()
@@ -2806,14 +2809,19 @@ impl PackStore {
                     .write_seq
                     .load(std::sync::atomic::Ordering::SeqCst)
                     .max(seq);
-                #[cfg(test)]
-                crate::sync_seam::note(crate::sync_seam::SyncKind::PackData);
-                ap.data.sync_data().map_err(|e| {
-                    CasError::Io(std::io::Error::new(
-                        e.kind(),
-                        "failed to fsync pack data file (group commit)",
-                    ))
-                })?;
+                let metadata = ap.data.metadata().map_err(CasError::Io)?;
+                use std::os::unix::fs::MetadataExt;
+                let data_extent = (metadata.dev(), metadata.ino(), metadata.len());
+                if synced_data != Some(data_extent) {
+                    #[cfg(test)]
+                    crate::sync_seam::note(crate::sync_seam::SyncKind::PackData);
+                    ap.data.sync_data().map_err(|e| {
+                        CasError::Io(std::io::Error::new(
+                            e.kind(),
+                            "failed to fsync pack data file (group commit)",
+                        ))
+                    })?;
+                }
                 #[cfg(test)]
                 crate::sync_seam::note(crate::sync_seam::SyncKind::PackMeta);
                 ap.meta.sync_data().map_err(|e| {
@@ -2822,14 +2830,17 @@ impl PackStore {
                         "failed to fsync pack metadata file (group commit)",
                     ))
                 })?;
-                Ok(target)
+                Ok((target, data_extent))
             })();
             let mut st = self
                 .sync_state
                 .lock()
                 .map_err(|_| lock_poisoned("pack sync"))?;
             match &batch {
-                Ok(target) => st.synced_seq = st.synced_seq.max(*target),
+                Ok((target, data_extent)) => {
+                    st.synced_seq = st.synced_seq.max(*target);
+                    st.synced_data = Some(*data_extent);
+                }
                 Err(_) => st.failed = true,
             }
             st.syncing = false;
@@ -5980,6 +5991,19 @@ mod tests {
     //! stale-table reopen, tail replay, torn-table recovery, snap
     //! migration — lives in tests/pack_store.rs with the crash1-10 drills.
     use super::*;
+
+    #[test]
+    fn ref_only_group_commit_skips_already_synced_data_extent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::object_store::ObjectStore::new_pack(&tmp.path().join("store"));
+        store.init_layout().unwrap();
+        store.write_ref("main", &Hash([0x11; 32])).unwrap();
+
+        crate::sync_seam::reset();
+        store.write_ref("main", &Hash([0x22; 32])).unwrap();
+        assert_eq!(crate::sync_seam::count(crate::sync_seam::SyncKind::PackData), 0);
+        assert_eq!(crate::sync_seam::count(crate::sync_seam::SyncKind::PackMeta), 1);
+    }
 
     #[test]
     fn pending_snapshot_does_not_wait_for_pack_sync() {

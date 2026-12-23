@@ -4,15 +4,16 @@ use std::sync::Arc;
 use agentvfs::hash::Hash;
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{RuntimeService, RuntimeServiceConfig};
 use agentvfs::sandbox_runtime::{
-    CasTruth, OperationBody, PublishedCheckpoint, RuntimeError, SandboxState,
+    CasTruth, CheckpointRef, OperationBody, PublishedCheckpoint, ResumeMode, RuntimeError,
+    SandboxState,
 };
 use agentvfs::sandbox_runtime_process::{
     ProcessError, ProcessStateRecord, ProcessStateStore, RuntimeLease,
 };
 
 use crate::common::{
-    create_request, expect_checkpoint, expect_error, expect_ok, expect_recovery, expect_status,
-    fs_only_config, handle, request, serial_guard, CallKind, TestBackend, TestDir,
+    create_request, expect_checkpoint, expect_error, expect_ok, expect_recovery, expect_rollback,
+    expect_status, fs_only_config, handle, request, serial_guard, CallKind, TestBackend, TestDir,
 };
 
 fn service_dir(dir: &TestDir) -> PathBuf {
@@ -375,4 +376,76 @@ fn runtime_service_lease_refuses_a_second_live_instance() {
     );
     let direct_lease = RuntimeLease::acquire_in_dir(&dir.join("lease-dir"), "probe");
     assert!(direct_lease.is_ok());
+}
+
+#[test]
+fn restart_replays_inplace_rollback_before_cas_recovery() {
+    let _guard = serial_guard();
+    let dir = TestDir::new("rb-replay");
+    let config = fs_only_config(&dir);
+    let backend1 = Arc::new(TestBackend::new());
+    let service1 = open_service(&dir, backend1);
+    let sb = handle("sb-rb-replay", 1);
+    expect_ok(service1.handle_request(create_request("j-create", &sb, &config)));
+    expect_ok(service1.handle_request(request("j-start", &sb, OperationBody::Start)));
+    let checkpoint_a = expect_checkpoint(expect_ok(service1.handle_request(request(
+        "j-checkpoint-a",
+        &sb,
+        OperationBody::Checkpoint,
+    ))));
+    let commit_a = checkpoint_a.commit.unwrap();
+    let checkpoint_b = expect_checkpoint(expect_ok(service1.handle_request(request(
+        "j-checkpoint-b",
+        &sb,
+        OperationBody::Checkpoint,
+    ))));
+    let commit_b = checkpoint_b.commit.unwrap();
+    let target_a = CheckpointRef {
+        commit: commit_a,
+        manifest: None,
+        generation: 1,
+    };
+    let rollback_request = request(
+        "j-rollback-a",
+        &sb,
+        OperationBody::Rollback {
+            target: target_a,
+            mode: ResumeMode::Inplace,
+        },
+    );
+    let rollback = expect_rollback(expect_ok(service1.handle_request(rollback_request.clone())));
+    drop(service1);
+
+    let backend2 = Arc::new(TestBackend::new());
+    backend2.set_cas_truth(CasTruth {
+        branch: "main".into(),
+        head: Some(commit_a),
+        published: vec![PublishedCheckpoint {
+            commit: commit_a,
+            tree: checkpoint_a.tree_root,
+            manifest: None,
+            manifest_depth: None,
+            runtime_snapshot_ref: None,
+            runtime_compat: None,
+        }],
+        durable_manifests: Vec::new(),
+    });
+    let service2 = open_service(&dir, backend2.clone());
+    let replayed = expect_rollback(expect_ok(service2.handle_request(rollback_request)));
+    assert_eq!(replayed, rollback);
+    assert_eq!(backend2.call_count(CallKind::Rollback), 0);
+
+    let report = expect_recovery(expect_ok(service2.handle_request(request(
+        "j-recover",
+        &sb,
+        OperationBody::Recover,
+    ))));
+    assert_eq!(report.head, Some(commit_a));
+    assert_eq!(report.orphaned_commits, vec![commit_b]);
+    let status = expect_status(expect_ok(service2.handle_request(request(
+        "j-status",
+        &sb,
+        OperationBody::Status,
+    ))));
+    assert_eq!(status.last_published.unwrap().commit, commit_a);
 }

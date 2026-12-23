@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -2494,10 +2494,99 @@ fn parse_hash_hex(hex: &str, label: &str) -> Result<Hash, RuntimeError> {
 // Guest serial log reader and control protocol
 // ---------------------------------------------------------------------------
 
+struct GuestLogWatcher {
+    fd: OwnedFd,
+}
+
+impl GuestLogWatcher {
+    fn new(path: &Path) -> io::Result<Self> {
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let path = CString::new(directory.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mask = libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
+        if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    fn wait(&self, timeout: Duration) -> io::Result<()> {
+        let mut pollfd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            return Ok(());
+        }
+        if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::other(format!(
+                "guest log watch poll revents={}",
+                pollfd.revents
+            )));
+        }
+        let mut events = [0u8; 4096];
+        loop {
+            let read = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    events.as_mut_ptr().cast(),
+                    events.len(),
+                )
+            };
+            if read > 0 {
+                continue;
+            }
+            if read == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() == io::ErrorKind::WouldBlock {
+                break;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+fn wait_for_guest_log_event(
+    watcher: Option<&GuestLogWatcher>,
+    path: &Path,
+    timeout: Duration,
+) -> Result<(), RuntimeError> {
+    if let Some(watcher) = watcher {
+        return watcher
+            .wait(timeout)
+            .map_err(|error| state_io(path, "wait for guest log event", error));
+    }
+    std::thread::sleep(timeout.min(Duration::from_millis(20)));
+    Ok(())
+}
+
 struct GuestLogReader {
     path: PathBuf,
     offset: u64,
     pending: Vec<u8>,
+    file: Option<File>,
+    watcher: Option<GuestLogWatcher>,
 }
 
 impl GuestLogReader {
@@ -2506,7 +2595,16 @@ impl GuestLogReader {
             path,
             offset: 0,
             pending: Vec::new(),
+            file: None,
+            watcher: None,
         }
+    }
+
+    fn reset_path(&mut self, path: PathBuf) {
+        self.path = path;
+        self.offset = 0;
+        self.pending.clear();
+        self.file = None;
     }
 
     fn skip_to_end(&mut self) {
@@ -2523,11 +2621,14 @@ impl GuestLogReader {
     }
 
     fn poll_lines_with_offsets(&mut self) -> Result<Vec<(String, u64)>, RuntimeError> {
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(state_io(&self.path, "open guest log", error)),
-        };
+        if self.file.is_none() {
+            self.file = match File::open(&self.path) {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(state_io(&self.path, "open guest log", error)),
+            };
+        }
+        let file = self.file.as_mut().expect("guest log file initialized");
         let length = file
             .metadata()
             .map_err(|error| state_io(&self.path, "stat guest log", error))?
@@ -4052,6 +4153,9 @@ impl SandboxRuntime {
     }
 
     fn wait_guest_drain(&mut self, seq: u64, timeout_ms: u64) -> Result<(), RuntimeError> {
+        if self.guest_reader.watcher.is_none() {
+            self.guest_reader.watcher = GuestLogWatcher::new(&self.guest_reader.path).ok();
+        }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
         loop {
             self.ensure_firecracker_alive()?;
@@ -4076,7 +4180,11 @@ impl SandboxRuntime {
                     ),
                 });
             }
-            std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+            wait_for_guest_log_event(
+                self.guest_reader.watcher.as_ref(),
+                &self.guest_reader.path,
+                deadline - now,
+            )?;
         }
     }
 
@@ -4087,6 +4195,9 @@ impl SandboxRuntime {
         timeout_ms: u64,
     ) -> Result<(), RuntimeError> {
         self.write_guest_line(line, timeout_ms.min(5_000))?;
+        if self.guest_reader.watcher.is_none() {
+            self.guest_reader.watcher = GuestLogWatcher::new(&self.guest_reader.path).ok();
+        }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
         loop {
             self.ensure_firecracker_alive()?;
@@ -4114,7 +4225,11 @@ impl SandboxRuntime {
                     detail: format!("guest did not acknowledge GO seq={seq} within {timeout_ms}ms"),
                 });
             }
-            std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+            wait_for_guest_log_event(
+                self.guest_reader.watcher.as_ref(),
+                &self.guest_reader.path,
+                deadline - now,
+            )?;
         }
     }
 
@@ -8294,7 +8409,7 @@ impl FirecrackerBackend {
                     ),
                 });
             }
-            runtime.guest_reader = GuestLogReader::new(runtime.guest_log.clone());
+            runtime.guest_reader.reset_path(runtime.guest_log.clone());
             runtime.guest_reader.skip_to_end();
             let resume_started = Instant::now();
             fc_call_empty(
@@ -9434,7 +9549,7 @@ impl FirecrackerBackend {
             timings.repin_us = elapsed_us(repin_started);
             runtime.snapshot_loaded = true;
             }
-            runtime.guest_reader = GuestLogReader::new(runtime.guest_log.clone());
+            runtime.guest_reader.reset_path(runtime.guest_log.clone());
             runtime.guest_reader.skip_to_end();
             if !preload_only {
                 let resume_started = Instant::now();
@@ -10484,7 +10599,8 @@ impl FirecrackerBackend {
             runtime.vm_paused = false;
             runtime.capture_seq = 0;
             runtime.retained_capture = None;
-            runtime.guest_reader = GuestLogReader::new(runtime.guest_log.clone());
+            let guest_log = runtime.guest_log.clone();
+            runtime.guest_reader.reset_path(guest_log);
             runtime.guest_reader.skip_to_end();
             let (processes_running, processes) = runtime.process_records(paths)?;
             if !processes_running {
@@ -11824,7 +11940,7 @@ impl SandboxBackend for FirecrackerBackend {
             cleanup_failed_start(&mut runtime, config, paths, &media);
             return Err(error);
         }
-        runtime.guest_reader = GuestLogReader::new(media.guest_log.clone());
+        runtime.guest_reader.reset_path(media.guest_log.clone());
         runtime.guest_reader.skip_to_end();
         runtime.started = true;
         runtime.capture_seq = 0;
@@ -12187,20 +12303,27 @@ impl SandboxBackend for FirecrackerBackend {
             {
                 return Err(invalid("fs_only rollback response is missing delta.ops"));
             }
-            let status = fetch_nydusd_status(
-                &paths.nydusd_api_socket,
-                operation_timeout,
-                "rollback-status",
-            )?;
-            if status.branch != config.branch
-                || status.commit.as_deref() != Some(commit_hex.as_str())
-            {
-                return Err(invalid(format!(
-                    "nydusd status after rollback mismatch: branch={:?} commit={:?}, expected branch={:?} commit={commit_hex}",
-                    status.branch, status.commit, config.branch
-                )));
+            let status = if config.mem.is_live_deferred() {
+                Some(fetch_nydusd_status(
+                    &paths.nydusd_api_socket,
+                    operation_timeout,
+                    "rollback-status",
+                )?)
+            } else {
+                None
+            };
+            if let Some(status) = status.as_ref() {
+                if status.branch != config.branch
+                    || status.commit.as_deref() != Some(commit_hex.as_str())
+                {
+                    return Err(invalid(format!(
+                        "nydusd status after rollback mismatch: branch={:?} commit={:?}, expected branch={:?} commit={commit_hex}",
+                        status.branch, status.commit, config.branch
+                    )));
+                }
             }
             if let Some((manifest, tree)) = live_target {
+                let status = status.as_ref().expect("live rollback status");
                 let manifest_hex = hash_to_hex(&manifest);
                 let tree_hex = hash_to_hex(&tree);
                 if status.runtime_snapshot_ref.as_deref() != Some(manifest_hex.as_str()) {
@@ -13374,7 +13497,7 @@ mod tests {
             media.firecracker_log.clone(),
             media.fifo.clone(),
         );
-        runtime.guest_reader = GuestLogReader::new(media.guest_log.clone());
+        runtime.guest_reader.reset_path(media.guest_log.clone());
         runtime.guest_reader.skip_to_end();
         let spec = ProcessSpec::new("/bin/sleep")
             .arg("30")

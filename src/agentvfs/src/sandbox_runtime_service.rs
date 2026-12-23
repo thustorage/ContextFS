@@ -813,6 +813,19 @@ impl SandboxInner {
     }
 }
 
+fn same_persisted_slot(before: &SandboxInner, next: &SandboxInner) -> bool {
+    before.state == next.state
+        && before.config == next.config
+        && before.last_published == next.last_published
+        && before.cached_head == next.cached_head
+        && before.cached_receipt == next.cached_receipt
+        && before.processes == next.processes
+        && before.pending == next.pending
+        && before.boundaries_blocked == next.boundaries_blocked
+        && before.memory_base == next.memory_base
+        && before.parent_store_layers == next.parent_store_layers
+}
+
 struct SandboxSlot {
     handle: SandboxHandle,
     slot_dir: PathBuf,
@@ -1301,14 +1314,16 @@ fn commit_operation_with_policy(
         }
         return Err(RuntimeError::from(error));
     }
-    if let Err(error) = persist_slot(slot, &next) {
-        restore_file_backup(&op_backup);
-        if keep_failed_after_backend {
-            preserve_failed_after_backend(slot, &next);
-        } else {
-            rollback_inner(slot, before);
+    if !same_persisted_slot(before, &next) {
+        if let Err(error) = persist_slot(slot, &next) {
+            restore_file_backup(&op_backup);
+            if keep_failed_after_backend {
+                preserve_failed_after_backend(slot, &next);
+            } else {
+                rollback_inner(slot, before);
+            }
+            return Err(RuntimeError::from(error));
         }
-        return Err(RuntimeError::from(error));
     }
     let mut inner = lock_unpoisoned(&slot.inner);
     *inner = next;
@@ -1324,6 +1339,34 @@ fn commit_operation(
     record: RecordedOperation,
 ) -> Result<(), RuntimeError> {
     commit_operation_with_policy(slot, before, next, op_id, existing_records, record, false)
+}
+
+fn commit_rebuildable_operation(
+    slot: &SandboxSlot,
+    before: &SandboxInner,
+    next: SandboxInner,
+    op_id: &OperationId,
+    existing_records: &[RecordedOperation],
+    record: RecordedOperation,
+) -> Result<(), RuntimeError> {
+    let op_path = operation_record_path(slot, op_id);
+    let op_backup = match capture_file_backup(&op_path) {
+        Ok(backup) => backup,
+        Err(error) => {
+            rollback_inner(slot, before);
+            return Err(RuntimeError::from(error));
+        }
+    };
+    let mut records = existing_records.to_vec();
+    records.push(record);
+    if let Err(error) = write_operation_record(slot, op_id, &records) {
+        restore_file_backup(&op_backup);
+        rollback_inner(slot, before);
+        return Err(RuntimeError::from(error));
+    }
+    let mut inner = lock_unpoisoned(&slot.inner);
+    *inner = next;
+    Ok(())
 }
 
 fn preserve_post_effect_fence(slot: &SandboxSlot, fence: &SandboxInner) {
@@ -2279,7 +2322,7 @@ impl RuntimeService {
         next.last_published = Some(target.clone());
         next.cached_head = Some(target.commit);
         next.processes = outcome.processes;
-        commit_operation(
+        commit_rebuildable_operation(
             slot,
             &before,
             next,

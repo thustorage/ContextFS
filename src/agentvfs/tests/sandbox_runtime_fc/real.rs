@@ -14,7 +14,8 @@ use agentvfs::sandbox_runtime::sandbox_runtime_fc::{
     sandbox_media_paths, FirecrackerBackend, GUEST_READY_MARKER,
 };
 use agentvfs::sandbox_runtime::sandbox_runtime_service::{
-    one_shot_line, RuntimeService, RuntimeServiceConfig, SandboxBackend,
+    one_shot_line, RuntimeServer, RuntimeServerConfig, RuntimeService, RuntimeServiceConfig,
+    SandboxBackend,
 };
 use agentvfs::sandbox_runtime::{
     CaptureMode, CapturedArtifactRef, CheckpointRef, CheckpointWatermark, DerivedSockets,
@@ -1799,4 +1800,270 @@ fn real_kvm_start_persist_failure_sigkill_restart_cleanup() {
             "evidence_dir": dir.path().display().to_string(),
         }),
     );
+}
+
+#[derive(Clone, serde::Serialize)]
+struct RollbackLatencySample {
+    iteration: u64,
+    request_us: u64,
+    backend_total_us: u64,
+    drain_us: u64,
+    fs_us: u64,
+    resume_us: u64,
+}
+
+fn nearest_rank(sorted: &[u64], basis_points: u64) -> u64 {
+    assert!(!sorted.is_empty());
+    let rank = (sorted.len() as u64 * basis_points).div_ceil(10_000).max(1);
+    sorted[(rank - 1) as usize]
+}
+
+fn latency_distribution(
+    samples: &[RollbackLatencySample],
+    select: fn(&RollbackLatencySample) -> u64,
+) -> Value {
+    let mut values: Vec<u64> = samples.iter().map(select).collect();
+    values.sort_unstable();
+    json!({
+        "min_us": values[0],
+        "p50_us": nearest_rank(&values, 5_000),
+        "p95_us": nearest_rank(&values, 9_500),
+        "p99_us": nearest_rank(&values, 9_900),
+        "p99_9_us": nearest_rank(&values, 9_990),
+        "max_us": values[values.len() - 1],
+    })
+}
+
+fn uds_request(socket: &Path, request: &RuntimeRequest) -> RuntimeResponse {
+    let line = serde_json::to_string(request).expect("serialize runtime request");
+    let response = one_shot_line(socket, &line).expect("runtime UDS request");
+    serde_json::from_str(&response)
+        .unwrap_or_else(|error| panic!("invalid runtime response {response:?}: {error}"))
+}
+
+#[test]
+#[ignore = "explicit real-KVM in-place rollback latency benchmark"]
+fn real_kvm_fs_only_inplace_rollback_latency_distribution() {
+    if std::env::var("AGENTVFS_FC_ROLLBACK_P99").as_deref() != Ok("1") {
+        eprintln!("SKIP_ROLLBACK_P99: set AGENTVFS_FC_ROLLBACK_P99=1");
+        return;
+    }
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let sample_count = std::env::var("AGENTVFS_FC_ROLLBACK_P99_SAMPLES")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("sample count"))
+        .unwrap_or(1_000);
+    assert!(sample_count >= 100, "P99 needs at least 100 samples");
+    let warmup_count = std::env::var("AGENTVFS_FC_ROLLBACK_P99_WARMUP")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("warmup count"))
+        .unwrap_or(25);
+    let dir = EvidenceDir::new("real-rollback-p99");
+    log_real_env(&env, &dir);
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = copy_bootstrap(&env, &dir);
+    let real = build_real_config(&env, &dir, "", &initrd, &bootstrap);
+    assert_sockets_short(&real.sockets);
+    let service = Arc::new(open_real_service(
+        &real.state_dir,
+        Arc::new(FirecrackerBackend::new()),
+    ));
+    let control_socket = dir.join("ctl.sock");
+    let server = RuntimeServer::bind(
+        RuntimeServerConfig::new(&control_socket, 4),
+        Arc::clone(&service),
+    )
+    .expect("bind runtime UDS server");
+    let shutdown = server.shutdown_flag();
+    let server_thread = std::thread::spawn(move || server.serve());
+    let sandbox = handle("sb-p99", 1);
+    expect_lifecycle(expect_ok(uds_request(
+        &control_socket,
+        &create_request("p99-create", &sandbox, &real.config),
+    )));
+    expect_lifecycle(expect_ok(uds_request(
+        &control_socket,
+        &request("p99-start", &sandbox, OperationBody::Start),
+    )));
+    let mut scanner = LogScanner::from_end(&real.media.guest_log);
+    guest_write(
+        &real.media.fifo,
+        &mut scanner,
+        "/p99-base.txt",
+        "P99_BASE",
+        Duration::from_secs(10),
+    );
+    let checkpoint_a = expect_checkpoint(expect_ok(uds_request(
+        &control_socket,
+        &request("p99-ckpt-a", &sandbox, OperationBody::Checkpoint),
+    )));
+    checkpoint_a.validate(CaptureMode::FsOnly).unwrap();
+    let commit_a = checkpoint_a.commit.expect("checkpoint A commit");
+    let target_a = CheckpointRef {
+        commit: commit_a,
+        manifest: None,
+        generation: 1,
+    };
+    let alternate_targets = std::env::var("AGENTVFS_FC_ROLLBACK_P99_ALTERNATE_TARGETS").as_deref()
+        == Ok("1");
+    let target_b = if alternate_targets {
+        guest_write(
+            &real.media.fifo,
+            &mut scanner,
+            "/p99-b.txt",
+            "P99_B",
+            Duration::from_secs(10),
+        );
+        let checkpoint_b = expect_checkpoint(expect_ok(uds_request(
+            &control_socket,
+            &request("p99-ckpt-b", &sandbox, OperationBody::Checkpoint),
+        )));
+        checkpoint_b.validate(CaptureMode::FsOnly).unwrap();
+        Some(CheckpointRef {
+            commit: checkpoint_b.commit.expect("checkpoint B commit"),
+            manifest: None,
+            generation: 1,
+        })
+    } else {
+        None
+    };
+    let mut samples = Vec::with_capacity(sample_count as usize);
+    for iteration in 0..warmup_count + sample_count {
+        guest_write(
+            &real.media.fifo,
+            &mut scanner,
+            "/p99-delta.txt",
+            &format!("P99_DELTA_{iteration}"),
+            Duration::from_secs(10),
+        );
+        let target = if iteration % 2 == 1 {
+            target_b.as_ref().unwrap_or(&target_a)
+        } else {
+            &target_a
+        };
+        let started = Instant::now();
+        let rollback = expect_rollback(expect_ok(uds_request(
+            &control_socket,
+            &request(
+                &format!("p99-rb-{iteration}"),
+                &sandbox,
+                OperationBody::Rollback {
+                    target: target.clone(),
+                    mode: ResumeMode::Inplace,
+                },
+            ),
+        )));
+        let request_us = started.elapsed().as_micros() as u64;
+        rollback.validate().expect("rollback receipt validates");
+        assert_eq!(rollback.target_commit, target.commit);
+        assert_eq!(rollback.mode, ResumeMode::Inplace);
+        if iteration >= warmup_count {
+            samples.push(RollbackLatencySample {
+                iteration: iteration - warmup_count,
+                request_us,
+                backend_total_us: rollback.timings.total_us,
+                drain_us: rollback.timings.drain_us,
+                fs_us: rollback.timings.fs_us,
+                resume_us: rollback.timings.resume_us,
+            });
+        }
+        assert_eq!(
+            guest_read(
+                &real.media.fifo,
+                &mut scanner,
+                "/p99-delta.txt",
+                Duration::from_secs(10)
+            ),
+            "<missing>"
+        );
+        assert_eq!(
+            guest_read(
+                &real.media.fifo,
+                &mut scanner,
+                "/p99-base.txt",
+                Duration::from_secs(10)
+            ),
+            "P99_BASE"
+        );
+        if let Some(target_b) = &target_b {
+            let expected_b = if target.commit == target_b.commit {
+                "P99_B"
+            } else {
+                "<missing>"
+            };
+            assert_eq!(
+                guest_read(
+                    &real.media.fifo,
+                    &mut scanner,
+                    "/p99-b.txt",
+                    Duration::from_secs(10)
+                ),
+                expected_b
+            );
+        }
+    }
+    expect_lifecycle(expect_ok(uds_request(
+        &control_socket,
+        &request("p99-stop", &sandbox, OperationBody::Stop),
+    )));
+    shutdown.signal();
+    server_thread
+        .join()
+        .expect("join runtime UDS server")
+        .expect("runtime UDS server exits cleanly");
+    assert_no_workdir_processes(&dir);
+    let request_distribution = latency_distribution(&samples, |sample| sample.request_us);
+    let request_p99_us = request_distribution["p99_us"].as_u64().unwrap();
+    let threshold_us = std::env::var("AGENTVFS_FC_ROLLBACK_P99_ASSERT_US")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("P99 threshold"));
+    let threshold_passed = threshold_us.map_or(true, |threshold| request_p99_us < threshold);
+    dir.write_json(
+        "rollback-p99.json",
+        &json!({
+            "schema": 1,
+            "result": if threshold_passed { "pass" } else { "fail" },
+            "workload": {
+                "mode": "fs_only_inplace",
+                "transport": "runtime_uds_line_json",
+                "dirty_files_per_iteration": 1,
+                "target": if alternate_targets {
+                    "alternate_two_published_checkpoints"
+                } else {
+                    "fixed_published_checkpoint_at_current_head"
+                },
+                "state_changing_targets": alternate_targets,
+                "verification": "delta missing and target content exact after every rollback",
+            },
+            "sample_count": sample_count,
+            "warmup_count": warmup_count,
+            "percentile_method": "nearest_rank",
+            "request": request_distribution,
+            "backend_total": latency_distribution(&samples, |sample| sample.backend_total_us),
+            "service_overhead": latency_distribution(&samples, |sample| {
+                sample.request_us.saturating_sub(sample.backend_total_us)
+            }),
+            "drain": latency_distribution(&samples, |sample| sample.drain_us),
+            "fs": latency_distribution(&samples, |sample| sample.fs_us),
+            "resume": latency_distribution(&samples, |sample| sample.resume_us),
+            "threshold_us": threshold_us,
+            "nydusd": env.nydusd.display().to_string(),
+            "firecracker": env.firecracker.display().to_string(),
+            "p0": env.p0.display().to_string(),
+            "samples": &samples,
+        }),
+    );
+    dir.log(&format!(
+        "rollback P99: request={request_p99_us}us samples={sample_count} warmup={warmup_count}"
+    ));
+    if let Some(threshold_us) = threshold_us {
+        assert!(
+            request_p99_us < threshold_us,
+            "in-place rollback request P99 {request_p99_us}us must be below {threshold_us}us; evidence={}",
+            dir.path().display()
+        );
+    }
 }

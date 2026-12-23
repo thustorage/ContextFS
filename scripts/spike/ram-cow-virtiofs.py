@@ -316,6 +316,10 @@ class CowChild:
         self.vm_resumed = False
         self.restore_us = None
         self.post_restore_read_us = None
+        self.agent_ready_us = None
+        self.early_read_faults = 0
+        self.early_write_faults = 0
+        self.run_started_ns = None
 
     def setup(self):
         self.store = self.root / "store"
@@ -415,8 +419,10 @@ class CowChild:
                 flags = struct.unpack("Q", message[8:16])[0]
                 log(f"{self.label}: early FC fault flags={flags:#x}")
                 if flags & 1 == 0:
+                    self.early_read_faults += 1
                     self.resolve_read_fault("fc", address)
                 else:
+                    self.early_write_faults += 1
                     mapping = self.front_map[0]
                     offset = address - mapping["base_host_virt_addr"] + mapping["offset"]
                     offset -= offset % PAGE
@@ -431,6 +437,7 @@ class CowChild:
                 raise RuntimeError("invalid backend catch-up MAPPED response")
             send_message(self.backend, CMD_WAKE, offset, length)
         self.startup_copy_ups = self.copy_ups
+        self.agent_ready_us = (time.monotonic_ns() - self.run_started_ns) // 1000
         for listener in (self.front_listener, self.backend_listener):
             listener.close()
 
@@ -590,7 +597,7 @@ class CowChild:
         self.copy_up_batch(self.drain_write_faults((role, address, flags)))
 
     def run(self):
-        run_started = time.monotonic_ns()
+        run_started = self.run_started_ns = time.monotonic_ns()
         try:
             self.setup()
             load_thread = threading.Thread(target=self.load)
@@ -653,6 +660,9 @@ class CowChild:
             "fence_count": self.fence_count,
             "restore_us": self.restore_us,
             "post_restore_read_us": self.post_restore_read_us,
+            "agent_ready_us": self.agent_ready_us,
+            "early_read_faults": self.early_read_faults,
+            "early_write_faults": self.early_write_faults,
         }
         for role, process in [("fc", self.fc), ("nydusd", self.nydusd)]:
             pid = process.pid

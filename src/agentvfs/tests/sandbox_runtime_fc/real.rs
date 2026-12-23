@@ -2067,3 +2067,189 @@ fn real_kvm_fs_only_inplace_rollback_latency_distribution() {
         );
     }
 }
+
+#[derive(Clone, serde::Serialize)]
+struct CheckpointLatencySample {
+    iteration: u64,
+    request_us: u64,
+    backend_total_us: u64,
+    pause_us: u64,
+    prepare_fs_us: u64,
+    resume_us: u64,
+}
+
+fn checkpoint_latency_distribution(
+    samples: &[CheckpointLatencySample],
+    select: fn(&CheckpointLatencySample) -> u64,
+) -> Value {
+    let mut values: Vec<u64> = samples.iter().map(select).collect();
+    values.sort_unstable();
+    json!({
+        "min_us": values[0],
+        "p50_us": nearest_rank(&values, 5_000),
+        "p95_us": nearest_rank(&values, 9_500),
+        "p99_us": nearest_rank(&values, 9_900),
+        "p99_9_us": nearest_rank(&values, 9_990),
+        "max_us": values[values.len() - 1],
+    })
+}
+
+#[test]
+#[ignore = "explicit real-KVM checkpoint latency benchmark"]
+fn real_kvm_fs_only_checkpoint_latency_distribution() {
+    if std::env::var("AGENTVFS_FC_CHECKPOINT_P99").as_deref() != Ok("1") {
+        eprintln!("SKIP_CHECKPOINT_P99: set AGENTVFS_FC_CHECKPOINT_P99=1");
+        return;
+    }
+    let _guard = serial_guard();
+    let Some(env) = real_env() else {
+        return;
+    };
+    let sample_count = std::env::var("AGENTVFS_FC_CHECKPOINT_P99_SAMPLES")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("sample count"))
+        .unwrap_or(1_000);
+    assert!(sample_count >= 100, "P99 needs at least 100 samples");
+    let warmup_count = std::env::var("AGENTVFS_FC_CHECKPOINT_P99_WARMUP")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("warmup count"))
+        .unwrap_or(25);
+    let dir = EvidenceDir::new("real-checkpoint-p99");
+    log_real_env(&env, &dir);
+    let initrd = build_initramfs(&env, &dir);
+    let bootstrap = copy_bootstrap(&env, &dir);
+    let real = build_real_config(&env, &dir, "", &initrd, &bootstrap);
+    assert_sockets_short(&real.sockets);
+    let service = Arc::new(open_real_service(
+        &real.state_dir,
+        Arc::new(FirecrackerBackend::new()),
+    ));
+    let control_socket = dir.join("ctl.sock");
+    let server = RuntimeServer::bind(
+        RuntimeServerConfig::new(&control_socket, 4),
+        Arc::clone(&service),
+    )
+    .expect("bind runtime UDS server");
+    let shutdown = server.shutdown_flag();
+    let server_thread = std::thread::spawn(move || server.serve());
+    let sandbox = handle("sb-cp-p99", 1);
+    expect_lifecycle(expect_ok(uds_request(
+        &control_socket,
+        &create_request("cp-create", &sandbox, &real.config),
+    )));
+    expect_lifecycle(expect_ok(uds_request(
+        &control_socket,
+        &request("cp-start", &sandbox, OperationBody::Start),
+    )));
+    let mut scanner = LogScanner::from_end(&real.media.guest_log);
+    guest_write(
+        &real.media.fifo,
+        &mut scanner,
+        "/cp-base.txt",
+        "CP_BASE",
+        Duration::from_secs(10),
+    );
+    expect_checkpoint(expect_ok(uds_request(
+        &control_socket,
+        &request("cp-ckpt-base", &sandbox, OperationBody::Checkpoint),
+    )));
+    let mut samples = Vec::with_capacity(sample_count as usize);
+    for iteration in 0..warmup_count + sample_count {
+        let expected = format!("CP_DELTA_{iteration}");
+        guest_write(
+            &real.media.fifo,
+            &mut scanner,
+            "/cp-delta.txt",
+            &expected,
+            Duration::from_secs(10),
+        );
+        let started = Instant::now();
+        let checkpoint = expect_checkpoint(expect_ok(uds_request(
+            &control_socket,
+            &request(
+                &format!("cp-ckpt-{iteration}"),
+                &sandbox,
+                OperationBody::Checkpoint,
+            ),
+        )));
+        let request_us = started.elapsed().as_micros() as u64;
+        checkpoint.validate(CaptureMode::FsOnly).unwrap();
+        assert_eq!(checkpoint.state, SandboxState::Running);
+        assert!(checkpoint.lineage_advanced);
+        if iteration >= warmup_count {
+            samples.push(CheckpointLatencySample {
+                iteration: iteration - warmup_count,
+                request_us,
+                backend_total_us: checkpoint.timings.total_us,
+                pause_us: checkpoint.timings.pause_us,
+                prepare_fs_us: checkpoint.timings.prepare_fs_us,
+                resume_us: checkpoint.timings.resume_us,
+            });
+        }
+        assert_eq!(
+            guest_read(
+                &real.media.fifo,
+                &mut scanner,
+                "/cp-delta.txt",
+                Duration::from_secs(10)
+            ),
+            expected
+        );
+    }
+    expect_lifecycle(expect_ok(uds_request(
+        &control_socket,
+        &request("cp-stop", &sandbox, OperationBody::Stop),
+    )));
+    shutdown.signal();
+    server_thread
+        .join()
+        .expect("join runtime UDS server")
+        .expect("runtime UDS server exits cleanly");
+    assert_no_workdir_processes(&dir);
+    let request_distribution = checkpoint_latency_distribution(&samples, |sample| sample.request_us);
+    let request_p99_us = request_distribution["p99_us"].as_u64().unwrap();
+    let threshold_us = std::env::var("AGENTVFS_FC_CHECKPOINT_P99_ASSERT_US")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("P99 threshold"));
+    let threshold_passed = threshold_us.map_or(true, |threshold| request_p99_us < threshold);
+    dir.write_json(
+        "checkpoint-p99.json",
+        &json!({
+            "schema": 1,
+            "result": if threshold_passed { "pass" } else { "fail" },
+            "workload": {
+                "mode": "fs_only_checkpoint",
+                "transport": "runtime_uds_line_json",
+                "dirty_files_per_iteration": 1,
+                "target": "new_published_checkpoint_per_iteration",
+                "verification": "receipt validates and guest content is exact after every checkpoint",
+            },
+            "sample_count": sample_count,
+            "warmup_count": warmup_count,
+            "percentile_method": "nearest_rank",
+            "request": request_distribution,
+            "backend_total": checkpoint_latency_distribution(&samples, |sample| sample.backend_total_us),
+            "service_overhead": checkpoint_latency_distribution(&samples, |sample| {
+                sample.request_us.saturating_sub(sample.backend_total_us)
+            }),
+            "pause": checkpoint_latency_distribution(&samples, |sample| sample.pause_us),
+            "prepare_fs": checkpoint_latency_distribution(&samples, |sample| sample.prepare_fs_us),
+            "resume": checkpoint_latency_distribution(&samples, |sample| sample.resume_us),
+            "threshold_us": threshold_us,
+            "nydusd": env.nydusd.display().to_string(),
+            "firecracker": env.firecracker.display().to_string(),
+            "p0": env.p0.display().to_string(),
+            "samples": &samples,
+        }),
+    );
+    dir.log(&format!(
+        "checkpoint P99: request={request_p99_us}us samples={sample_count} warmup={warmup_count}"
+    ));
+    if let Some(threshold_us) = threshold_us {
+        assert!(
+            request_p99_us < threshold_us,
+            "checkpoint request P99 {request_p99_us}us must be below {threshold_us}us; evidence={}",
+            dir.path().display()
+        );
+    }
+}

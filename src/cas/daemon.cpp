@@ -369,10 +369,18 @@ RollbackResult Daemon::rollback_branch_to_commit(const std::string& branch_name,
     // object in the store and returns it). FH invalidation runs inside
     // rollback_locked via the callback, matching the original command.
     uint32_t bid = br->branch_id;
-    return cm_.rollback_locked(
+    WorkingTree old;
+    if (br->refresh_view) old = br->wt.clone();
+    auto result = cm_.rollback_locked(
         hash_to_hex(target), br->wt,
         [this, bid] { invalidate_fhs_for_branch(bid); },
         branch_name);
+    if (result.ok && br->refresh_view) {
+        auto restored = br->wt.clone();
+        checkpoint_lk.unlock();
+        br->refresh_view(old, restored);
+    }
+    return result;
 }
 
 std::shared_ptr<BranchContext> Daemon::branch_for_pid(Pid pid) {
@@ -628,6 +636,12 @@ BranchMergeResult Daemon::merge_branch(
 
     target->wt = std::move(merge.merged);
     invalidate_fhs_for_branch(target->branch_id);
+    if (target->refresh_view) {
+        auto restored = target->wt.clone();
+        second_checkpoint_lk.unlock();
+        first_checkpoint_lk.unlock();
+        target->refresh_view(target_wt, restored);
+    }
 
     result.ok = true;
     result.commit_hash = merge_commit;

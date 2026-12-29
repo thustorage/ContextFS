@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -108,6 +110,32 @@ int main(int argc, char** argv) {
     if (!opts.plan.prepare(daemon, ca.mountpoint, ca.mounts, err)) {
         std::fprintf(stderr, "agentvfs: %s\n", err.c_str());
         return 1;
+    }
+
+    // A rollback can shrink an open NFS vnode without a client SETATTR.
+    // Reopen changed regular files to revalidate EOF before acknowledging
+    // the control operation. Do not issue filesystem calls under a tree lock.
+    for (auto& volume : opts.plan.volumes) {
+        if (ca.mounts.empty()) break;
+        volume.branch->refresh_view = [root = volume.path, &daemon](
+                const cas::WorkingTree& old, const cas::WorkingTree& restored) {
+            restored.for_each([&](const std::string& path, const cas::WorkingTreeEntry& e) {
+                if (e.kind != cas::EntryKind::Blob) return;
+                auto prior = old.lookup(path);
+                if (!prior || prior->hash == e.hash) return;
+                uint64_t length = 0;
+                if (daemon.store().blob_payload_size(e.hash, length)) return;
+                auto file = root + path;
+                int fd = open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+                if (fd < 0) return;
+                struct stat st{};
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    char byte;
+                    (void)pread(fd, &byte, 1, static_cast<off_t>(length));
+                }
+                close(fd);
+            });
+        };
     }
 
     cas::ControlSocket csock(daemon);

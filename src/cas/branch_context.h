@@ -1,6 +1,7 @@
 #pragma once
 #include "working_tree.h"
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -15,6 +16,9 @@ struct BranchContext {
     std::string name;
     WorkingTree wt;
     std::mutex  checkpoint_mu;
+    // Installed before serving requests. An adapter can revalidate client-side
+    // caches after an out-of-band tree replacement, outside checkpoint_mu.
+    std::function<void(const WorkingTree&, const WorkingTree&)> refresh_view;
     // Guarded by checkpoint_mu. Set before a deleted branch leaves the daemon
     // map so operations that resolved its shared_ptr earlier fail stale rather
     // than mutating a detached tree or creating a new live file handle.

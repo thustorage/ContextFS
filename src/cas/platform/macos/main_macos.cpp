@@ -110,7 +110,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-
     cas::ControlSocket csock(daemon);
     if (!csock.start(ca.control_sock, [&](std::string_view line,
                                           const cas::PeerCredentials& peer) {

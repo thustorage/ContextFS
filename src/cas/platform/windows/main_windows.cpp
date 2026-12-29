@@ -91,7 +91,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-
     cas::NamedPipeControlChannel chan;
     if (!chan.start(ca.pipe_name, [&](std::string_view line,
                                       const cas::PeerCredentials& peer) {

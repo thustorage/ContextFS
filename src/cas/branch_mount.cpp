@@ -2,7 +2,6 @@
 #include "branch_name.h"
 #include "daemon.h"
 #include "commit.h"
-#include <algorithm>
 #include <filesystem>
 #include <set>
 #ifdef _WIN32
@@ -51,6 +50,7 @@ static std::string canonical_key(std::string path) {
     if (path.size() == 2 && path[1] == ':') path += "/";
 #endif
     auto key = folded(fs::weakly_canonical(fs::absolute(path)).generic_string());
+    if (key.empty()) throw fs::filesystem_error("empty mount path", std::make_error_code(std::errc::invalid_argument));
     if (key.back() != '/') key += '/';
     return key;
 }
@@ -59,7 +59,7 @@ bool MountPlan::prepare(Daemon& d, const std::string& main_path,
                         const std::vector<std::string>& specs, std::string& error) {
     volumes = {{&d, d.main_branch(), main_path}};
     auto bs = std::make_unique<Bootstrap>(d.source_root(), d.store(), d.working_tree(),
-                                           d.inode_map(), d.checkpoint_mutex());
+                                          d.inode_map(), d.checkpoint_mutex());
     if (specs.empty()) {
         bs->ensure_path("/");
         bs->start_background();
@@ -133,8 +133,9 @@ bool MountPlan::prepare(Daemon& d, const std::string& main_path,
     // Keep the first common ancestor as a three-way export baseline.
     // Never infer it from live source files on restart.
     Hash base;
-    if (!exports.read_ref(".base", base) &&
-        !exports.write_ref(".base", head, d.store().tmp_dir())) {
+    const bool existing = fs::exists(fs::path(d.store_root()) / "exports" / "refs" / ".base", ec);
+    if (ec || (existing ? !exports.read_ref(".base", base)
+                        : !exports.write_ref(".base", head, d.store().tmp_dir()))) {
         error = "cannot record export base";
         return false;
     }

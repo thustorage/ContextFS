@@ -1,5 +1,4 @@
 #include "branch_mount.h"
-#include "control_protocol.h"
 #include "daemon.h"
 #include <cstdio>
 #include <cstdlib>
@@ -64,7 +63,9 @@ int main() {
         CHECK(alice->wt.lookup("/dir/data")->hash != bob->wt.lookup("/dir/data")->hash);
         alice->wt.remove("/remove");
         std::ofstream(src / "unrelated") << "local";
-        CHECK(d.export_branch("alice", true).ok);
+        size_t changed = 0;
+        CHECK(d.export_branch("alice", true, &changed).ok);
+        CHECK(changed == 2);
         CHECK(fs::exists(src / "remove"));
         auto exported = d.export_branch("alice", false);
         if (!exported.ok) std::fprintf(stderr, "%s\n", exported.error.c_str());
@@ -89,6 +90,14 @@ int main() {
         if (!exported.ok) std::fprintf(stderr, "%s\n", exported.error.c_str());
         CHECK(exported.ok);
         CHECK(!fs::exists(src / "dir" / "data"));
+        // A concurrently added source file must survive a failed recursive delete.
+#ifndef _WIN32
+        std::ofstream(src / "dir" / "extra") << "preserve";
+        wt.remove("/dir");
+        CHECK(!d.export_branch("alice", false).ok);
+        CHECK(fs::exists(src / "dir" / "extra"));
+        fs::remove(src / "dir" / "extra");
+#endif
         wt.insert("/../escape", {EntryKind::Tree, ZERO_HASH, 040755});
         CHECK(!d.export_branch("alice", false).ok);
         CHECK(!fs::exists(root / "escape"));

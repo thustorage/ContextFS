@@ -1,4 +1,5 @@
 #include "daemon.h"
+#include <algorithm>
 #include <set>
 #include <filesystem>
 #include <fstream>
@@ -55,6 +56,29 @@ struct Change {
     bool saved = false, installed = false;
 };
 
+// A source editor may have saved after the three-way comparison. Compare
+// the moved file again before replacing it, while the backup is recoverable.
+bool unchanged(ObjectStore& store, const Change& change) {
+    auto st = fs::symlink_status(change.backup);
+    if (change.before->kind == EntryKind::Tree)
+        return fs::is_directory(st) && fs::is_empty(change.backup);
+    std::vector<uint8_t> expected;
+    if (!store.read_blob(change.before->hash, expected)) return false;
+    if (change.before->kind == EntryKind::Symlink)
+        return fs::is_symlink(st) && fs::read_symlink(change.backup).string() ==
+               std::string(expected.begin(), expected.end());
+    if (!fs::is_regular_file(st) || fs::file_size(change.backup) != expected.size()) return false;
+    std::ifstream in(change.backup, std::ios::binary);
+    char buf[16384];
+    for (size_t offset = 0; offset < expected.size();) {
+        size_t len = (std::min)(sizeof(buf), expected.size() - offset);
+        if (!in.read(buf, len) || std::memcmp(buf, expected.data() + offset, len) != 0)
+            return false;
+        offset += len;
+    }
+    return in && in.peek() == std::char_traits<char>::eof();
+}
+
 void apply(ObjectStore& store, const fs::path& root, std::vector<Change>& changes) {
     if (changes.empty()) return;
     auto tmp = root / (".agentvfs-export-" + std::to_string(std::random_device{}()));
@@ -90,6 +114,8 @@ void apply(ObjectStore& store, const fs::path& root, std::vector<Change>& change
                 throw std::runtime_error("nonempty directory: " + c.path);
             fs::rename(dst, c.backup);
             c.saved = true;
+            if (!unchanged(store, c))
+                throw std::runtime_error("source changed during export: " + c.path);
         }
         for (auto& c : changes) {
             if (!c.after) continue;
@@ -101,12 +127,23 @@ void apply(ObjectStore& store, const fs::path& root, std::vector<Change>& change
             } else fs::rename(c.staged, dst);
             c.installed = true;
         }
+#ifndef _WIN32
+        for (auto it = changes.rbegin(); it != changes.rend(); ++it)
+            if (it->installed && it->after->kind == EntryKind::Tree)
+                fs::permissions(destination(root, it->path),
+                                static_cast<fs::perms>(it->after->mode & 0777));
+#endif
     } catch (...) {
         try {
             for (auto it = changes.rbegin(); it != changes.rend(); ++it)
                 if (it->installed) fs::remove(destination(root, it->path));
             for (auto& c : changes)
-                if (c.saved) fs::rename(c.backup, destination(root, c.path));
+                if (c.saved) {
+                    auto dst = destination(root, c.path);
+                    if (fs::exists(fs::symlink_status(dst)))
+                        throw std::runtime_error("source recreated during export");
+                    fs::rename(c.backup, dst);
+                }
             fs::remove_all(tmp);
         } catch (...) {
             throw std::runtime_error("export recovery incomplete; inspect " + tmp.string());
@@ -117,7 +154,8 @@ void apply(ObjectStore& store, const fs::path& root, std::vector<Change>& change
 }
 } // namespace
 
-CheckpointResult Daemon::export_branch(const std::string& name, bool dry_run) {
+CheckpointResult Daemon::export_branch(const std::string& name, bool dry_run,
+                                       size_t* changed_paths) {
     std::lock_guard<std::recursive_mutex> publish(gc_publish_mu_);
     if (mounted_.empty() || (name != "main" && !mounted_.count(name)))
         return {false, ZERO_HASH, "export requires a mounted branch in multi-volume mode"};
@@ -177,9 +215,13 @@ CheckpointResult Daemon::export_branch(const std::string& name, bool dry_run) {
         for (auto& path : paths) {
             auto before = current.lookup(path), after = merged.merged.lookup(path);
             if (equal(before, after)) continue;
+            if (before && after && before->kind == EntryKind::Tree &&
+                after->kind == EntryKind::Tree)
+                throw std::runtime_error("directory permission changes unsupported: " + path);
             destination(root, path);
             changes.push_back({path, before, after, {}, {}});
         }
+        if (changed_paths) *changed_paths = changes.size();
         if (dry_run) return {true, base_hash, ""};
         // Publish exactly the frozen tree, not a later concurrent write.
         auto result = cm_.checkpoint("export", session_id_, policy_version_.load(),

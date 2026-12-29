@@ -11,7 +11,7 @@
 | Feature | Description |
 |---------|-------------|
 | ⏪&nbsp;**Checkpoint&nbsp;&amp;&nbsp;Rollback** | Snapshot the working tree and roll back to any prior checkpoint |
-| 🌿&nbsp;**Per&#8209;Agent&nbsp;Branches** | N agents over one source tree, routed by cgroup v2; three-way merge or surfaced conflicts |
+| 🌿&nbsp;**Per&#8209;Agent&nbsp;Branches** | Linux cgroup v2 routing or separate macOS / Windows mounts over one object store, with three-way merge |
 | 🔗&nbsp;**Content&#8209;Addressed&nbsp;Store** | blake3-hashed objects deduplicate across checkpoints and branches — near-zero-cost snapshots |
 | 🛰️&nbsp;**Pluggable&nbsp;Telemetry** | NDJSON audit via eBPF / fanotify / ptrace / `LD_PRELOAD`; Wasm or Lua to filter and verdict |
 | 🖥️&nbsp;**Cross&#8209;Platform** | libfuse3 (Linux), fuse-t (macOS), WinFsp (Windows) |
@@ -42,6 +42,60 @@ agentvfs-quickstart /path/to/project
 agentvfs.exe --source C:\some\dir --mountpoint Z:
 agentvfs-ctl.exe --sock \\.\pipe\agentvfs-<hash> checkpoint baseline
 ```
+
+## Independent branch mounts on macOS and Windows
+
+Run one daemon with a main volume and one `--branch-mount name=path` per
+agent. Give each agent its own mount as its working directory. The source,
+store and all mount points must be disjoint, except for the default store
+inside the source. One daemon owns the store until it exits.
+
+On macOS, create empty directories first.
+
+```bash
+mkdir -p /tmp/avfs/{main,alice,bob}
+agentvfs --source "$HOME/project" --store "$HOME/project.cas" \
+  --mountpoint /tmp/avfs/main --sock /tmp/avfs.sock \
+  --branch-mount alice=/tmp/avfs/alice --branch-mount bob=/tmp/avfs/bob
+```
+
+On Windows, use unused drive letters or paths to new directories under an
+existing NTFS parent. WinFsp creates the directory mount points.
+
+```powershell
+agentvfs.exe --source C:\project --store C:\project.cas `
+  --mountpoint C:\work\main --pipe \\.\pipe\avfs `
+  --branch-mount alice=C:\work\alice --branch-mount bob=C:\work\bob
+```
+
+From a second terminal, use the same commands on either system. Substitute
+`\\.\pipe\avfs` for `/tmp/avfs.sock` on Windows.
+
+```bash
+agentvfs-ctl --sock /tmp/avfs.sock checkpoint saved --branch alice
+agentvfs-ctl --sock /tmp/avfs.sock rollback saved --branch alice
+agentvfs-ctl --sock /tmp/avfs.sock export --branch alice --dry-run
+agentvfs-ctl --sock /tmp/avfs.sock export --branch alice
+```
+
+- A new store imports the source once. New branches start at main. Existing
+  branches resume their last checkpoint. Checkpoint before stopping. Restart
+  with a new mount list to add or remove volumes. Mounted branches cannot
+  be deleted. A mount failure shuts down the group.
+- Export compares the branch, its export baseline and the live source. The
+  first baseline is main at first multi-volume startup. Each successful export
+  advances that branch's baseline. A dry run checks for conflicts and reports
+  the changed path count without modifying source files or advancing refs.
+  An actual export checkpoints the branch and applies additions, edits and
+  deletions. Other branches and the main mount remain independent.
+- Keep other source writers idle during export. Files are staged with best-effort
+  rollback on I/O errors. A power loss can interrupt a multi-file update.
+  Inspect any leftover `.agentvfs-export-*` directory before retrying.
+  POSIX ACLs, extended attributes, hard-link identity and directory mode
+  changes are outside the export contract.
+- Mounts isolate file views. A process with access to a sibling directory,
+  the source or the control endpoint can still use it. Apply OS permissions
+  or a separate sandbox when running untrusted code.
 
 ## Driving the daemon directly
 
@@ -76,7 +130,7 @@ FUSE / WinFsp / fuse-t  ──►  WorkingTree (in-memory, COW)  ──►  Obje
 | Prebuilt installer | ✅ x86_64 (glibc ≥ 2.35) | ✅ arm64 + x86_64 | ⚠️ no `agentvfs-quickstart` |
 | Checkpoint &amp; Rollback | ✅ | ✅ | ✅ |
 | Content-Addressed Store | ✅ | ✅ | ✅ |
-| Per-Agent Branches | ✅ | Coming soon | Coming soon |
+| Per-Agent Branches | cgroup v2 | fuse-t volumes | WinFsp volumes |
 | Pluggable Telemetry | ✅ | Coming soon | Coming soon |
 | `agentvfs workspace` CLI | ✅ | ✅ | Coming soon |
 

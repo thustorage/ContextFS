@@ -228,7 +228,8 @@ public:
     // Called with the volume's checkpoint mutex held.
     void rebase_truncated_handles(uint32_t id, const std::string& path,
                                   const Hash& blob, uint64_t size);
-    CheckpointResult export_branch(const std::string& name, bool dry_run);
+    CheckpointResult export_branch(const std::string& name, bool dry_run,
+                                   size_t* changed_paths = nullptr);
     void invalidate_fhs_for_branch(uint32_t branch_id);
 
     // Returns the effective size of an open, dirty fh for `path` on the

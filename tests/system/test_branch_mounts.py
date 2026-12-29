@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import os
 import signal
 import subprocess
@@ -91,7 +92,8 @@ with tempfile.TemporaryDirectory(prefix="avfs-", dir=None if windows else "/tmp"
         (alice / "delete.txt").unlink()
         (alice / "item0").rename(alice / "renamed")
         (src / "local.txt").write_bytes(b"keep")
-        control("export", "--branch", "alice", "--dry-run")
+        preview = json.loads(control("export", "--branch", "alice", "--dry-run"))
+        check(preview["changed_paths"] == 14, preview)
         check((src / "hello.txt").read_bytes() == b"original contents", "dry-run wrote files")
         control("export", "--branch", "alice")
         check((src / "hello.txt").read_bytes() == b"A", "export failed")

@@ -773,9 +773,12 @@ std::string dispatch(Daemon& daemon,
         iss >> name >> flag >> extra;
         if (name.empty() || (!flag.empty() && flag != "dry-run") || !extra.empty())
             return json_err("expected export <branch> [dry-run]");
-        auto r = daemon.export_branch(name, !flag.empty());
+        size_t count = 0;
+        auto r = daemon.export_branch(name, !flag.empty(), &count);
         if (!r.ok) return json_err(r.error);
-        return json_ok_str(flag.empty() ? "commit" : "base", hash_to_hex(r.commit_hash));
+        auto response = json_ok_str(flag.empty() ? "commit" : "base", hash_to_hex(r.commit_hash));
+        response.pop_back();
+        return response + ",\"changed_paths\":" + std::to_string(count) + "}";
     }
 
     if (cmd == "checkpoint") {

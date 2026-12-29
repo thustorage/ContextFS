@@ -24,6 +24,7 @@
 namespace {
 
 struct Args {
+    std::vector<std::string> mounts;
     std::string source, mountpoint, store, control_sock;
     std::string volume_name = "agentvfs";
 };
@@ -31,7 +32,7 @@ struct Args {
 void usage() {
     std::fprintf(stderr,
         "Usage: agentvfs --source <dir> --mountpoint <dir> "
-        "[--store <dir>] [--sock <path>] [--volume-name <name>]\n"
+        "[--branch-mount <name=path>]... [--store <dir>] [--sock <path>] [--volume-name <name>]\n"
         "Prerequisite: install fuse-t from https://www.fuse-t.org\n");
 }
 
@@ -41,6 +42,7 @@ bool parse(int argc, char** argv, Args& out) {
         auto need = [&] { if (i+1 >= argc) { usage(); return false; } return true; };
         if      (a == "--source"      && need()) out.source = argv[++i];
         else if (a == "--mountpoint"  && need()) out.mountpoint = argv[++i];
+        else if (a == "--branch-mount" && need()) out.mounts.emplace_back(argv[++i]);
         else if (a == "--store"       && need()) out.store = argv[++i];
         else if ((a == "--sock" || a == "--control-sock") && need()) out.control_sock = argv[++i];
         else if (a == "--volume-name" && need()) out.volume_name = argv[++i];
@@ -91,18 +93,23 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    cas::StoreLease lease;
+    if (!lease.acquire(ca.store)) {
+        std::fprintf(stderr, "agentvfs: store busy or inaccessible: %s\n", ca.store.c_str());
+        return 1;
+    }
     cas::Daemon daemon(ca.source, ca.mountpoint, ca.store);
     if (!daemon.initialize()) {
         std::fprintf(stderr, "agentvfs: init store %s failed\n",
                      ca.store.c_str());
         return 1;
     }
-    auto bs = std::make_unique<cas::Bootstrap>(
-        ca.source, daemon.store(), daemon.working_tree(),
-        daemon.inode_map(), daemon.checkpoint_mutex());
-    bs->ensure_path("/");
-    bs->start_background();
-    daemon.set_bootstrap(std::move(bs));
+    cas::MountOptions opts;
+    if (!opts.plan.prepare(daemon, ca.mountpoint, ca.mounts, err)) {
+        std::fprintf(stderr, "agentvfs: %s\n", err.c_str());
+        return 1;
+    }
+
 
     cas::ControlSocket csock(daemon);
     if (!csock.start(ca.control_sock, [&](std::string_view line,
@@ -135,7 +142,6 @@ int main(int argc, char** argv) {
         ",iosize=1048576"
         ",attr_timeout=0,entry_timeout=0,negative_timeout=0";
 
-    cas::MountOptions opts;
     opts.mountpoint = ca.mountpoint;
     opts.foreground = true;
     opts.passthrough_args = {"-o", opt_string};

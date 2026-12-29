@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci/branch-mounts]
   pull_request:
     branches: [main]
 
@@ -142,6 +142,8 @@ jobs:
       - name: System tests
         shell: powershell
         run: ./tests/system/windows/test_winfsp_e2e.ps1
+      - name: Independent branch mounts
+        run: python tests/system/test_branch_mounts.py build/Release
 
   macos-system-tests:
     runs-on: macos-latest
@@ -158,3 +160,4 @@ jobs:
         run: |
           bash tests/system/test_macos_e2e.sh
           bash tests/system/macos/test_workspace_cli.sh
+          python3 tests/system/test_branch_mounts.py build

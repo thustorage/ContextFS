@@ -29,6 +29,7 @@ int usage() {
         "\n"
         "Subcommands:\n"
         "  status                                 show daemon status (JSON)\n"
+        "  export --branch <name> [--dry-run]     apply branch changes to source\n"
         "  checkpoint [label] [--branch <name>]   create a checkpoint; prints commit hash\n"
         "  rollback <target> [--branch <name>]    roll back to label or hash\n"
         "  branch create <name> [--from <name>]   create a new branch; prints branch_id\n"
@@ -452,6 +453,22 @@ int main(int argc, char** argv) {
         std::fwrite(resp.data(), 1, resp.size(), stdout);
         std::fputc('\n', stdout);
         return ok_flag(resp) ? 0 : 1;
+    }
+
+    if (cmd == "export") {
+        std::string name;
+        bool dry = false;
+        for (; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--branch" && i + 1 < argc) name = argv[++i];
+            else if (arg == "--dry-run") dry = true;
+            else return usage();
+        }
+        if (name.empty() || name.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+            return usage();
+        auto resp = send_line(sock, "export " + name + (dry ? " dry-run" : ""));
+        return emit(resp, true);
     }
 
     if (cmd == "checkpoint") {

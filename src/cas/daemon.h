@@ -194,6 +194,8 @@ public:
     BranchMergeResult merge_branch(const std::string& source_name,
                                    const std::string& target_name,
                                    const std::string& label);
+    // Called during startup, before control or filesystem threads start.
+    void pin_mount(const std::string& name) { mounted_.insert(name); }
     bool delete_branch(const std::string& name);
     std::vector<std::shared_ptr<BranchContext>> list_branches();
     // Snapshot of per-branch WorkingTree + write-buffer + RSS state for the
@@ -223,6 +225,10 @@ public:
     void release_fh(uint64_t fh);
     bool flush_fhs_for_branch(uint32_t branch_id);
     bool flush_fhs_for_branch(uint32_t branch_id, WorkingTree& wt);
+    // Called with the volume's checkpoint mutex held.
+    void rebase_truncated_handles(uint32_t id, const std::string& path,
+                                  const Hash& blob, uint64_t size);
+    CheckpointResult export_branch(const std::string& name, bool dry_run);
     void invalidate_fhs_for_branch(uint32_t branch_id);
 
     // Returns the effective size of an open, dirty fh for `path` on the
@@ -266,6 +272,7 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<FhState>> fh_table_;
     std::atomic<uint64_t> next_fh_id_{1};
 
+    std::unordered_set<std::string> mounted_;
     mutable std::shared_mutex branches_mu_;
     std::map<uint32_t, std::shared_ptr<BranchContext>> branches_;
     std::unordered_map<std::string, uint32_t> branch_name_ids_;

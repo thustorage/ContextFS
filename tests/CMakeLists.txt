@@ -72,6 +72,9 @@ if(UNIX)
 add_executable(cas_test_fh_lifecycle system/test_cas_fh_lifecycle.cpp)
 endif()
 
+add_executable(cas_test_branch_mount unit/test_branch_mount.cpp)
+target_link_libraries(cas_test_branch_mount PRIVATE cas_core Threads::Threads)
+
 add_executable(cas_test_branch_context unit/test_branch_context.cpp)
 target_link_libraries(cas_test_branch_context PRIVATE cas_core)
 
@@ -312,6 +315,7 @@ set(AGENTVFS_STANDALONE_TEST_TARGETS
     cas_test_cgroup_watch
     cas_test_object_store
     cas_test_branch_context
+    cas_test_branch_mount
     cas_test_branch_merge
     cas_test_runtime_state
     cas_test_agent_state

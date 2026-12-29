@@ -195,6 +195,12 @@ bool Bootstrap::ensure_path(const std::string& vpath) {
     return true;
 }
 
+bool Bootstrap::run_synchronously() {
+    wt_.begin_source_walk();
+    walk_bg();
+    return wt_.base_authoritative();
+}
+
 void Bootstrap::start_background() {
     {
         std::lock_guard<std::mutex> checkpoint_lk(checkpoint_mu_);

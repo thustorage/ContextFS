@@ -280,6 +280,24 @@ bool GcRunner::mark_impl(const GcLiveRoots& live, const GcPolicy& policy,
                                error)) return false;
     }
 
+    // Export baselines are full snapshots even under keep_last compaction.
+    std::error_code export_ec;
+    if (fs::exists(store_.root() + "/exports/refs", export_ec)) {
+        Refs exports(store_.root() + "/exports");
+        std::vector<std::string> names;
+        if (!exports.list_refs(names, error)) return false;
+        for (const auto& name : names) {
+            Hash base;
+            if (!exports.read_ref(name, base)) {
+                error = "unreadable export base: " + name;
+                return false;
+            }
+            marked.insert(base);
+            retained_data.push_back(base);
+        }
+    }
+    if (export_ec) { error = export_ec.message(); return false; }
+
     // 2. Agent-state latest refs: <store>/state/latest/<agent>/<branch>.
     std::string latest_root = store_.root() + "/state/latest";
     std::error_code ec;

@@ -18,13 +18,14 @@
 
 namespace {
 struct Args {
+    std::vector<std::string> mounts;
     std::string source, mountpoint, store, pipe_name;
 };
 
 void usage() {
     std::fprintf(stderr,
         "Usage: agentvfs.exe --source <dir> --mountpoint <Z:|path> "
-        "[--store <dir>] [--pipe <name>]\n"
+        "[--branch-mount <name=path>]... [--store <dir>] [--pipe <name>]\n"
         "Prerequisite: install WinFsp 2.0+ from https://winfsp.dev\n");
 }
 
@@ -34,6 +35,7 @@ bool parse(int argc, char** argv, Args& out) {
         auto need = [&]{ if (i+1 >= argc) { usage(); return false; } return true; };
         if (a == "--source" && need())            out.source = argv[++i];
         else if (a == "--mountpoint" && need())   out.mountpoint = argv[++i];
+        else if (a == "--branch-mount" && need()) out.mounts.emplace_back(argv[++i]);
         else if (a == "--store" && need())        out.store = argv[++i];
         else if (a == "--pipe" && need())         out.pipe_name = argv[++i];
         else { usage(); return false; }
@@ -73,17 +75,22 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "agentvfs: %s\n", err.c_str()); return 2;
     }
 
+    cas::StoreLease lease;
+    if (!lease.acquire(ca.store)) {
+        std::fprintf(stderr, "agentvfs: store busy or inaccessible: %s\n", ca.store.c_str());
+        return 1;
+    }
     cas::Daemon daemon(ca.source, ca.mountpoint, ca.store);
     if (!daemon.initialize()) {
         std::fprintf(stderr, "agentvfs: init store %s failed\n", ca.store.c_str());
         return 5;
     }
-    auto bs = std::make_unique<cas::Bootstrap>(
-        ca.source, daemon.store(), daemon.working_tree(), daemon.inode_map(),
-        daemon.checkpoint_mutex());
-    bs->ensure_path("/");
-    bs->start_background();
-    daemon.set_bootstrap(std::move(bs));
+    cas::MountOptions opts;
+    if (!opts.plan.prepare(daemon, ca.mountpoint, ca.mounts, err)) {
+        std::fprintf(stderr, "agentvfs: %s\n", err.c_str());
+        return 1;
+    }
+
 
     cas::NamedPipeControlChannel chan;
     if (!chan.start(ca.pipe_name, [&](std::string_view line,
@@ -94,7 +101,6 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "agentvfs: control channel %s\n", ca.pipe_name.c_str());
 
-    cas::MountOptions opts;
     opts.mountpoint = ca.mountpoint;
     int rc = cas::run_filesystem(daemon, opts);
     chan.stop();

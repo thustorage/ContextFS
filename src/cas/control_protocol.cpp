@@ -768,6 +768,16 @@ std::string dispatch(Daemon& daemon,
         return json;
     }
 
+    if (cmd == "export") {
+        std::string name, flag, extra;
+        iss >> name >> flag >> extra;
+        if (name.empty() || (!flag.empty() && flag != "dry-run") || !extra.empty())
+            return json_err("expected export <branch> [dry-run]");
+        auto r = daemon.export_branch(name, !flag.empty());
+        if (!r.ok) return json_err(r.error);
+        return json_ok_str(flag.empty() ? "commit" : "base", hash_to_hex(r.commit_hash));
+    }
+
     if (cmd == "checkpoint") {
         std::string rest;
         std::getline(iss, rest);

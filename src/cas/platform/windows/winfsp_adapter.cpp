@@ -23,12 +23,8 @@
 namespace cas {
 namespace {
 
-// Mirror the FUSE-side helper. `Daemon::branch()` can return null if the
-// branch was deleted while a file handle was still open; fall back to
-// main so dereferencing is always safe.
-std::shared_ptr<BranchContext> branch_for_fh(Daemon* d, uint32_t branch_id) {
-    auto br = d->branch(branch_id);
-    return br ? br : d->main_branch();
+const BranchMount& volume(FSP_FILE_SYSTEM* fs) {
+    return *static_cast<const BranchMount*>(fs->UserContext);
 }
 
 // WorkingTree never stores the root "/" itself — Bootstrap only ingests
@@ -96,10 +92,10 @@ static NTSTATUS cb_get_volume_info(FSP_FILE_SYSTEM*, FSP_FSCTL_VOLUME_INFO* info
 
 static NTSTATUS cb_get_security_by_name(FSP_FILE_SYSTEM* fs, PWSTR file_name,
         PUINT32 p_attrs, PSECURITY_DESCRIPTOR sd_buf, SIZE_T* p_sd_size) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     std::string path = win::narrow(file_name);
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto e = lookup_with_root(d->working_tree(), path);
+    auto e = lookup_with_root(volume(fs).branch->wt, path);
     if (!e) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (p_attrs)
         *p_attrs = (e->kind == EntryKind::Tree)
@@ -135,12 +131,12 @@ static NTSTATUS cb_get_security_by_name(FSP_FILE_SYSTEM* fs, PWSTR file_name,
 
 static NTSTATUS cb_open(FSP_FILE_SYSTEM* fs, PWSTR file_name,
         UINT32, UINT32, PVOID* p_ctx, FSP_FSCTL_FILE_INFO* fi) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     std::string path = win::narrow(file_name);
     if (Daemon::is_hidden(path)) return STATUS_OBJECT_NAME_NOT_FOUND;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
 
-    auto br = d->main_branch();
+    auto br = volume(fs).branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto e = lookup_with_root(br->wt, path);
     if (!e) return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -173,7 +169,7 @@ static NTSTATUS cb_open(FSP_FILE_SYSTEM* fs, PWSTR file_name,
 }
 
 static VOID cb_close(FSP_FILE_SYSTEM* fs, PVOID file_context) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx) return;
     if (ctx->fh) d->release_fh(ctx->fh);
@@ -182,12 +178,13 @@ static VOID cb_close(FSP_FILE_SYSTEM* fs, PVOID file_context) {
 
 static NTSTATUS cb_read(FSP_FILE_SYSTEM* fs, PVOID file_context,
         PVOID buffer, UINT64 offset, ULONG length, PULONG p_xfer) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx || !ctx->fh) return STATUS_INVALID_HANDLE;
     auto s = d->get_fh(ctx->fh);
     if (!s) return STATUS_FILE_INVALID;
-    auto br = branch_for_fh(d, s->branch_id);
+    auto br = volume(fs).branch;
+    if (s->branch_id != br->branch_id) return STATUS_FILE_INVALID;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return STATUS_FILE_INVALID;
     d->ensure_base_cache(*s);
@@ -198,10 +195,11 @@ static NTSTATUS cb_read(FSP_FILE_SYSTEM* fs, PVOID file_context,
 
 static NTSTATUS cb_get_file_info(FSP_FILE_SYSTEM* fs, PVOID file_context,
                                   FSP_FSCTL_FILE_INFO* info) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx) return STATUS_INVALID_HANDLE;
-    auto e = lookup_with_root(d->working_tree(), ctx->path);
+    std::lock_guard<std::mutex> lk(volume(fs).branch->checkpoint_mu);
+    auto e = lookup_with_root(volume(fs).branch->wt, ctx->path);
     if (!e) return STATUS_OBJECT_NAME_NOT_FOUND;
     fill_file_info(*d, *e, info);
     if (ctx->fh) {
@@ -216,20 +214,20 @@ static NTSTATUS cb_get_file_info(FSP_FILE_SYSTEM* fs, PVOID file_context,
 
 static NTSTATUS cb_read_directory(FSP_FILE_SYSTEM* fs, PVOID file_context,
         PWSTR, PWSTR marker, PVOID buf, ULONG length, PULONG p_xfer) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx) return STATUS_INVALID_HANDLE;
 
     std::string mk = marker ? win::narrow(marker) : "";
     if (!mk.empty() && mk.front() == '/') mk.erase(0, 1);
-    for (auto& [child_path, child_entry] : d->working_tree().list_dir(ctx->path)) {
+    for (auto& [child_path, child_entry] : volume(fs).branch->wt.list_dir(ctx->path)) {
         std::string name = child_path;
         auto slash = name.rfind('/');
         if (slash != std::string::npos) name = name.substr(slash + 1);
         if (name == ".agentvfs-store") continue;
         if (!mk.empty() && name <= mk) continue;
 
-        std::wstring wname(name.begin(), name.end());
+        auto wname = win::widen("/" + name).substr(1);
         size_t sz = sizeof(FSP_FSCTL_DIR_INFO) + wname.size() * sizeof(wchar_t);
         std::vector<unsigned char> dbuf(sz, 0);
         auto* dir = reinterpret_cast<FSP_FSCTL_DIR_INFO*>(dbuf.data());
@@ -246,12 +244,12 @@ static NTSTATUS cb_read_directory(FSP_FILE_SYSTEM* fs, PVOID file_context,
 static NTSTATUS cb_create(FSP_FILE_SYSTEM* fs, PWSTR file_name,
         UINT32 create_options, UINT32, UINT32, PSECURITY_DESCRIPTOR, UINT64,
         PVOID* p_ctx, FSP_FSCTL_FILE_INFO* fi) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     std::string path = win::narrow(file_name);
     if (Daemon::is_hidden(path)) return STATUS_ACCESS_DENIED;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
 
-    auto br = d->main_branch();
+    auto br = volume(fs).branch;
     bool is_dir = (create_options & FILE_DIRECTORY_FILE) != 0;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
 
@@ -282,12 +280,13 @@ static NTSTATUS cb_write(FSP_FILE_SYSTEM* fs, PVOID file_context,
         PVOID buffer, UINT64 offset, ULONG length,
         BOOLEAN write_to_eof, BOOLEAN, PULONG p_xfer,
         FSP_FSCTL_FILE_INFO* fi) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx || !ctx->fh) return STATUS_INVALID_HANDLE;
     auto s = d->get_fh(ctx->fh);
     if (!s) return STATUS_FILE_INVALID;
-    auto br = branch_for_fh(d, s->branch_id);
+    auto br = volume(fs).branch;
+    if (s->branch_id != br->branch_id) return STATUS_FILE_INVALID;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return STATUS_FILE_INVALID;
     if (write_to_eof) offset = s->write_buf->effective_size(s->base_size);
@@ -302,12 +301,13 @@ static NTSTATUS cb_write(FSP_FILE_SYSTEM* fs, PVOID file_context,
 
 static NTSTATUS cb_overwrite(FSP_FILE_SYSTEM* fs, PVOID file_context,
         UINT32, BOOLEAN, UINT64, FSP_FSCTL_FILE_INFO* fi) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx || !ctx->fh) return STATUS_INVALID_HANDLE;
     auto s = d->get_fh(ctx->fh);
     if (!s) return STATUS_FILE_INVALID;
-    auto br = branch_for_fh(d, s->branch_id);
+    auto br = volume(fs).branch;
+    if (s->branch_id != br->branch_id) return STATUS_FILE_INVALID;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return STATUS_FILE_INVALID;
     Hash empty = d->store().write_blob(nullptr, 0);
@@ -321,7 +321,7 @@ static NTSTATUS cb_overwrite(FSP_FILE_SYSTEM* fs, PVOID file_context,
 
 static NTSTATUS cb_flush(FSP_FILE_SYSTEM* fs, PVOID file_context,
                           FSP_FSCTL_FILE_INFO* fi) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx || !ctx->fh) {
         if (fi) std::memset(fi, 0, sizeof(*fi));
@@ -329,7 +329,8 @@ static NTSTATUS cb_flush(FSP_FILE_SYSTEM* fs, PVOID file_context,
     }
     auto s = d->get_fh(ctx->fh);
     if (!s) return STATUS_FILE_INVALID;
-    auto br = branch_for_fh(d, s->branch_id);
+    auto br = volume(fs).branch;
+    if (s->branch_id != br->branch_id) return STATUS_FILE_INVALID;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return STATUS_FILE_INVALID;
     if (s->write_buf->is_dirty()) {
@@ -351,12 +352,13 @@ static NTSTATUS cb_flush(FSP_FILE_SYSTEM* fs, PVOID file_context,
 
 static NTSTATUS cb_set_file_size(FSP_FILE_SYSTEM* fs, PVOID file_context,
         UINT64 new_size, BOOLEAN, FSP_FSCTL_FILE_INFO* fi) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx || !ctx->fh) return STATUS_INVALID_HANDLE;
     auto s = d->get_fh(ctx->fh);
     if (!s) return STATUS_FILE_INVALID;
-    auto br = branch_for_fh(d, s->branch_id);
+    auto br = volume(fs).branch;
+    if (s->branch_id != br->branch_id) return STATUS_FILE_INVALID;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return STATUS_FILE_INVALID;
     s->write_buf->truncate(new_size);
@@ -368,10 +370,11 @@ static NTSTATUS cb_set_file_size(FSP_FILE_SYSTEM* fs, PVOID file_context,
 
 static NTSTATUS cb_set_basic_info(FSP_FILE_SYSTEM* fs, PVOID file_context,
         UINT32, UINT64, UINT64, UINT64, UINT64, FSP_FSCTL_FILE_INFO* fi) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx) return STATUS_INVALID_HANDLE;
-    auto e = lookup_with_root(d->working_tree(), ctx->path);
+    std::lock_guard<std::mutex> lk(volume(fs).branch->checkpoint_mu);
+    auto e = lookup_with_root(volume(fs).branch->wt, ctx->path);
     if (!e) return STATUS_OBJECT_NAME_NOT_FOUND;
     fill_file_info(*d, *e, fi);
     return STATUS_SUCCESS;
@@ -379,7 +382,7 @@ static NTSTATUS cb_set_basic_info(FSP_FILE_SYSTEM* fs, PVOID file_context,
 
 static NTSTATUS cb_rename(FSP_FILE_SYSTEM* fs, PVOID file_context,
         PWSTR, PWSTR new_file_name, BOOLEAN replace_if_exists) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx) return STATUS_INVALID_HANDLE;
     std::string new_path = win::narrow(new_file_name);
@@ -387,7 +390,7 @@ static NTSTATUS cb_rename(FSP_FILE_SYSTEM* fs, PVOID file_context,
         bs->ensure_path(ctx->path);
         bs->ensure_path(new_path);
     }
-    auto br = d->main_branch();
+    auto br = volume(fs).branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto src = br->wt.lookup(ctx->path);
     if (!src) return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -397,16 +400,19 @@ static NTSTATUS cb_rename(FSP_FILE_SYSTEM* fs, PVOID file_context,
         br->wt.rename_dir(ctx->path, new_path);
     else
         br->wt.rename_entry(ctx->path, new_path);
+    if (ctx->fh) {
+        if (auto state = d->get_fh(ctx->fh)) state->path = new_path;
+    }
     ctx->path = new_path;
     return STATUS_SUCCESS;
 }
 
 static VOID cb_cleanup(FSP_FILE_SYSTEM* fs, PVOID file_context,
                        PWSTR, ULONG flags) {
-    auto* d = static_cast<Daemon*>(fs->UserContext);
+    auto* d = volume(fs).daemon;
     auto* ctx = static_cast<PathContext*>(file_context);
     if (!ctx) return;
-    auto br = d->main_branch();
+    auto br = volume(fs).branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
 
     if (flags & FspCleanupDelete) {
@@ -467,19 +473,13 @@ static FSP_FILE_SYSTEM_INTERFACE g_iface = {
     /*ReadDirectory     */ cb_read_directory,
 };
 
-} // namespace
-
-int run_filesystem(Daemon& daemon, const MountOptions& opts) {
-    g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_stop_event) return 5;
-    SetConsoleCtrlHandler(ctrl_handler, TRUE);
-
+int start_volume(const BranchMount& mount, FSP_FILE_SYSTEM*& started) {
     FSP_FSCTL_VOLUME_PARAMS vp{};
     vp.SectorSize = 4096;
     vp.SectorsPerAllocationUnit = 1;
     vp.MaxComponentLength = 255;
     vp.VolumeCreationTime = GetTickCount64();
-    vp.VolumeSerialNumber = fnv_hash(daemon.store_root());
+    vp.VolumeSerialNumber = fnv_hash(mount.daemon->store_root() + ":" + mount.branch->name);
     vp.FileInfoTimeout = 1000;
     // Windows expects case-insensitive lookup but case-preserving display.
     // With CaseSensitiveSearch=1, the kernel sends paths in whatever case
@@ -501,20 +501,20 @@ int run_filesystem(Daemon& daemon, const MountOptions& opts) {
         std::fprintf(stderr, "FspFileSystemCreate 0x%lx\n", (unsigned long)s);
         return 5;
     }
-    fs->UserContext = &daemon;
+    fs->UserContext = const_cast<BranchMount*>(&mount);
 
     // Translate the real-Windows mountpoint without `widen()`'s
     // virtual-path mangling. The mountpoint is a drive letter or
     // absolute Windows path; `widen()` is for the virtual filesystem
     // paths that arrive through callbacks.
     std::wstring wmount;
-    if (!opts.mountpoint.empty()) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, opts.mountpoint.data(),
-                                    (int)opts.mountpoint.size(), nullptr, 0);
+    if (!mount.path.empty()) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, mount.path.data(),
+                                    (int)mount.path.size(), nullptr, 0);
         if (n > 0) {
             wmount.assign((size_t)n, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, opts.mountpoint.data(),
-                                (int)opts.mountpoint.size(), wmount.data(), n);
+            MultiByteToWideChar(CP_UTF8, 0, mount.path.data(),
+                                (int)mount.path.size(), wmount.data(), n);
         }
     }
     s = FspFileSystemSetMountPoint(fs, wmount.data());
@@ -530,12 +530,34 @@ int run_filesystem(Daemon& daemon, const MountOptions& opts) {
         FspFileSystemDelete(fs); return 5;
     }
     std::fprintf(stderr, "agentvfs: mounted on %ls\n", wmount.c_str());
-    WaitForSingleObject(g_stop_event, INFINITE);
-    FspFileSystemStopDispatcher(fs);
-    FspFileSystemRemoveMountPoint(fs);
-    FspFileSystemDelete(fs);
-    CloseHandle(g_stop_event); g_stop_event = nullptr;
+    started = fs;
     return 0;
+}
+
+} // namespace
+
+int run_filesystem(Daemon&, const MountOptions& opts) {
+    g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_stop_event) return 5;
+    SetConsoleCtrlHandler(ctrl_handler, TRUE);
+    std::vector<FSP_FILE_SYSTEM*> active;
+    int rc = 0;
+    for (const auto& mount : opts.plan.volumes) {
+        FSP_FILE_SYSTEM* fs = nullptr;
+        rc = start_volume(mount, fs);
+        if (rc) break;
+        active.push_back(fs);
+    }
+    if (!rc) WaitForSingleObject(g_stop_event, INFINITE);
+    for (auto* fs : active) {
+        FspFileSystemStopDispatcher(fs);
+        FspFileSystemRemoveMountPoint(fs);
+        FspFileSystemDelete(fs);
+    }
+    SetConsoleCtrlHandler(ctrl_handler, FALSE);
+    CloseHandle(g_stop_event);
+    g_stop_event = nullptr;
+    return rc;
 }
 
 } // namespace cas

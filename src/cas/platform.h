@@ -1,4 +1,5 @@
 #pragma once
+#include "branch_mount.h"
 #include <string>
 #include <vector>
 
@@ -11,6 +12,7 @@ struct MountOptions {
     bool foreground = false;
     bool single_threaded = false;
     std::vector<std::string> passthrough_args;
+    MountPlan plan;
 };
 
 // Per-platform entry point. Blocks until filesystem unmounts.

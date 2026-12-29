@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -24,6 +26,7 @@
 namespace {
 
 struct Args {
+    std::vector<std::string> mounts;
     std::string source, mountpoint, store, control_sock;
     std::string volume_name = "agentvfs";
 };
@@ -31,7 +34,7 @@ struct Args {
 void usage() {
     std::fprintf(stderr,
         "Usage: agentvfs --source <dir> --mountpoint <dir> "
-        "[--store <dir>] [--sock <path>] [--volume-name <name>]\n"
+        "[--branch-mount <name=path>]... [--store <dir>] [--sock <path>] [--volume-name <name>]\n"
         "Prerequisite: install fuse-t from https://www.fuse-t.org\n");
 }
 
@@ -41,6 +44,7 @@ bool parse(int argc, char** argv, Args& out) {
         auto need = [&] { if (i+1 >= argc) { usage(); return false; } return true; };
         if      (a == "--source"      && need()) out.source = argv[++i];
         else if (a == "--mountpoint"  && need()) out.mountpoint = argv[++i];
+        else if (a == "--branch-mount" && need()) out.mounts.emplace_back(argv[++i]);
         else if (a == "--store"       && need()) out.store = argv[++i];
         else if ((a == "--sock" || a == "--control-sock") && need()) out.control_sock = argv[++i];
         else if (a == "--volume-name" && need()) out.volume_name = argv[++i];
@@ -91,18 +95,48 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    cas::StoreLease lease;
+    if (!lease.acquire(ca.store)) {
+        std::fprintf(stderr, "agentvfs: store busy or inaccessible: %s\n", ca.store.c_str());
+        return 1;
+    }
     cas::Daemon daemon(ca.source, ca.mountpoint, ca.store);
     if (!daemon.initialize()) {
         std::fprintf(stderr, "agentvfs: init store %s failed\n",
                      ca.store.c_str());
         return 1;
     }
-    auto bs = std::make_unique<cas::Bootstrap>(
-        ca.source, daemon.store(), daemon.working_tree(),
-        daemon.inode_map(), daemon.checkpoint_mutex());
-    bs->ensure_path("/");
-    bs->start_background();
-    daemon.set_bootstrap(std::move(bs));
+    cas::MountOptions opts;
+    if (!opts.plan.prepare(daemon, ca.mountpoint, ca.mounts, err)) {
+        std::fprintf(stderr, "agentvfs: %s\n", err.c_str());
+        return 1;
+    }
+
+    // A rollback can shrink an open NFS vnode without a client SETATTR.
+    // Reopen changed regular files to revalidate EOF before acknowledging
+    // the control operation. Do not issue filesystem calls under a tree lock.
+    for (auto& volume : opts.plan.volumes) {
+        if (ca.mounts.empty()) break;
+        volume.branch->refresh_view = [root = volume.path, &daemon](
+                const cas::WorkingTree& old, const cas::WorkingTree& restored) {
+            restored.for_each([&](const std::string& path, const cas::WorkingTreeEntry& e) {
+                if (e.kind != cas::EntryKind::Blob) return;
+                auto prior = old.lookup(path);
+                if (!prior || prior->hash == e.hash) return;
+                uint64_t length = 0;
+                if (daemon.store().blob_payload_size(e.hash, length)) return;
+                auto file = root + path;
+                int fd = open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+                if (fd < 0) return;
+                struct stat st{};
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    char byte;
+                    (void)pread(fd, &byte, 1, static_cast<off_t>(length));
+                }
+                close(fd);
+            });
+        };
+    }
 
     cas::ControlSocket csock(daemon);
     if (!csock.start(ca.control_sock, [&](std::string_view line,
@@ -135,7 +169,10 @@ int main(int argc, char** argv) {
         ",iosize=1048576"
         ",attr_timeout=0,entry_timeout=0,negative_timeout=0";
 
-    cas::MountOptions opts;
+    // fuse-t also has a server-side attribute cache, independent of the
+    // libfuse timeouts. A control-socket rollback bypasses NFS mutations.
+    if (!ca.mounts.empty()) opt_string += ",noattrcache";
+
     opts.mountpoint = ca.mountpoint;
     opts.foreground = true;
     opts.passthrough_args = {"-o", opt_string};

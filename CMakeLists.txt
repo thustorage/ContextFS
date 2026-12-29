@@ -126,6 +126,8 @@ set(CAS_CORE_PORTABLE_SOURCES
     src/cas/branch_router.cpp
     src/cas/cgroup_watch.cpp
     src/cas/branch_name.cpp
+    src/cas/branch_mount.cpp
+    src/cas/branch_export.cpp
     src/cas/branch_merge.cpp
     src/cas/runtime_state.cpp
     src/cas/agent_state.cpp

@@ -165,6 +165,13 @@ Hash ObjectStore::write_object(const char* type_tag, const uint8_t* body, size_t
         std::lock_guard<std::mutex> lk(pending_mu_);
         std::error_code ec;
         fs::last_write_time(target, fs::file_time_type::clock::now(), ec);
+#ifdef _WIN32
+        // Older stores used 0444. On Windows this sets the DOS read-only
+        // attribute, which can prevent a dedup hit from refreshing its GC age.
+        if (ec == std::errc::permission_denied &&
+            _chmod(target.c_str(), _S_IREAD | _S_IWRITE) == 0)
+            fs::last_write_time(target, fs::file_time_type::clock::now(), ec);
+#endif
         if (!ec) return hash;
         if (ec != std::errc::no_such_file_or_directory) {
             set_last_error(std::string("write ") + type_tag +
@@ -187,7 +194,12 @@ Hash ObjectStore::write_object(const char* type_tag, const uint8_t* body, size_t
     }
 
     std::string tmp_path = tmp_dir_ + "/" + random_tmp_name();
-    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0444);
+#ifdef _WIN32
+    constexpr int object_mode = _S_IREAD | _S_IWRITE;
+#else
+    constexpr int object_mode = 0444;
+#endif
+    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, object_mode);
     if (fd < 0) {
         set_last_error(std::string("write ") + type_tag +
                        " object: open('" + tmp_path +

@@ -21,6 +21,7 @@ public:
 
     bool ensure_path(const std::string& vpath);
 
+    bool run_synchronously();
     void start_background();
     void stop_background();
 

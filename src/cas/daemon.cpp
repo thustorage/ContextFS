@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <filesystem>
 #include <memory>
 #include <utility>
 
@@ -289,6 +290,19 @@ bool Daemon::flush_fhs_for_branch(uint32_t branch_id, WorkingTree& wt) {
     return true;
 }
 
+void Daemon::rebase_truncated_handles(uint32_t id, const std::string& path,
+                                       const Hash& blob, uint64_t size) {
+    std::lock_guard<std::mutex> lk(fh_table_mu_);
+    for (auto& [_, s] : fh_table_) {
+        if (s->branch_id != id || s->stale || s->path != path) continue;
+        s->base_cache.clear();
+        s->base_cache_loaded = size == 0;
+        s->base_size = size;
+        s->base_blob = blob;
+        s->write_buf = std::make_unique<WriteBuffer>(blob, size);
+    }
+}
+
 void Daemon::invalidate_fhs_for_branch(uint32_t branch_id) {
     std::lock_guard<std::mutex> lk(fh_table_mu_);
     for (auto& [_, state] : fh_table_)
@@ -355,10 +369,18 @@ RollbackResult Daemon::rollback_branch_to_commit(const std::string& branch_name,
     // object in the store and returns it). FH invalidation runs inside
     // rollback_locked via the callback, matching the original command.
     uint32_t bid = br->branch_id;
-    return cm_.rollback_locked(
+    WorkingTree old;
+    if (br->refresh_view) old = br->wt.clone();
+    auto result = cm_.rollback_locked(
         hash_to_hex(target), br->wt,
         [this, bid] { invalidate_fhs_for_branch(bid); },
         branch_name);
+    if (result.ok && br->refresh_view) {
+        auto restored = br->wt.clone();
+        checkpoint_lk.unlock();
+        br->refresh_view(old, restored);
+    }
+    return result;
 }
 
 std::shared_ptr<BranchContext> Daemon::branch_for_pid(Pid pid) {
@@ -420,6 +442,12 @@ CheckpointResult Daemon::checkpoint_branch_by_name(
 
 uint32_t Daemon::create_branch(const std::string& name, const std::string& from) {
     std::lock_guard<std::recursive_mutex> publish_lk(gc_publish_mu_);
+    // Never overwrite a ref skipped during recovery or an alias on a
+    // case-insensitive volume (e.g. "MAIN" on APFS/NTFS).
+    if (!is_valid_branch_name(name)) return UINT32_MAX;
+    std::error_code ec;
+    if (std::filesystem::exists(std::filesystem::path(store_root_) / "refs" / name, ec) || ec)
+        return UINT32_MAX;
     std::shared_ptr<BranchContext> src_snap;
     {
         std::unique_lock<std::shared_mutex> lk(branches_mu_);
@@ -608,6 +636,12 @@ BranchMergeResult Daemon::merge_branch(
 
     target->wt = std::move(merge.merged);
     invalidate_fhs_for_branch(target->branch_id);
+    if (target->refresh_view) {
+        auto restored = target->wt.clone();
+        second_checkpoint_lk.unlock();
+        first_checkpoint_lk.unlock();
+        target->refresh_view(target_wt, restored);
+    }
 
     result.ok = true;
     result.commit_hash = merge_commit;
@@ -616,7 +650,7 @@ BranchMergeResult Daemon::merge_branch(
 
 bool Daemon::delete_branch(const std::string& name) {
     std::lock_guard<std::recursive_mutex> publish_lk(gc_publish_mu_);
-    if (name == "main") return false;
+    if (name == "main" || mounted_.count(name)) return false;
 
     // Extract the branch from the map under branches_mu_. After erase, any
     // other thread holding a shared_ptr keeps the BranchContext alive —
@@ -638,7 +672,9 @@ bool Daemon::delete_branch(const std::string& name) {
         // matches the lock order used by FUSE ops (which never hold
         // branches_mu_) so there is no inversion risk.
         std::lock_guard<std::mutex> br_lk(br->checkpoint_mu);
-        if (!refs_.remove_ref(name)) return false;
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(store_root_) / "exports" / "refs" / name, ec);
+        if (ec || !refs_.remove_ref(name)) return false;
         br->retired = true;
         invalidate_fhs_for_branch(br->branch_id);
         branch_name_ids_.erase(name);

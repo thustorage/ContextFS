@@ -13,6 +13,11 @@
 #include "tree_serialize.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <pthread.h>
+#include <thread>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
@@ -25,19 +30,11 @@
 
 namespace cas {
 
-static Daemon* get_daemon() {
-    return static_cast<Daemon*>(fuse_get_context()->private_data);
+static const BranchMount& volume() {
+    return *static_cast<const BranchMount*>(fuse_get_context()->private_data);
 }
 
-static std::shared_ptr<BranchContext> resolve_branch(Daemon* d) {
-    return d->branch_for_pid(static_cast<Pid>(fuse_get_context()->pid));
-}
-
-static std::shared_ptr<BranchContext> branch_for_fh(
-    Daemon* d, const std::shared_ptr<FhState>& s) {
-    auto br = d->branch(s->branch_id);
-    return br ? br : d->main_branch();
-}
+static Daemon* get_daemon() { return volume().daemon; }
 
 static int errno_to_err() {
     int e = errno ? errno : EIO;
@@ -69,7 +66,8 @@ static int cas_getattr(const char* path, struct stat* st) {
         return 0;
     }
 
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
+    std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto entry = br->wt.lookup(path);
     if (!entry) return -ENOENT;
 
@@ -134,7 +132,7 @@ static int cas_open(const char* path, struct fuse_file_info* fi) {
     if (Daemon::is_hidden(path) || is_appledouble(path)) return -ENOENT;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
 
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     {
         std::lock_guard<std::mutex> lk(br->checkpoint_mu);
         auto entry = br->wt.lookup(path);
@@ -178,7 +176,7 @@ static int cas_create(const char* path, mode_t mode,
     // returns ids starting at 1, so 0 cannot collide with a real fh.)
     if (is_appledouble(path)) { fi->fh = 0; fi->direct_io = 1; return 0; }
 
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     {
         std::lock_guard<std::mutex> lk(br->checkpoint_mu);
         Hash empty = d->store().write_blob(nullptr, 0);
@@ -205,7 +203,8 @@ static int cas_read(const char* path, char* buf, size_t size, off_t offset,
     Daemon* d = get_daemon();
     auto s = d->get_fh(fi->fh);
     if (!s) return -EBADF;
-    auto br = branch_for_fh(d, s);
+    auto br = volume().branch;
+    if (br->branch_id != s->branch_id) return -ESTALE;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return -ESTALE;
     d->ensure_base_cache(*s);
@@ -220,7 +219,8 @@ static int cas_write(const char* path, const char* buf, size_t size,
     Daemon* d = get_daemon();
     auto s = d->get_fh(fi->fh);
     if (!s) return -EBADF;
-    auto br = branch_for_fh(d, s);
+    auto br = volume().branch;
+    if (br->branch_id != s->branch_id) return -ESTALE;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return -ESTALE;
     s->write_buf->write((uint64_t)offset, (const uint8_t*)buf, size);
@@ -232,7 +232,8 @@ static int cas_flush(const char* path, struct fuse_file_info* fi) {
     Daemon* d = get_daemon();
     auto s = d->get_fh(fi->fh);
     if (!s) return -EBADF;
-    auto br = branch_for_fh(d, s);
+    auto br = volume().branch;
+    if (br->branch_id != s->branch_id) return -ESTALE;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return -ESTALE;
     if (!s->write_buf || !s->write_buf->is_dirty()) return 0;
@@ -273,7 +274,7 @@ static int cas_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
     Daemon* d = get_daemon();
     if (Daemon::is_hidden(path)) return -ENOENT;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     if (std::strcmp(path, "/") != 0) {
         auto e = br->wt.lookup(path);
         if (!e || e->kind != EntryKind::Tree) return -ENOENT;
@@ -297,17 +298,21 @@ static int cas_truncate(const char* path, off_t length) {
     if (is_appledouble(path)) return 0;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
 
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto entry = br->wt.lookup(path);
     if (!entry) return -ENOENT;
     if (entry->kind != EntryKind::Blob) return -EISDIR;
 
     std::vector<uint8_t> blob;
-    if (entry->hash != ZERO_HASH) d->store().read_blob(entry->hash, blob);
+    if (length < 0) return -EINVAL;
+    if (entry->hash != ZERO_HASH && !d->store().read_blob(entry->hash, blob)) return -EIO;
     blob.resize((size_t)length, 0);
     Hash new_blob = d->store().write_blob(blob);
+    if (new_blob == ZERO_HASH) return -EIO;
     br->wt.insert(path, {EntryKind::Blob, new_blob, entry->mode});
+    // libfuse may deliver path-based SETATTR after opening the handle.
+    d->rebase_truncated_handles(br->branch_id, path, new_blob, blob.size());
     return 0;
 }
 
@@ -317,7 +322,8 @@ static int cas_ftruncate(const char* path, off_t length,
     Daemon* d = get_daemon();
     auto s = d->get_fh(fi->fh);
     if (!s) return -EBADF;
-    auto br = branch_for_fh(d, s);
+    auto br = volume().branch;
+    if (br->branch_id != s->branch_id) return -ESTALE;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (s->stale) return -ESTALE;
     s->write_buf->truncate((uint64_t)length);
@@ -329,7 +335,7 @@ static int cas_access(const char* path, int mask) {
     if (Daemon::is_hidden(path) || is_appledouble(path)) return -ENOENT;
     if (std::strcmp(path, "/") == 0) return 0;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     auto entry = br->wt.lookup(path);
     if (!entry) return -ENOENT;
     if (mask == F_OK) return 0;
@@ -355,7 +361,7 @@ static int cas_unlink(const char* path) {
     if (Daemon::is_hidden(path)) return -EACCES;
     if (is_appledouble(path)) return 0;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto e = br->wt.lookup(path);
     if (!e) return -ENOENT;
@@ -368,7 +374,7 @@ static int cas_rmdir(const char* path) {
     Daemon* d = get_daemon();
     if (Daemon::is_hidden(path)) return -EACCES;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto e = br->wt.lookup(path);
     if (!e) return -ENOENT;
@@ -382,7 +388,7 @@ static int cas_mkdir(const char* path, mode_t mode) {
     Daemon* d = get_daemon();
     if (Daemon::is_hidden(path)) return -EACCES;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (br->wt.lookup(path)) return -EEXIST;
     br->wt.insert(path, {EntryKind::Tree, ZERO_HASH,
@@ -395,7 +401,7 @@ static int cas_rename(const char* from, const char* to) {
     if (Daemon::is_hidden(from) || Daemon::is_hidden(to)) return -EACCES;
     if (is_appledouble(from) || is_appledouble(to)) return 0;
     if (auto* bs = d->bootstrap()) { bs->ensure_path(from); bs->ensure_path(to); }
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto e = br->wt.lookup(from);
     if (!e) return -ENOENT;
@@ -408,7 +414,7 @@ static int cas_symlink(const char* target, const char* linkpath) {
     Daemon* d = get_daemon();
     if (Daemon::is_hidden(linkpath)) return -EACCES;
     if (auto* bs = d->bootstrap()) bs->ensure_path(linkpath);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     if (br->wt.lookup(linkpath)) return -EEXIST;
     size_t tlen = std::strlen(target);
@@ -421,7 +427,7 @@ static int cas_readlink(const char* path, char* buf, size_t size) {
     Daemon* d = get_daemon();
     if (Daemon::is_hidden(path) || is_appledouble(path)) return -ENOENT;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     auto e = br->wt.lookup(path);
     if (!e) return -ENOENT;
     if (e->kind != EntryKind::Symlink) return -EINVAL;
@@ -437,7 +443,7 @@ static int cas_chmod(const char* path, mode_t mode) {
     Daemon* d = get_daemon();
     if (Daemon::is_hidden(path) || is_appledouble(path)) return -ENOENT;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     std::lock_guard<std::mutex> lk(br->checkpoint_mu);
     auto entry = br->wt.lookup(path);
     if (!entry) return -ENOENT;
@@ -452,13 +458,87 @@ static int cas_chown(const char* path, uid_t uid, gid_t gid) {
     Daemon* d = get_daemon();
     if (Daemon::is_hidden(path) || is_appledouble(path)) return -ENOENT;
     if (auto* bs = d->bootstrap()) bs->ensure_path(path);
-    auto br = resolve_branch(d);
+    auto br = volume().branch;
     auto entry = br->wt.lookup(path);
     if (!entry) return -ENOENT;
     return 0;
 }
 
-int run_filesystem(Daemon& daemon, const MountOptions& opts) {
+// libfuse's fuse_main installs process-wide signal handlers for a single
+// session. For multiple volumes own the sessions and run one loop per mount.
+static volatile std::sig_atomic_t stop_requested = 0;
+static void request_stop(int) { stop_requested = 1; }
+static void wake_loop(int) {}
+
+struct Session {
+    fuse_chan* channel = nullptr;
+    struct fuse* handle = nullptr;
+    std::thread worker;
+    std::atomic<bool> done{false};
+    int result = 0;
+};
+
+static int run_volumes(const MountOptions& opts, const fuse_operations& ops) {
+    std::vector<Session> sessions(opts.plan.volumes.size());
+    struct sigaction stop{}, wake{}, old_term{}, old_int{}, old_wake{};
+    stop.sa_handler = request_stop;
+    wake.sa_handler = wake_loop;
+    sigemptyset(&stop.sa_mask);
+    sigemptyset(&wake.sa_mask);
+    stop_requested = 0;
+    sigaction(SIGTERM, &stop, &old_term);
+    sigaction(SIGINT, &stop, &old_int);
+    sigaction(SIGUSR1, &wake, &old_wake);
+    int rc = 0;
+    for (size_t i = 0; i < sessions.size(); ++i) {
+        const auto& mount = opts.plan.volumes[i];
+        auto& session = sessions[i];
+        fuse_args args = FUSE_ARGS_INIT(0, nullptr);
+        bool ok = fuse_opt_add_arg(&args, "agentvfs") == 0;
+        for (const auto& arg : opts.passthrough_args)
+            ok = ok && fuse_opt_add_arg(&args, arg.c_str()) == 0;
+        if (ok) session.channel = fuse_mount(mount.path.c_str(), &args);
+        if (session.channel)
+            session.handle = fuse_new(session.channel, &args, &ops, sizeof(ops),
+                                      const_cast<BranchMount*>(&mount));
+        fuse_opt_free_args(&args);
+        if (!session.handle) {
+            std::fprintf(stderr, "agentvfs: cannot mount %s\n", mount.path.c_str());
+            rc = 1;
+            break;
+        }
+        session.worker = std::thread([&session] {
+            session.result = fuse_loop(session.handle);
+            session.done = true;
+        });
+    }
+    while (!rc && !stop_requested &&
+           std::none_of(sessions.begin(), sessions.end(),
+                        [](const Session& s) { return s.done.load(); }))
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    for (size_t i = sessions.size(); i-- > 0;) {
+        auto& s = sessions[i];
+        if (s.worker.joinable()) {
+            // fuse_exit sets the flag but a blocked receive needs an interrupt.
+            while (!s.done) {
+                fuse_exit(s.handle);
+                pthread_kill(s.worker.native_handle(), SIGUSR1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            s.worker.join();
+            if (s.result < 0) rc = 1;
+        }
+        if (s.channel) fuse_unmount(opts.plan.volumes[i].path.c_str(), s.channel);
+        if (s.handle) fuse_destroy(s.handle);
+    }
+    sigaction(SIGUSR1, &old_wake, nullptr);
+    sigaction(SIGINT, &old_int, nullptr);
+    sigaction(SIGTERM, &old_term, nullptr);
+    return rc;
+}
+
+int run_filesystem(Daemon&, const MountOptions& opts) {
     struct fuse_operations ops{};
     ops.getattr   = cas_getattr;
     ops.open      = cas_open;
@@ -484,6 +564,8 @@ int run_filesystem(Daemon& daemon, const MountOptions& opts) {
     // xattr callbacks left unset: libfuse returns -ENOSYS, which
     // clients treat equivalently to ENOTSUP. Spec §"Semantic gaps".
 
+    if (opts.plan.volumes.size() > 1) return run_volumes(opts, ops);
+
     // libfuse takes a non-const argv. Static mutable arrays for the
     // option flags rather than const_cast'ing string literals. The
     // statics are not reentrant — fine because run_filesystem runs
@@ -502,7 +584,8 @@ int run_filesystem(Daemon& daemon, const MountOptions& opts) {
         fargv.push_back(const_cast<char*>(s.c_str()));
     }
 
-    return fuse_main((int)fargv.size(), fargv.data(), &ops, &daemon);
+    return fuse_main((int)fargv.size(), fargv.data(), &ops,
+                     const_cast<BranchMount*>(&opts.plan.volumes.front()));
 }
 
 }  // namespace cas

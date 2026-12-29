@@ -23,7 +23,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   macos-unit-tests:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
     steps:
@@ -146,7 +146,7 @@ jobs:
         run: python tests/system/test_branch_mounts.py build/Release
 
   macos-system-tests:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy: { fail-fast: false }
     steps:
       - uses: actions/checkout@v4

@@ -87,7 +87,11 @@ with tempfile.TemporaryDirectory(prefix="avfs-", dir=None if windows else "/tmp"
         control("checkpoint", "saved", "--branch", "bob")
         (alice / "hello.txt").write_bytes(b"discard")
         control("rollback", "saved", "--branch", "alice")
-        check((alice / "hello.txt").read_bytes() == b"A", "rollback failed")
+        restored = (alice / "hello.txt").read_bytes()
+        if restored != b"A":
+            print("After rollback:", repr(restored), "export preview:",
+                  control("export", "--branch", "alice", "--dry-run"), flush=True)
+            raise AssertionError("rollback failed")
         check((bob / "hello.txt").read_bytes() == b"B", "rollback leaked")
         (alice / "delete.txt").unlink()
         (alice / "item0").rename(alice / "renamed")

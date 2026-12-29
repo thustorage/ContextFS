@@ -141,6 +141,10 @@ int main(int argc, char** argv) {
         ",iosize=1048576"
         ",attr_timeout=0,entry_timeout=0,negative_timeout=0";
 
+    // fuse-t also has a server-side attribute cache, independent of the
+    // libfuse timeouts. A control-socket rollback bypasses NFS mutations.
+    if (!ca.mounts.empty()) opt_string += ",noattrcache";
+
     opts.mountpoint = ca.mountpoint;
     opts.foreground = true;
     opts.passthrough_args = {"-o", opt_string};

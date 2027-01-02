@@ -1,4 +1,5 @@
 #include "refs.h"
+#include "branch_name.h"
 #include "posix_compat.h"
 #include <algorithm>
 #include <cerrno>
@@ -159,7 +160,7 @@ bool Refs::write_ref(const std::string& branch, const Hash& commit_hash,
 }
 
 bool Refs::remove_ref(const std::string& branch) {
-    if (branch == "main") return false;
+    if (canonical_branch_name(branch) == "main") return false;
     std::string path = refs_dir_ + "/" + branch;
 #ifndef _WIN32
     int dir_fd = open(refs_dir_.c_str(), O_RDONLY | O_DIRECTORY);

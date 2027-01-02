@@ -187,6 +187,13 @@ void Daemon::load_persisted_branches() {
 
     for (const std::string& name : names) {
         if (name == "main") continue;
+        const std::string key = canonical_branch_name(name);
+        if (key == "main") {
+            std::fprintf(stderr,
+                         "agentvfs: warning: skipping persisted branch '%s': collides with reserved branch 'main'\n",
+                         name.c_str());
+            continue;
+        }
         if (!is_valid_branch_name(name)) {
             std::fprintf(stderr,
                          "agentvfs: warning: skipping persisted branch '%s': invalid branch name\n",
@@ -205,13 +212,13 @@ void Daemon::load_persisted_branches() {
         }
 
         std::unique_lock<std::shared_mutex> lk(branches_mu_);
-        if (branch_name_ids_.find(name) != branch_name_ids_.end()) {
+        if (branch_name_ids_.find(key) != branch_name_ids_.end()) {
             std::fprintf(stderr,
                          "agentvfs: warning: skipping persisted branch '%s': duplicate branch name\n",
                          name.c_str());
             continue;
         }
-        branch_name_ids_[name] = id;
+        branch_name_ids_[key] = id;
         branches_[id] = std::move(branch);
     }
 }
@@ -302,8 +309,9 @@ std::shared_ptr<BranchContext> Daemon::branch(uint32_t id) {
 }
 
 std::shared_ptr<BranchContext> Daemon::branch_by_name(const std::string& name) {
+    const std::string key = canonical_branch_name(name);
     std::shared_lock<std::shared_mutex> lk(branches_mu_);
-    auto nit = branch_name_ids_.find(name);
+    auto nit = branch_name_ids_.find(key);
     if (nit == branch_name_ids_.end()) return nullptr;
     auto it = branches_.find(nit->second);
     return (it != branches_.end()) ? it->second : nullptr;
@@ -313,9 +321,10 @@ std::shared_ptr<BranchContext> Daemon::branch_by_name_locked(
     const std::string& name,
     std::unique_lock<std::mutex>& checkpoint_lock) {
 
+    const std::string key = canonical_branch_name(name);
     checkpoint_lock = std::unique_lock<std::mutex>();
     std::shared_lock<std::shared_mutex> branches_lk(branches_mu_);
-    auto nit = branch_name_ids_.find(name);
+    auto nit = branch_name_ids_.find(key);
     if (nit == branch_name_ids_.end()) {
         return nullptr;
     }
@@ -358,7 +367,7 @@ RollbackResult Daemon::rollback_branch_to_commit(const std::string& branch_name,
     return cm_.rollback_locked(
         hash_to_hex(target), br->wt,
         [this, bid] { invalidate_fhs_for_branch(bid); },
-        branch_name);
+        br->name);
 }
 
 std::shared_ptr<BranchContext> Daemon::branch_for_pid(Pid pid) {
@@ -420,27 +429,29 @@ CheckpointResult Daemon::checkpoint_branch_by_name(
 
 uint32_t Daemon::create_branch(const std::string& name, const std::string& from) {
     std::lock_guard<std::recursive_mutex> publish_lk(gc_publish_mu_);
+    const std::string name_key = canonical_branch_name(name);
+    const std::string from_key = canonical_branch_name(from);
     std::shared_ptr<BranchContext> src_snap;
     {
         std::unique_lock<std::shared_mutex> lk(branches_mu_);
-        if (branch_name_ids_.find(name) != branch_name_ids_.end()) return UINT32_MAX;
-        if (branch_create_reservations_.find(name) != branch_create_reservations_.end())
+        if (branch_name_ids_.find(name_key) != branch_name_ids_.end()) return UINT32_MAX;
+        if (branch_create_reservations_.find(name_key) != branch_create_reservations_.end())
             return UINT32_MAX;
 
-        auto nit = branch_name_ids_.find(from);
+        auto nit = branch_name_ids_.find(from_key);
         if (nit == branch_name_ids_.end()) return UINT32_MAX;
         auto it = branches_.find(nit->second);
         if (it == branches_.end()) return UINT32_MAX;
 
         src_snap = it->second;
-        branch_create_reservations_.insert(name);
-        branch_source_reservations_[from]++;
+        branch_create_reservations_.insert(name_key);
+        branch_source_reservations_[from_key]++;
     }
 
-    auto clear_reservations = [this, &name, &from] {
+    auto clear_reservations = [this, &name_key, &from_key] {
         std::unique_lock<std::shared_mutex> lk(branches_mu_);
-        branch_create_reservations_.erase(name);
-        auto it = branch_source_reservations_.find(from);
+        branch_create_reservations_.erase(name_key);
+        auto it = branch_source_reservations_.find(from_key);
         if (it == branch_source_reservations_.end()) return;
         if (it->second <= 1) branch_source_reservations_.erase(it);
         else it->second--;
@@ -452,7 +463,7 @@ uint32_t Daemon::create_branch(const std::string& name, const std::string& from)
     bool source_ref_ok = false;
     {
         std::lock_guard<std::mutex> src_lk(src_snap->checkpoint_mu);
-        source_ref_ok = refs_.read_ref(from, src_commit);
+        source_ref_ok = refs_.read_ref(src_snap->name, src_commit);
         if (source_ref_ok) {
             br = std::make_shared<BranchContext>(id, name, src_snap->wt.clone());
         }
@@ -471,20 +482,20 @@ uint32_t Daemon::create_branch(const std::string& name, const std::string& from)
 
     {
         std::unique_lock<std::shared_mutex> lk(branches_mu_);
-        branch_create_reservations_.erase(name);
-        auto sit = branch_source_reservations_.find(from);
+        branch_create_reservations_.erase(name_key);
+        auto sit = branch_source_reservations_.find(from_key);
         if (sit != branch_source_reservations_.end()) {
             if (sit->second <= 1) branch_source_reservations_.erase(sit);
             else sit->second--;
         }
-        if (branch_name_ids_.find(name) != branch_name_ids_.end()) {
+        if (branch_name_ids_.find(name_key) != branch_name_ids_.end()) {
             std::fprintf(stderr,
                          "agentvfs: create_branch invariant violated: "
                          "reserved branch '%s' was already published\n",
                          name.c_str());
             return UINT32_MAX;
         }
-        branch_name_ids_[name] = id;
+        branch_name_ids_[name_key] = id;
         branches_[id] = std::move(br);
     }
     return id;
@@ -504,10 +515,13 @@ BranchMergeResult Daemon::merge_branch(
     std::unique_lock<std::mutex> second_checkpoint_lk;
 
     {
+        const std::string source_key = canonical_branch_name(source_name);
+        const std::string target_key = canonical_branch_name(target_name);
         std::unique_lock<std::shared_mutex> branches_lk(branches_mu_);
         for (auto& [_, br] : branches_) {
-            if (br->name == source_name) source = br;
-            if (br->name == target_name) target = br;
+            const std::string br_key = canonical_branch_name(br->name);
+            if (br_key == source_key) source = br;
+            if (br_key == target_key) target = br;
         }
         if (!source || !target) {
             result.error = "unknown branch";
@@ -534,7 +548,7 @@ BranchMergeResult Daemon::merge_branch(
         [this, source] {
             return flush_fhs_for_branch(source->branch_id, source->wt);
         },
-        source_name);
+        source->name);
     if (!source_cp.ok) {
         result.error = source_cp.error;
         return result;
@@ -548,7 +562,7 @@ BranchMergeResult Daemon::merge_branch(
         [this, target] {
             return flush_fhs_for_branch(target->branch_id, target->wt);
         },
-        target_name);
+        target->name);
     if (!target_cp.ok) {
         result.error = target_cp.error;
         return result;
@@ -601,8 +615,8 @@ BranchMergeResult Daemon::merge_branch(
         return result;
     }
 
-    if (!refs_.write_ref(target_name, merge_commit, store_.tmp_dir())) {
-        result.error = "failed to advance refs/" + target_name;
+    if (!refs_.write_ref(target->name, merge_commit, store_.tmp_dir())) {
+        result.error = "failed to advance refs/" + target->name;
         return result;
     }
 
@@ -616,7 +630,8 @@ BranchMergeResult Daemon::merge_branch(
 
 bool Daemon::delete_branch(const std::string& name) {
     std::lock_guard<std::recursive_mutex> publish_lk(gc_publish_mu_);
-    if (name == "main") return false;
+    const std::string key = canonical_branch_name(name);
+    if (key == "main") return false;
 
     // Extract the branch from the map under branches_mu_. After erase, any
     // other thread holding a shared_ptr keeps the BranchContext alive —
@@ -624,13 +639,13 @@ bool Daemon::delete_branch(const std::string& name) {
     std::shared_ptr<BranchContext> br;
     {
         std::unique_lock<std::shared_mutex> lk(branches_mu_);
-        auto nit = branch_name_ids_.find(name);
+        auto nit = branch_name_ids_.find(key);
         if (nit == branch_name_ids_.end()) return false;
         auto it = branches_.find(nit->second);
         if (it == branches_.end()) return false;
         br = it->second;
         if (!br) return false;
-        if (branch_source_reservations_.find(name) != branch_source_reservations_.end())
+        if (branch_source_reservations_.find(key) != branch_source_reservations_.end())
             return false;
         if (router_.has_cgroup_for_branch(br->branch_id)) return false;
 
@@ -638,10 +653,10 @@ bool Daemon::delete_branch(const std::string& name) {
         // matches the lock order used by FUSE ops (which never hold
         // branches_mu_) so there is no inversion risk.
         std::lock_guard<std::mutex> br_lk(br->checkpoint_mu);
-        if (!refs_.remove_ref(name)) return false;
+        if (!refs_.remove_ref(br->name)) return false;
         br->retired = true;
         invalidate_fhs_for_branch(br->branch_id);
-        branch_name_ids_.erase(name);
+        branch_name_ids_.erase(key);
         branches_.erase(br->branch_id);
     }
     // br's destructor runs here or later, once every shared_ptr holder is done.

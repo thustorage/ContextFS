@@ -1212,7 +1212,7 @@ std::string dispatch(Daemon& daemon,
         std::string rest; std::getline(iss, rest);
         std::string name = extract_str(rest, "name");
         if (name.empty()) return json_err("missing name");
-        if (name == "main") return json_err("cannot delete main");
+        if (canonical_branch_name(name) == "main") return json_err("cannot delete main");
         auto br = daemon.branch_by_name(name);
         if (!br) return json_err("branch not found");
         if (daemon.router().has_cgroup_for_branch(br->branch_id))

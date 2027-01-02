@@ -45,6 +45,24 @@ if(NOT MSVC)
 endif()
 endif()
 
+add_executable(cas_test_branch_name
+    unit/test_branch_name.cpp
+    ../src/cas/branch_name.cpp
+    ../src/cas/refs.cpp)
+target_include_directories(cas_test_branch_name PRIVATE ../src/cas)
+target_compile_features(cas_test_branch_name PRIVATE cxx_std_17)
+if(NOT MSVC)
+    target_compile_options(cas_test_branch_name PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(cas_test_branch_identity
+    unit/test_branch_identity.cpp)
+target_link_libraries(cas_test_branch_identity PRIVATE cas_core Threads::Threads)
+target_compile_features(cas_test_branch_identity PRIVATE cxx_std_17)
+if(NOT MSVC)
+    target_compile_options(cas_test_branch_identity PRIVATE -Wall -Wextra)
+endif()
+
 add_executable(cas_test_working_tree unit/test_working_tree.cpp)
 target_link_libraries(cas_test_working_tree PRIVATE cas_core)
 
@@ -304,6 +322,8 @@ set(AGENTVFS_STANDALONE_TEST_TARGETS
     cas_test_win_helpers
     cas_test_workspace_cli
     cas_test_fuse_t_preflight
+    cas_test_branch_name
+    cas_test_branch_identity
     cas_test_working_tree
     cas_test_working_tree_delta
     cas_test_tree_rebuild
